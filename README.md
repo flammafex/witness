@@ -26,6 +26,19 @@ Witness lets a federation of independent operators co-sign that a hash existed a
 - [Contributing](CONTRIBUTING.md): development checks and security-sensitive change guidance.
 - [Changelog](CHANGELOG.md): release notes and compatibility changes.
 
+## Documentation site
+
+The documentation site is built with Material for MkDocs. Install its pinned
+Python dependency, then serve or build the site from the repository root:
+
+```bash
+python -m pip install -r requirements.txt
+mkdocs serve
+mkdocs build --strict
+```
+
+Start with the [documentation home](docs/index.md) or the [quick start](docs/quick-start.md).
+
 ## Quick Start
 
 ### Docker (Recommended)
@@ -34,11 +47,14 @@ Witness lets a federation of independent operators co-sign that a hash existed a
 # Start the network (gateway + 3 witnesses)
 docker compose up --build
 
-# Attest something (then poll the returned job)
-docker compose exec gateway witness-cli \
-  --gateway http://localhost:8080 \
-  attest --hash $(echo -n "hello" | sha256sum | awk '{print $1}')
+# Reserve an attestation job for the SHA-256 hash of "hello"
+curl -X POST http://localhost:8080/v1/attestations \
+  -H "Content-Type: application/json" \
+  -d '{"hash":"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"}'
 ```
+
+Poll `GET /v1/attestations/:hash` until the job is `confirmed`; the response
+then contains `signed_attestation`.
 
 ### From Source
 

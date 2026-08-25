@@ -1,0 +1,122 @@
+site_name: Witness
+site_description: Content-private, accountless quorum timestamping
+site_url: https://witnesses.now
+docs_dir: docs
+
+theme:
+  name: material
+  language: en
+  features:
+    - navigation.sections
+    - navigation.expand
+    - navigation.indexes
+    - toc.follow
+    - content.code.copy
+    - search.highlight
+    - search.share
+  font:
+    text: IBM Plex Sans
+    code: IBM Plex Mono
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle:
+        icon: material/weather-night
+        name: Switch to light mode
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - pymdownx.details
+  - pymdownx.highlight
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+
+nav:
+  - Home: index.md
+  - Quick start: quick-start.md
+  - Concepts:
+      - Overview: concepts/index.md
+      - Timestamping: concepts/timestamping.md
+      - Witnesses: concepts/witnesses.md
+      - Quorum: concepts/quorum.md
+      - Threshold signatures: concepts/threshold-signatures.md
+      - Merkle batches: concepts/merkle-batches.md
+      - Proof bundles: concepts/proof-bundles.md
+      - External anchoring: concepts/external-anchoring.md
+      - Federation: concepts/federation.md
+      - Light clients: concepts/light-clients.md
+      - Privacy model: concepts/privacy-model.md
+  - Architecture:
+      - Overview: architecture/index.md
+      - System overview: architecture/system-overview.md
+      - Protocol flow: architecture/protocol-flow.md
+      - Gateway: architecture/gateway.md
+      - Witness node: architecture/witness-node.md
+      - Workers: architecture/workers.md
+      - Storage model: architecture/storage-model.md
+      - Anchoring model: architecture/anchoring-model.md
+      - Verification model: architecture/verification-model.md
+      - Deployment modes: architecture/deployment-modes.md
+  - Verification:
+      - Overview: verification/index.md
+      - Verify a proof: verification/verify-a-proof.md
+      - Offline verification: verification/offline-verification.md
+      - Merkle proofs: verification/merkle-proofs.md
+      - Threshold signature verification: verification/threshold-signature-verification.md
+      - Anchored batch verification: verification/anchored-batch-verification.md
+      - Failure cases: verification/failure-cases.md
+  - Operators:
+      - Overview: operators/index.md
+      - Run a witness: operators/run-a-witness.md
+      - Run a gateway: operators/run-a-gateway.md
+      - Federation setup: operators/federation-setup.md
+      - Key management: operators/key-management.md
+      - Monitoring: operators/monitoring.md
+      - Backups: operators/backups.md
+      - Upgrades: operators/upgrades.md
+      - Abuse and rate limiting: operators/abuse-and-rate-limiting.md
+      - Jurisdictional diversity: operators/jurisdictional-diversity.md
+  - Security:
+      - Overview: security/index.md
+      - Threat model: security/threat-model.md
+      - Privacy properties: security/privacy-properties.md
+      - Non-goals: security/non-goals.md
+      - Cryptographic assumptions: security/cryptographic-assumptions.md
+      - Audit status: security/audit-status.md
+      - Operational risks: security/operational-risks.md
+  - Prior Art:
+      - Overview: prior-art/index.md
+      - RFC 3161: prior-art/rfc-3161.md
+      - OpenTimestamps: prior-art/opentimestamps.md
+      - Sigstore Rekor: prior-art/sigstore-rekor.md
+      - Certificate Transparency: prior-art/certificate-transparency.md
+      - Blockchains: prior-art/blockchains.md
+      - Trusted timestamping authorities: prior-art/trusted-timestamping-authorities.md
+      - Comparison: prior-art/comparison.md
+  - API:
+      - Overview: api/index.md
+      - HTTP API: api/http-api.md
+      - CLI: api/cli.md
+      - Configuration: api/configuration.md
+      - Proof format: api/proof-format.md
+      - Error handling: api/error-handling.md
+  - Guides:
+      - Overview: guides/index.md
+      - Timestamp a file: guides/timestamp-a-file.md
+      - Timestamp a message: guides/timestamp-a-message.md
+      - Timestamp a release: guides/timestamp-a-release.md
+      - Journalist workflow: guides/journalist-workflow.md
+      - Research priority: guides/research-priority.md
+      - Human rights records: guides/human-rights-records.md
+      - Software distribution: guides/software-distribution.md
+      - Freebird rate limiting: guides/freebird-rate-limiting.md
+  - Roadmap: roadmap.md
+  - Contributing: contributing.md
+  - License: license.md

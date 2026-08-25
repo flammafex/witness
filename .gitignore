@@ -1,6 +1,9 @@
 # Rust build artifacts
 /target/
 
+# MkDocs build output
+/site/
+
 # Mac artifacts
 .DS_Store
 
