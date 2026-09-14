@@ -15,7 +15,7 @@ crate-type = ["cdylib", "rlib"]
 # Disable the `keygen` feature: verification never needs `OsRng`, and doing so
 # avoids the `getrandom` wasm32-unknown-unknown limitation entirely. Referenced
 # by path (not `.workspace = true`) so `default-features` can be overridden.
-witness-core = { path = "../witness-core", version = "0.8.0", default-features = false }
+witness-core = { path = "../witness-core", version = "0.8.5", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 hex.workspace = true

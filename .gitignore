@@ -35,3 +35,5 @@ examples/witness*.json
 # Node / TypeScript SDK
 node_modules/
 sdk/ts/dist/
+
+/.ignore

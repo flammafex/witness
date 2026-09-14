@@ -119,6 +119,8 @@ impl WitnessNodeConfig {
 mod tests {
     use super::*;
 
+    static CONFIG_TEST_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
     fn write_config(signature_scheme: Option<&str>) -> std::path::PathBuf {
         let mut value = serde_json::json!({
             "id": "witness-1",
@@ -130,9 +132,13 @@ mod tests {
             value["signature_scheme"] = serde_json::Value::String(signature_scheme.into());
         }
 
+        // Parallel tests in this process share a pid and the system clock can
+        // tick coarsely, so a counter guarantees a unique temp path.
+        let counter = CONFIG_TEST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "witness-node-config-{}-{}.json",
+            "witness-node-config-{}-{}-{}.json",
             std::process::id(),
+            counter,
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()

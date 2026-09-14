@@ -1,7 +1,7 @@
 asyncapi: 2.6.0
 info:
   title: Witness Gateway WebSocket Events
-  version: 0.8.0
+  version: 0.8.5
   description: |-
     Push event stream for the Witness quorum timestamper. Clients connect to
     `/ws/events` and receive an `AttestationEvent` whenever a new attestation
