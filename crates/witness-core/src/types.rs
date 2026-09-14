@@ -74,8 +74,7 @@ pub struct WitnessSignature {
     /// ID of the witness that signed
     pub witness_id: String,
 
-    /// Signature bytes (Ed25519 64 bytes or BLS 48 bytes / 96 lowercase hex
-    /// characters, depending on network configuration).
+    /// Ed25519 signature bytes.
     #[serde(with = "crate::serde_hex::vec")]
     #[schemars(with = "String")]
     #[cfg_attr(feature = "openapi", schema(value_type = String))]
@@ -88,12 +87,12 @@ pub struct WitnessSignature {
 pub struct SignedAttestation {
     pub attestation: Attestation,
 
-    /// Signatures (multi-sig or aggregated)
+    /// Ed25519 multi-signatures.
     pub signatures: crate::signature_scheme::AttestationSignatures,
 }
 
 impl SignedAttestation {
-    /// Create new attestation with Ed25519 multi-sig
+    /// Create a new attestation with an empty Ed25519 multi-signature.
     pub fn new(attestation: Attestation) -> Self {
         Self {
             attestation,
@@ -101,21 +100,7 @@ impl SignedAttestation {
         }
     }
 
-    /// Create new attestation with BLS aggregated signature
-    pub fn new_with_aggregated(
-        attestation: Attestation,
-        signature: Vec<u8>,
-        signers: Vec<String>,
-    ) -> Self {
-        Self {
-            attestation,
-            signatures: crate::signature_scheme::AttestationSignatures::new_aggregated(
-                signature, signers,
-            ),
-        }
-    }
-
-    /// Add a signature (only works for multi-sig)
+    /// Add a witness signature.
     pub fn add_signature(&mut self, witness_id: String, signature: Vec<u8>) {
         self.signatures
             .add_signature_multisig(witness_id, signature);
@@ -124,11 +109,6 @@ impl SignedAttestation {
     /// Get count of signers
     pub fn signature_count(&self) -> usize {
         self.signatures.signer_count()
-    }
-
-    /// Check if using aggregated signatures
-    pub fn is_aggregated(&self) -> bool {
-        self.signatures.is_aggregated()
     }
 }
 
@@ -139,8 +119,7 @@ pub struct WitnessInfo {
     /// Unique identifier for this witness
     pub id: String,
 
-    /// Public key (Ed25519 32 bytes or BLS 96 bytes / 192 lowercase hex
-    /// characters, hex encoded).
+    /// Ed25519 public key (32 bytes, hex encoded).
     pub pubkey: String,
 
     /// HTTP endpoint for this witness
@@ -166,7 +145,7 @@ pub struct NetworkConfig {
     /// Minimum number of signatures required
     pub threshold: usize,
 
-    /// Signature scheme (ed25519 or bls)
+    /// Signature scheme (currently only `ed25519`).
     #[serde(default)]
     pub signature_scheme: crate::signature_scheme::SignatureScheme,
 
@@ -239,8 +218,7 @@ pub struct VerificationWitnessInfo {
     /// Unique witness identifier.
     pub id: String,
 
-    /// Public key (Ed25519 32 bytes or BLS 96 bytes / 192 lowercase hex
-    /// characters, hex encoded).
+    /// Ed25519 public key (32 bytes, hex encoded).
     pub pubkey: String,
 }
 
@@ -310,18 +288,9 @@ impl NetworkVerificationConfig {
                 )));
             }
 
-            let decoded = match self.signature_scheme {
-                crate::signature_scheme::SignatureScheme::Ed25519 => {
-                    crate::decode_public_key(&witness.pubkey)?
-                        .to_bytes()
-                        .to_vec()
-                }
-                crate::signature_scheme::SignatureScheme::BLS => {
-                    crate::decode_bls_public_key(&witness.pubkey)?
-                        .to_bytes()
-                        .to_vec()
-                }
-            };
+            let decoded = crate::decode_public_key(&witness.pubkey)?
+                .to_bytes()
+                .to_vec();
             if !decoded_keys.insert(decoded) {
                 return Err(crate::WitnessError::InvalidVerificationConfig(format!(
                     "duplicate decoded public key for witness '{}'",
@@ -339,27 +308,21 @@ impl NetworkVerificationConfig {
     }
 }
 
-/// Request to timestamp a hash
+/// Request to timestamp a hash.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TimestampRequest {
     /// SHA-256 hash to timestamp (hex encoded)
     pub hash: String,
-
-    /// Optional Freebird token for Sybil resistance
-    #[serde(default)]
-    pub freebird_token: Option<FreebirdToken>,
 }
 
 /// Request to create or retrieve the canonical attestation job for a hash.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
 pub struct CreateAttestationRequest {
     /// SHA-256 hash to attest (hex encoded).
     pub hash: String,
-
-    /// Optional Freebird token for Sybil resistance.
-    #[serde(default)]
-    pub freebird_token: Option<FreebirdToken>,
 }
 
 /// Durable lifecycle state of an attestation job.
@@ -396,44 +359,6 @@ pub struct AttestationJobResponse {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
-}
-
-/// Freebird token for anonymous authorization
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub struct FreebirdToken {
-    /// Base64url-encoded Freebird redemption token.
-    pub token_b64: String,
-}
-
-/// Configuration for Freebird integration
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FreebirdConfig {
-    /// Freebird verifier URL (e.g., "http://localhost:8082")
-    pub verifier_url: Option<String>,
-
-    /// Whether Freebird is required (false = permissive mode for dev)
-    #[serde(default)]
-    pub required: bool,
-
-    /// Whether to consume tokens on verification (default: true)
-    ///
-    /// If true, uses /v1/verify which records the nullifier and prevents reuse.
-    /// If false, uses /v1/check which validates without consumption.
-    /// Non-consuming mode should only be used for explicit proof-of-possession
-    /// use cases and requires strict rate limiting.
-    #[serde(default = "default_freebird_consume_tokens")]
-    pub consume_tokens: bool,
-
-    /// Permit local plaintext Freebird verifier URLs for development smoke tests.
-    ///
-    /// This must remain false for public deployments.
-    #[serde(default)]
-    pub allow_insecure_local: bool,
-}
-
-fn default_freebird_consume_tokens() -> bool {
-    true
 }
 
 /// Response from successful timestamp request
@@ -507,6 +432,8 @@ pub struct MerkleProofResponse {
     pub hash: String,
     pub proof: Vec<String>,
     pub index: usize,
+    /// Number of leaves in the batch used to construct this proof.
+    pub tree_size: u64,
     pub merkle_root: String,
     pub batch_id: u64,
 }
@@ -563,6 +490,48 @@ mod tests {
     }
 
     #[test]
+    fn attestation_requests_accept_normal_payloads() {
+        let create: CreateAttestationRequest = serde_json::from_str(r#"{"hash":"00"}"#).unwrap();
+        assert_eq!(create.hash, "00");
+
+        let timestamp: TimestampRequest = serde_json::from_str(r#"{"hash":"00"}"#).unwrap();
+        assert_eq!(timestamp.hash, "00");
+    }
+
+    #[test]
+    fn attestation_requests_reject_legacy_freebird_token_and_unknown_fields() {
+        for json in [
+            r#"{"hash":"00","freebird_token":{"token_b64":"legacy"}}"#,
+            r#"{"hash":"00","unexpected":"field"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<CreateAttestationRequest>(json).is_err(),
+                "CreateAttestationRequest should reject {json}"
+            );
+            assert!(
+                serde_json::from_str::<TimestampRequest>(json).is_err(),
+                "TimestampRequest should reject {json}"
+            );
+        }
+    }
+
+    #[test]
+    fn merkle_proof_response_requires_tree_size() {
+        let response = MerkleProofResponse {
+            hash: "aa".to_string(),
+            proof: vec![],
+            index: 0,
+            tree_size: 1,
+            merkle_root: "bb".to_string(),
+            batch_id: 7,
+        };
+        let mut wire = serde_json::to_value(response).unwrap();
+        assert_eq!(wire["tree_size"], 1);
+        wire.as_object_mut().unwrap().remove("tree_size");
+        assert!(serde_json::from_value::<MerkleProofResponse>(wire).is_err());
+    }
+
+    #[test]
     fn test_signed_attestation_with_multisig() {
         let attestation = Attestation {
             hash: [2u8; 32],
@@ -576,42 +545,22 @@ mod tests {
         signed.add_signature("witness-2".to_string(), vec![5, 6, 7, 8]);
 
         assert_eq!(signed.signature_count(), 2);
-        assert!(!signed.is_aggregated());
-
         // Serialize and deserialize
         let json = serde_json::to_string(&signed).unwrap();
         assert!(json.contains(r#""signature":"01020304""#));
-        let deserialized: SignedAttestation = serde_json::from_str(&json).unwrap();
-
-        assert_eq!(deserialized.signature_count(), 2);
-        assert!(!deserialized.is_aggregated());
-    }
-
-    #[test]
-    fn test_signed_attestation_with_aggregated() {
-        let attestation = Attestation {
-            hash: [3u8; 32],
-            timestamp: 1700000000,
-            network_id: "test".to_string(),
-            sequence: 1,
-        };
-
-        let signed = SignedAttestation::new_with_aggregated(
-            attestation,
-            vec![10, 20, 30, 40],
-            vec!["witness-1".to_string(), "witness-2".to_string()],
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            value["signatures"],
+            serde_json::json!({
+                "signatures": [
+                    { "witness_id": "witness-1", "signature": "01020304" },
+                    { "witness_id": "witness-2", "signature": "05060708" }
+                ]
+            })
         );
-
-        assert_eq!(signed.signature_count(), 2);
-        assert!(signed.is_aggregated());
-
-        // Serialize and deserialize
-        let json = serde_json::to_string(&signed).unwrap();
-        assert!(json.contains(r#""signature":"0a141e28""#));
         let deserialized: SignedAttestation = serde_json::from_str(&json).unwrap();
 
         assert_eq!(deserialized.signature_count(), 2);
-        assert!(deserialized.is_aggregated());
     }
 
     #[test]
@@ -669,6 +618,45 @@ mod tests {
         };
 
         assert!(bad_threshold.validate().is_err());
+    }
+
+    #[test]
+    fn network_configs_accept_ed25519_and_reject_legacy_bls() {
+        let pubkey = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&[9u8; 32])
+                .verifying_key()
+                .as_bytes(),
+        );
+        let config = NetworkConfig {
+            id: "config-net".to_string(),
+            witnesses: vec![WitnessInfo {
+                id: "w1".to_string(),
+                pubkey,
+                endpoint: "http://localhost".to_string(),
+                auth_token: None,
+            }],
+            threshold: 1,
+            signature_scheme: crate::SignatureScheme::Ed25519,
+            federation: Default::default(),
+            external_anchors: Default::default(),
+            federation_peers: vec![],
+        };
+        let mut network_json = serde_json::to_value(&config).unwrap();
+        assert_eq!(network_json["signature_scheme"], "ed25519");
+        assert!(serde_json::from_value::<NetworkConfig>(network_json.clone()).is_ok());
+
+        network_json["signature_scheme"] = serde_json::json!("bls");
+        assert!(serde_json::from_value::<NetworkConfig>(network_json).is_err());
+
+        let verification = config.verification_config().unwrap();
+        let mut verification_json = serde_json::to_value(&verification).unwrap();
+        assert_eq!(verification_json["signature_scheme"], "ed25519");
+        assert!(
+            serde_json::from_value::<NetworkVerificationConfig>(verification_json.clone()).is_ok()
+        );
+
+        verification_json["signature_scheme"] = serde_json::json!("bls");
+        assert!(serde_json::from_value::<NetworkVerificationConfig>(verification_json).is_err());
     }
 
     #[test]

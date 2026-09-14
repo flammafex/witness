@@ -2,7 +2,7 @@
 
 ## Responsibility
 
-Runnable, self-contained example Witness networks for development and demos. Every variant follows the same lifecycle — **setup** (build + generate keypairs/configs) → **start** (launch witness nodes + gateways in the background) → **demo** (drive the running network via the CLI to show behavior) → **stop** (kill by PID files with force-kill fallbacks). These scripts are the canonical way to exercise the three integration scenarios called out in AGENTS.md (threshold enforcement, witness failure, duplicate-hash handling) and to showcase feature variants: plain Ed25519 quorum signing, dual/triple independent networks, cross-network federation, and BLS signature aggregation.
+Runnable, self-contained example Witness networks for development and demos. Every variant follows the same lifecycle — **setup** (build + generate keypairs/configs) → **start** (launch witness nodes + gateways in the background) → **demo** (drive the running network via the CLI to show behavior) → **stop** (kill by PID files with force-kill fallbacks). These scripts are the canonical way to exercise the three integration scenarios called out in AGENTS.md (threshold enforcement, witness failure, duplicate-hash handling) and to showcase plain Ed25519 quorum signing, dual/triple independent networks, and cross-network federation.
 
 ## Design
 
@@ -32,25 +32,18 @@ All scripts assume they run from the workspace root (`PROJECT_ROOT="$(pwd)"`), u
 - **demo.sh**: requires the 9001 gateway; timestamps a file on Network A (and the same file on Network B for comparison), waits the 60s batch period plus 10s for cross-anchoring, then queries each gateway's `/v1/config` and prints the federation status. Documents the security thesis: forging now requires 2-of-3 witnesses in *all three* networks (6 witnesses across 3 operators).
 - **stop.sh**: PID-based stop for the 9 witnesses + 3 gateways, with `pkill -f "witness-.*federation"` fallbacks.
 
-### `bls/` — BLS signature aggregation (`setup.sh`, `start.sh`, `demo.sh`, `stop.sh`)
-
-- **setup.sh**: self-locating (`PROJECT_ROOT` from `BASH_SOURCE`); generates **BLS** keypairs via `witness-node --generate-key --bls`, writes witness configs with `"signature_scheme": "bls"` (ports **8001–8003**, `network_id` `bls-network`), `network.json` with `signature_scheme: bls` + threshold 2, and a `gateway.json`. Note it cleans old `witness-*`/`gateway*`/`network.json` artifacts first.
-- **start.sh**: starts the 3 witnesses and the gateway on port **9000** — the gateway is launched from env (`NETWORK_CONFIG=.../network.json`, `DATABASE_URL=sqlite:.../gateway.db`) rather than CLI args. Verifies each process is alive and reports failures.
-- **demo.sh**: explains the pitch (Ed25519: 3 sigs = 192 bytes; BLS `min_sig`: 1 aggregated G1 sig = 48 bytes, 75% signature-byte savings); attests a test file via the `witness` CLI, checks `status` JSON for the `{ signature, signers }` BLS aggregate, then verifies the extracted signed attestation.
-- **stop.sh**: PID-based stop + `pkill -f "witness-.*bls/..."` fallbacks.
-
 ## Flow
 
 Common lifecycle per network variant:
 
 1. **setup** — build release binaries, generate N keypairs + auth tokens, emit `witness*.json` + `network.json` (and gateway config where applicable).
-2. **start** — check for `network.json`, build if needed, launch witness nodes (background, PID files, logs), sleep for readiness, then launch gateway(s) with `--config network.json --port P --database gateway.db` (or env vars in the bls variant).
-3. **demo** — curl a `/health` to confirm liveness, create a test file, timestamp it through `witness-cli`, look it up by hash, verify the attestation (standard); the federation demo adds a 70s batch/cross-anchor wait plus `/v1/config` federation introspection; the bls demo inspects the aggregated-signature JSON.
+2. **start** — check for `network.json`, build if needed, launch witness nodes (background, PID files, logs), sleep for readiness, then launch gateway(s) with `--config network.json --port P --database gateway.db` and the required `WITNESS_JOB_SIGNING_WINDOW_SECS` environment setting (300 seconds by default in examples).
+3. **demo** — curl a `/health` to confirm liveness, create a test file, timestamp it through `witness-cli`, look it up by hash, verify the attestation (standard); the federation demo adds a 70s batch/cross-anchor wait plus `/v1/config` federation introspection.
 4. **stop** — kill by PID files (graceful then `-9`), remove PID files, `pkill -f` fallback sweep.
 
 ## Integration
 
 - Exercises the same binaries that production runs: `crates/witness-node`, `crates/witness-gateway`, `crates/witness-cli`. No special build paths — straight `cargo run --release -p <crate>`.
-- The standard network is what `cargo test`/example flows and `AGENTS.md`'s integration scenarios assume; `federation/` exercises the gateway's federation cross-anchoring and `bls/` exercises `witness-core`'s BLS aggregation paths end-to-end.
+- The standard network is what `cargo test`/example flows and `AGENTS.md`'s integration scenarios assume; `federation/` exercises the gateway's federation cross-anchoring.
 - `docker-compose.yaml`'s ephemeral `setup` service replicates `examples/setup.sh` inside a container (same keygen + `network.json` pattern).
 - The root deployment files (`Dockerfile`, `docker-compose*.yaml`, `docker-entrypoint-gateway.sh`) are documented in `configs/codemap.md`.

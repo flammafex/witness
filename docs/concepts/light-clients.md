@@ -8,10 +8,11 @@ signature scheme, and threshold.
 ## Attestation path
 
 For a basic result, the client verifies the threshold-signed attestation against
-`NetworkVerificationConfig`. For a batched result, it additionally fetches an
-inclusion proof from `GET /v1/proof/:hash` (or a full bundle from
-`GET /v1/bundle/:hash`) and checks the leaf, index, tree size, sibling path, and
-batch root using RFC 9162 rules.
+`NetworkVerificationConfig`. For a structurally consistent Merkle result, it
+additionally fetches an inclusion proof from `GET /v1/proof/:hash` (or a full
+bundle from `GET /v1/bundle/:hash`) and checks the leaf, index, tree size,
+sibling path, and batch root using RFC 9162 rules. This is self-consistency,
+not authentication that the batch was published or logged.
 
 ## Log path
 
@@ -45,7 +46,7 @@ detect alteration of signed/committed values.
 
 “Light” means less history and storage, not anonymous transport or zero trust.
 A client still trusts its initial configuration and the cryptographic
-assumptions of Ed25519/BLS and SHA-256. A proof does not recover the original
+assumptions of Ed25519 and SHA-256. A proof does not recover the original
 content from its hash.
 
 ## TODO — maintainer review

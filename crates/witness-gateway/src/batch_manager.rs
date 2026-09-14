@@ -3,8 +3,7 @@ use std::time::Duration;
 use tokio::time;
 use witness_core::{
     log::TreeHead, merkle::merkle_tree_hash, signature_scheme::AttestationSignatures,
-    AttestationBatch, MerkleTree, NetworkConfig, SignatureScheme, SignedAttestation,
-    SignedTreeHead,
+    AttestationBatch, MerkleTree, NetworkConfig, SignedAttestation, SignedTreeHead,
 };
 
 use crate::anchor_manager::AnchorManager;
@@ -224,27 +223,17 @@ impl BatchManager {
             );
         }
 
-        let signed_attestation = match self.config.signature_scheme {
-            SignatureScheme::Ed25519 => {
-                let mut signed = SignedAttestation::new(attestation.clone());
-                for r in responses {
-                    signed.add_signature(r.witness_id, r.signature);
-                }
-                signed
-            }
-            SignatureScheme::BLS => {
-                let signer_ids: Vec<String> =
-                    responses.iter().map(|r| r.witness_id.clone()).collect();
-                let sigs: Vec<Vec<u8>> = responses.into_iter().map(|r| r.signature).collect();
-                let aggregated = witness_core::aggregate_signatures_bls(&sigs)?;
-                SignedAttestation {
-                    attestation: attestation.clone(),
-                    signatures: AttestationSignatures::Aggregated {
-                        signature: aggregated,
-                        signers: signer_ids,
-                    },
-                }
-            }
+        let signed_attestation = SignedAttestation {
+            attestation: attestation.clone(),
+            signatures: AttestationSignatures {
+                signatures: responses
+                    .into_iter()
+                    .map(|response| witness_core::WitnessSignature {
+                        witness_id: response.witness_id,
+                        signature: response.signature,
+                    })
+                    .collect(),
+            },
         };
 
         // Defence in depth: refuse to persist an STH whose signatures don't
@@ -272,23 +261,20 @@ impl BatchManager {
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use blst::min_sig::SecretKey as BlsSecretKey;
     use ed25519_dalek::SigningKey;
     use std::collections::{HashMap, VecDeque};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Mutex;
     use witness_core::{
         encode_public_key, generate_keypair, sign_attestation, Attestation, SignResponse,
-        WitnessInfo, WitnessSignature,
+        SignatureScheme, WitnessInfo, WitnessSignature,
     };
 
-    /// Per-witness response script for the [`MockWitnessClient`]. Mirrors the
-    /// `reconciler` tests: real signatures for the configured scheme, garbage
-    /// bytes, or a hard error.
+    /// Per-witness response script for the [`MockWitnessClient`]. Real
+    /// signatures, garbage bytes, or a hard error.
     #[derive(Clone)]
     enum Action {
         Valid(Arc<SigningKey>),
-        BlsValid(Arc<BlsSecretKey>),
         Invalid,
         Error,
     }
@@ -331,10 +317,6 @@ mod tests {
                     witness_id: witness.id.clone(),
                     signature: sign_attestation(attestation, &key),
                 }),
-                Action::BlsValid(key) => Ok(SignResponse {
-                    witness_id: witness.id.clone(),
-                    signature: witness_core::sign_attestation_bls(attestation, &key),
-                }),
                 Action::Invalid => Ok(SignResponse {
                     witness_id: witness.id.clone(),
                     signature: vec![0; 64],
@@ -366,28 +348,6 @@ mod tests {
         })
     }
 
-    fn bls_config(keys: &[BlsSecretKey], threshold: usize) -> Arc<NetworkConfig> {
-        let witnesses = keys
-            .iter()
-            .enumerate()
-            .map(|(index, key)| WitnessInfo {
-                id: format!("w{}", index + 1),
-                pubkey: witness_core::encode_bls_public_key(&key.sk_to_pk()),
-                endpoint: format!("http://w{}.local", index + 1),
-                auth_token: Some("token".to_string()),
-            })
-            .collect();
-        Arc::new(NetworkConfig {
-            id: "network".to_string(),
-            witnesses,
-            threshold,
-            signature_scheme: SignatureScheme::BLS,
-            federation: Default::default(),
-            external_anchors: Default::default(),
-            federation_peers: vec![],
-        })
-    }
-
     /// Create a fresh in-memory storage, seed `leaves` as confirmed,
     /// unbatched attestations, close them into one batch, and return the
     /// storage plus the batch id. Uses the same fixture writer as the
@@ -405,7 +365,7 @@ mod tests {
             };
             let signed = SignedAttestation {
                 attestation,
-                signatures: AttestationSignatures::MultiSig {
+                signatures: AttestationSignatures {
                     signatures: vec![WitnessSignature {
                         witness_id: "w1".to_string(),
                         signature: vec![0u8; 64],
@@ -472,52 +432,6 @@ mod tests {
             )
             .is_ok(),
             "persisted Ed25519 STH must pass the client-facing verifier"
-        );
-    }
-
-    #[tokio::test]
-    async fn bls_sth_is_signed_and_persisted_when_threshold_met() {
-        let (key1, _) = witness_core::generate_bls_keypair();
-        let (key2, _) = witness_core::generate_bls_keypair();
-        let (key3, _) = witness_core::generate_bls_keypair();
-        let config = bls_config(&[key1.clone(), key2.clone(), key3.clone()], 3);
-        let leaves = [[1u8; 32], [2u8; 32], [3u8; 32]];
-        let (storage, batch_id) = storage_with_log(&config, &leaves).await;
-
-        let client = Arc::new(MockWitnessClient::new(HashMap::from([
-            (
-                "w1".to_string(),
-                VecDeque::from([Action::BlsValid(Arc::new(key1))]),
-            ),
-            (
-                "w2".to_string(),
-                VecDeque::from([Action::BlsValid(Arc::new(key2))]),
-            ),
-            (
-                "w3".to_string(),
-                VecDeque::from([Action::BlsValid(Arc::new(key3))]),
-            ),
-        ])));
-        let bm = BatchManager::new(config.clone(), storage.clone(), client);
-
-        bm.sign_and_store_sth(batch_id, 12345).await.unwrap();
-
-        let sth = storage
-            .get_latest_sth(&config.id)
-            .await
-            .unwrap()
-            .expect("STH should be persisted");
-        assert!(sth.signed_attestation.is_aggregated());
-        assert_eq!(sth.tree_head.tree_size, leaves.len() as u64);
-        assert_eq!(sth.tree_head.root_hash, merkle_tree_hash(&leaves));
-        assert_eq!(sth.tree_head.timestamp, 12345);
-        assert!(
-            witness_core::verify_signed_attestation(
-                &sth.signed_attestation,
-                &config.verification_config().unwrap(),
-            )
-            .is_ok(),
-            "persisted BLS STH must pass the client-facing verifier"
         );
     }
 

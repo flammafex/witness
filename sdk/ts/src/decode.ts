@@ -3,10 +3,9 @@
 // The union is discriminated by key presence (matching `witness-core`'s
 // explicit decoder in `signature_scheme.rs`):
 //
-// - a `signatures` array ⇒ MultiSig
-// - both `signature` and `signers` ⇒ Aggregated
-// - anything else (including payloads carrying *both* shapes' keys, partial
-//   shapes, or neither) ⇒ `DecodeError`
+// - a `signatures` array ⇒ Ed25519 MultiSig
+// - legacy aggregate keys (`signature`/`signers`), partial shapes, or neither
+//   ⇒ `DecodeError`
 //
 // This is stricter than implicit JSON-schema union coercion and is the same
 // rule the WASM verifier enforces when deserializing a `SignedAttestation`.
@@ -26,8 +25,7 @@ export interface DecodedWitnessSignature {
 
 /** The discriminated result of decoding an `AttestationSignatures` payload. */
 export type DecodedAttestationSignatures =
-  | { kind: 'multisig'; signatures: DecodedWitnessSignature[] }
-  | { kind: 'aggregated'; signature: Uint8Array; signers: string[] };
+  | { kind: 'multisig'; signatures: DecodedWitnessSignature[] };
 
 function hexVal(c: number): number {
   if (c >= 0x30 && c <= 0x39) return c - 0x30; // 0-9
@@ -79,29 +77,11 @@ export function decodeAttestationSignatures(json: string): DecodedAttestationSig
   }
 
   const hasSignatures = 'signatures' in obj;
-  const hasSignature = 'signature' in obj;
-  const hasSigners = 'signers' in obj;
-
-  if (hasSignatures && !hasSignature && !hasSigners) {
-    // MultiSig
+  if (hasSignatures && !('signature' in obj) && !('signers' in obj)) {
     if (!Array.isArray(obj.signatures)) {
       throw new DecodeError('ambiguous or malformed attestation signatures');
     }
     return { kind: 'multisig', signatures: obj.signatures.map(decodeWitnessSignature) };
-  }
-
-  if (!hasSignatures && hasSignature && hasSigners) {
-    // Aggregated
-    if (typeof obj.signature !== 'string' || !Array.isArray(obj.signers)) {
-      throw new DecodeError('ambiguous or malformed attestation signatures');
-    }
-    const signers = obj.signers.map((s) => {
-      if (typeof s !== 'string') {
-        throw new DecodeError('ambiguous or malformed attestation signatures');
-      }
-      return s;
-    });
-    return { kind: 'aggregated', signature: decodeHex(obj.signature), signers };
   }
 
   // Ambiguous (both shapes' keys), partial, or neither shape.

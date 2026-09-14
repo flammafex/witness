@@ -30,5 +30,5 @@ timing, user-agent, or proxy-log metadata; consider the publication and source-
 protection implications before contacting a public gateway.
 
 For sensitive work, use an appropriately controlled gateway and review the
-[threat model](../threat-model.md). Freebird can provide anonymous admission
-control, but it is not transport anonymity.
+[threat model](../threat-model.md). Witness does not provide transport
+anonymity; use deployment and network controls appropriate to the source.

@@ -5,10 +5,11 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use witness_core::{
     signature_scheme::AttestationSignatures, Attestation, NetworkConfig, SignResponse,
-    SignatureScheme, SignedAttestation, WitnessSignature,
+    SignedAttestation, WitnessSignature,
 };
 
 use crate::epoch::epoch_secs;
+pub use crate::job_policy::AttestationJobPolicy;
 use crate::storage::{JobClaim, Storage};
 use crate::traits::WitnessClientTrait;
 
@@ -176,16 +177,10 @@ impl AttestationWorker {
             if witness.auth_token.as_deref().unwrap_or_default().is_empty() {
                 anyhow::bail!("missing witness authentication token");
             }
-            let canonical_key = match self.config.signature_scheme {
-                SignatureScheme::Ed25519 => witness_core::decode_public_key(&witness.pubkey)
-                    .context("invalid Ed25519 witness public key")?
-                    .to_bytes()
-                    .to_vec(),
-                SignatureScheme::BLS => witness_core::decode_bls_public_key(&witness.pubkey)
-                    .context("invalid BLS witness public key")?
-                    .to_bytes()
-                    .to_vec(),
-            };
+            let canonical_key = witness_core::decode_public_key(&witness.pubkey)
+                .context("invalid Ed25519 witness public key")?
+                .to_bytes()
+                .to_vec();
             if !witness_keys.insert(canonical_key) {
                 anyhow::bail!("duplicate canonical witness public key");
             }
@@ -275,37 +270,18 @@ impl AttestationWorker {
         }
 
         responses.sort_by(|left, right| left.witness_id.cmp(&right.witness_id));
-        match self.config.signature_scheme {
-            SignatureScheme::Ed25519 => Ok(SignedAttestation {
-                attestation: attestation.clone(),
-                signatures: AttestationSignatures::MultiSig {
-                    signatures: responses
-                        .into_iter()
-                        .map(|response| WitnessSignature {
-                            witness_id: response.witness_id,
-                            signature: response.signature,
-                        })
-                        .collect(),
-                },
-            }),
-            SignatureScheme::BLS => {
-                let signers = responses
-                    .iter()
-                    .map(|response| response.witness_id.clone())
-                    .collect();
-                let signatures = responses
+        Ok(SignedAttestation {
+            attestation: attestation.clone(),
+            signatures: AttestationSignatures {
+                signatures: responses
                     .into_iter()
-                    .map(|response| response.signature)
-                    .collect::<Vec<_>>();
-                let aggregate = witness_core::aggregate_signatures_bls(&signatures)
-                    .context("BLS aggregation failed")?;
-                Ok(SignedAttestation::new_with_aggregated(
-                    attestation.clone(),
-                    aggregate,
-                    signers,
-                ))
-            }
-        }
+                    .map(|response| WitnessSignature {
+                        witness_id: response.witness_id,
+                        signature: response.signature,
+                    })
+                    .collect(),
+            },
+        })
     }
 
     fn verify_individual_response(
@@ -314,16 +290,8 @@ impl AttestationWorker {
         witness: &witness_core::WitnessInfo,
         response: &SignResponse,
     ) -> Result<()> {
-        match self.config.signature_scheme {
-            SignatureScheme::Ed25519 => {
-                let public_key = witness_core::decode_public_key(&witness.pubkey)?;
-                witness_core::verify_signature(attestation, &response.signature, &public_key)?;
-            }
-            SignatureScheme::BLS => {
-                let public_key = witness_core::decode_bls_public_key(&witness.pubkey)?;
-                witness_core::verify_signature_bls(attestation, &response.signature, &public_key)?;
-            }
-        }
+        let public_key = witness_core::decode_public_key(&witness.pubkey)?;
+        witness_core::verify_signature(attestation, &response.signature, &public_key)?;
         Ok(())
     }
 }
@@ -358,15 +326,22 @@ impl Reconciler {
             };
 
             match outcome {
-                Ok(RunOutcome::Idle) => {}
+                Ok(RunOutcome::Idle) => {
+                    tokio::select! {
+                        biased;
+                        _ = self.cancel.cancelled() => break,
+                        _ = tokio::time::sleep(self.idle_interval) => {}
+                    }
+                }
                 Ok(outcome) => tracing::debug!(?outcome, "Attestation worker pass completed"),
-                Err(error) => tracing::warn!("Attestation worker pass failed: {error}"),
-            }
-
-            tokio::select! {
-                biased;
-                _ = self.cancel.cancelled() => break,
-                _ = tokio::time::sleep(self.idle_interval) => {}
+                Err(error) => {
+                    tracing::warn!("Attestation worker pass failed: {error}");
+                    tokio::select! {
+                        biased;
+                        _ = self.cancel.cancelled() => break,
+                        _ = tokio::time::sleep(self.idle_interval) => {}
+                    }
+                }
             }
         }
         tracing::info!("Attestation worker shutting down gracefully");
@@ -377,13 +352,14 @@ impl Reconciler {
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use blst::min_sig::SecretKey as BlsSecretKey;
     use ed25519_dalek::SigningKey;
     use std::collections::{HashMap, VecDeque};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use tokio::sync::Mutex;
-    use witness_core::{encode_public_key, generate_keypair, sign_attestation, WitnessInfo};
+    use witness_core::{
+        encode_public_key, generate_keypair, sign_attestation, SignatureScheme, WitnessInfo,
+    };
 
     struct ManualClock(AtomicU64);
 
@@ -421,7 +397,6 @@ mod tests {
     #[derive(Clone)]
     enum Action {
         Valid(Arc<SigningKey>),
-        BlsValid(Arc<BlsSecretKey>),
         Invalid,
         Mismatched(Arc<SigningKey>),
         Error,
@@ -461,10 +436,6 @@ mod tests {
                 Action::Valid(key) => Ok(SignResponse {
                     witness_id: witness.id.clone(),
                     signature: sign_attestation(attestation, &key),
-                }),
-                Action::BlsValid(key) => Ok(SignResponse {
-                    witness_id: witness.id.clone(),
-                    signature: witness_core::sign_attestation_bls(attestation, &key),
                 }),
                 Action::Invalid => Ok(SignResponse {
                     witness_id: witness.id.clone(),
@@ -531,54 +502,6 @@ mod tests {
         (storage, clock, client, config)
     }
 
-    async fn setup_bls_worker(
-        action_sets: Vec<Vec<Action>>,
-        threshold: usize,
-    ) -> (
-        Arc<Storage>,
-        Arc<ManualClock>,
-        Arc<MockWitnessClient>,
-        Arc<NetworkConfig>,
-    ) {
-        let storage = Arc::new(Storage::new("sqlite::memory:").await.unwrap());
-        storage.migrate().await.unwrap();
-        let mut witnesses = Vec::new();
-        let mut actions = HashMap::new();
-        for (index, witness_actions) in action_sets.into_iter().enumerate() {
-            let id = format!("w{}", index + 1);
-            let public_key = witness_actions
-                .iter()
-                .find_map(|action| match action {
-                    Action::BlsValid(key) => Some(key.sk_to_pk()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| witness_core::generate_bls_keypair().1);
-            witnesses.push(WitnessInfo {
-                id: id.clone(),
-                pubkey: witness_core::encode_bls_public_key(&public_key),
-                endpoint: format!("http://{id}"),
-                auth_token: Some("token".to_string()),
-            });
-            actions.insert(id, witness_actions.into());
-        }
-        let config = Arc::new(NetworkConfig {
-            id: "network".to_string(),
-            witnesses,
-            threshold,
-            signature_scheme: SignatureScheme::BLS,
-            federation: Default::default(),
-            external_anchors: Default::default(),
-            federation_peers: vec![],
-        });
-        let clock = Arc::new(ManualClock::new(100));
-        let client = Arc::new(MockWitnessClient {
-            actions: Mutex::new(actions),
-            signing_bytes: Mutex::new(Vec::new()),
-            cancelled_requests: Arc::new(AtomicUsize::new(0)),
-        });
-        (storage, clock, client, config)
-    }
-
     #[tokio::test]
     async fn invalid_responses_retry_then_valid_quorum_confirms_same_tuple() {
         let (key2, _) = generate_keypair();
@@ -614,16 +537,14 @@ mod tests {
         assert_eq!(worker.run_once().await.unwrap(), RunOutcome::Confirmed);
         let confirmed = storage.get_job(&hash).await.unwrap().unwrap();
         let signed = confirmed.signed_attestation.unwrap();
-        match signed.signatures {
-            AttestationSignatures::MultiSig { signatures } => assert_eq!(
-                signatures
-                    .iter()
-                    .map(|signature| signature.witness_id.as_str())
-                    .collect::<Vec<_>>(),
-                vec!["w2", "w3"]
-            ),
-            _ => panic!("expected Ed25519 signatures"),
-        }
+        let AttestationSignatures { signatures } = signed.signatures;
+        assert_eq!(
+            signatures
+                .iter()
+                .map(|signature| signature.witness_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["w2", "w3"]
+        );
         assert_eq!(confirmed.attestation, reserved.job.attestation);
 
         let bytes = client.signing_bytes.lock().await;
@@ -828,31 +749,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bls_canonical_key_dedup_rejects_alternate_text_encoding() {
-        let (key, public_key) = witness_core::generate_bls_keypair();
-        let (storage, clock, client, mut config) = setup_bls_worker(
-            vec![
-                vec![Action::BlsValid(Arc::new(key.clone()))],
-                vec![Action::BlsValid(Arc::new(key))],
-            ],
-            1,
-        )
-        .await;
-        Arc::make_mut(&mut config).witnesses[0].pubkey =
-            witness_core::encode_bls_public_key(&public_key);
-        Arc::make_mut(&mut config).witnesses[1].pubkey =
-            witness_core::encode_bls_public_key(&public_key).to_ascii_uppercase();
-        let hash = [11u8; 32];
-        storage.reserve_job(&hash, "network", 100).await.unwrap();
-        let worker = AttestationWorker::new(config, storage.clone(), client).with_clock(clock);
-        assert_eq!(worker.run_once().await.unwrap(), RunOutcome::Failed);
-        assert_eq!(
-            storage.get_job(&hash).await.unwrap().unwrap().status,
-            witness_core::types::AttestationJobStatus::Failed
-        );
-    }
-
-    #[tokio::test]
     async fn mismatched_returned_witness_id_is_rejected() {
         let (key, _) = generate_keypair();
         let (storage, clock, client, config) =
@@ -868,52 +764,6 @@ mod tests {
             .unwrap()
             .signed_attestation
             .is_none());
-    }
-
-    #[tokio::test]
-    async fn bls_individual_and_aggregate_verification_gate_confirmation() {
-        let (key2, _) = witness_core::generate_bls_keypair();
-        let (key3, _) = witness_core::generate_bls_keypair();
-        let (storage, clock, client, config) = setup_bls_worker(
-            vec![
-                vec![Action::Invalid, Action::Invalid],
-                vec![
-                    Action::BlsValid(Arc::new(key2.clone())),
-                    Action::BlsValid(Arc::new(key2)),
-                ],
-                vec![Action::Error, Action::BlsValid(Arc::new(key3))],
-            ],
-            2,
-        )
-        .await;
-        let hash = [8u8; 32];
-        storage.reserve_job(&hash, "network", 100).await.unwrap();
-        let worker = AttestationWorker::new(config.clone(), storage.clone(), client)
-            .with_clock(clock.clone());
-
-        assert_eq!(worker.run_once().await.unwrap(), RunOutcome::RetryScheduled);
-        assert!(storage
-            .get_job(&hash)
-            .await
-            .unwrap()
-            .unwrap()
-            .signed_attestation
-            .is_none());
-        clock.set(102);
-        assert_eq!(worker.run_once().await.unwrap(), RunOutcome::Confirmed);
-        let signed = storage
-            .get_job(&hash)
-            .await
-            .unwrap()
-            .unwrap()
-            .signed_attestation
-            .unwrap();
-        assert!(signed.is_aggregated());
-        assert!(witness_core::verify_signed_attestation(
-            &signed,
-            &config.verification_config().unwrap()
-        )
-        .is_ok());
     }
 
     #[tokio::test]

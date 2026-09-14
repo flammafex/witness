@@ -204,7 +204,7 @@ mod tests {
         let signature = key.sign(&attestation.to_bytes()).to_bytes().to_vec();
         let signed_attestation = SignedAttestation {
             attestation,
-            signatures: AttestationSignatures::MultiSig {
+            signatures: AttestationSignatures {
                 signatures: vec![crate::WitnessSignature {
                     witness_id: network.witnesses[0].id.clone(),
                     signature,

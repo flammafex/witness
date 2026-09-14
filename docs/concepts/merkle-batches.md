@@ -32,9 +32,10 @@ shows that the old tree is a prefix of the new tree.
 ## Implemented behavior
 
 The gateway exposes current or size-specific STHs, consistency proofs, log
-proofs, and attestation inclusion data. Batch closure and STH issuance are
-background operations; an attestation can be threshold-confirmed before it is
-batched.
+proofs, and attestation inclusion data. The batch proof endpoint includes the
+exact batch `tree_size` needed for position-aware verification. Batch closure
+and STH issuance are background operations; an attestation can be
+threshold-confirmed before it is batched.
 
 ## Assumptions
 

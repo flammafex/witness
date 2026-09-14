@@ -8,14 +8,14 @@ deployment. Do not commit keys, tokens, or secret-bearing `network.json` or
 
 ## Witness signing keys
 
-Each witness has one Ed25519 private key or one BLS12-381 secret key share.
+Each witness has one Ed25519 private key.
 Generate it with the node binary and a secure operating-system random source:
 
 ```bash
 target/release/witness-node --generate-key
-target/release/witness-node --generate-key --bls
 ```
 
+Legacy BLS configurations and aggregate receipts are unsupported and rejected.
 The private key belongs in the witness's protected `witness.json`; share only
 the public key with the network coordinator. The declared signature scheme and
 the gateway's `network.json` must agree. A private key compromise can let an

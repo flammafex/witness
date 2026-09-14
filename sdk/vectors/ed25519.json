@@ -118,7 +118,7 @@
     }
   ],
   "threshold": 2,
-  "version": 2,
+  "version": 3,
   "witnesses": [
     {
       "endpoint": "http://localhost",

@@ -34,8 +34,8 @@ reach the route. Trust forwarded client IP headers only behind a trusted proxy.
 
 ## Outbound requests and SSRF
 
-Federation, Freebird, and external anchors make outbound requests. The hardened
-client and resolver protect witness, federation, Freebird, and Internet Archive
+Federation and external anchors make outbound requests. The hardened client and
+resolver protect witness, federation, and Internet Archive
 paths. Trillian and DNS currently use unrestricted `reqwest`, and Ethereum
 performs URL preflight validation only. A malicious or mistaken destination
 could therefore reach internal services on those provider paths. Review every
@@ -44,12 +44,11 @@ do not weaken the hardened controls to make an unreviewed topology work.
 
 ## Availability and abuse
 
-Witnesses, gateways, SQLite disks, Freebird, federation peers, and external
+Witnesses, gateways, SQLite disks, federation peers, and external
 anchor providers may be unavailable. Threshold collection can fail or become
 slow when witnesses are unavailable. Gateway and node IP limits are defense in
-depth. Freebird is optional; consuming mode rejects reused tokens, while
-non-consuming mode requires another replay boundary. Freebird does not hide
-transport metadata.
+depth. Deployment-level admission controls and reverse-proxy policy remain
+operator responsibilities and do not hide transport metadata.
 
 ## Threshold and independence
 

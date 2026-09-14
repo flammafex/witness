@@ -23,15 +23,14 @@ deduplicates by hash, and atomically reserves the canonical tuple. A new or
 unconfirmed job is accepted for asynchronous processing. Lease-based workers
 retry witness calls with bounded backoff, and a confirmed response contains the
 threshold-signed attestation. A failed job is terminal. A duplicate confirmed
-job returns the existing attestation.
+job returns the existing attestation, and a duplicate expired job returns the
+same failed snapshot instead of creating a replacement tuple.
 
 The reservation timestamp is immutable; retries do not take a new timestamp.
-Witnesses reject timestamps outside `max_clock_skew` (300 seconds by default).
-After a prolonged outage, a reservation can therefore age beyond every
-witness's skew window and become impossible to confirm: the retry is terminal
-in effect even though the generic quorum failure path may continue to report the
-job as retryable. Operators must not interpret a later retry as refreshing the
-attestation's timestamp.
+`WITNESS_JOB_SIGNING_WINDOW_SECS` defines the exclusive signing deadline. When
+it expires, the gateway records terminal `failed` with
+`last_error: "signing_deadline_exceeded"`; it never refreshes the timestamp or
+silently keeps retrying an expired tuple.
 
 Each witness rejects a request whose timestamp is outside its configured clock
 skew (300 seconds by default) or whose network ID is wrong. This is a sanity

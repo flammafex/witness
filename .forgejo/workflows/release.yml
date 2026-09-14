@@ -27,7 +27,7 @@ jobs:
             cp "target/release/$bin" "$ROOT/bin/"
           done
 
-          cp README.md PRODUCTION.md TESTING.md SECURITY.md CONTRIBUTING.md CHANGELOG.md LICENSE "$ROOT/"
+          cp README.md TESTING.md SECURITY.md CONTRIBUTING.md CHANGELOG.md LICENSE "$ROOT/"
           cp -R docs examples configs "$ROOT/"
 
           tar -czf "dist/${ROOT}.tar.gz" "$ROOT"

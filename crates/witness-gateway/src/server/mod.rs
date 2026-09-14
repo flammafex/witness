@@ -10,14 +10,14 @@ use axum::{
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine};
-use dashmap::DashMap;
-use governor::{clock::DefaultClock, state::keyed::DashMapStateStore, Quota, RateLimiter};
+use governor::{DefaultDirectRateLimiter, DefaultKeyedRateLimiter, Quota, RateLimiter};
+use ipnet::IpNet;
 use metrics_exporter_prometheus::PrometheusHandle;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::broadcast;
 use tower_http::cors::CorsLayer;
 use witness_core::{
     Attestation, AttestationEvent, NetworkConfig, NetworkVerificationConfig, SignResponse,
@@ -26,7 +26,6 @@ use witness_core::{
 
 use crate::admin::{admin_router, AdminState};
 use crate::epoch::epoch_secs;
-use crate::freebird::FreebirdClient;
 use crate::metrics;
 use crate::real_ip::real_ip;
 use crate::storage::Storage;
@@ -54,11 +53,10 @@ pub mod openapi;
 struct AttestationState {
     config: Arc<NetworkConfig>,
     storage: Arc<Storage>,
-    freebird_client: Option<Arc<FreebirdClient>>,
     event_tx: broadcast::Sender<AttestationEvent>,
-    rate_limiter: Arc<RateLimiter<IpAddr, DashMapStateStore<IpAddr>, DefaultClock>>,
-    creation_locks: Arc<DashMap<[u8; 32], Arc<Mutex<()>>>>,
-    behind_proxy: bool,
+    rate_limiter: Arc<DefaultKeyedRateLimiter<IpAddr>>,
+    global_rate_limiter: Arc<DefaultDirectRateLimiter>,
+    trusted_proxies: Arc<Vec<IpNet>>,
 }
 
 /// State for /v1/federation/anchor POST — includes federation-specific rate limiter.
@@ -66,8 +64,8 @@ struct AttestationState {
 struct FederationState {
     config: Arc<NetworkConfig>,
     storage: Arc<Storage>,
-    rate_limiter: Arc<RateLimiter<IpAddr, DashMapStateStore<IpAddr>, DefaultClock>>,
-    behind_proxy: bool,
+    rate_limiter: Arc<DefaultKeyedRateLimiter<IpAddr>>,
+    trusted_proxies: Arc<Vec<IpNet>>,
     auth_store: Arc<FederationAuthStore>,
 }
 
@@ -92,8 +90,8 @@ struct CoreState {
 #[derive(Clone)]
 struct AdminAuthState {
     api_key: Arc<str>,
-    rate_limiter: Arc<RateLimiter<IpAddr, DashMapStateStore<IpAddr>, DefaultClock>>,
-    behind_proxy: bool,
+    rate_limiter: Arc<DefaultKeyedRateLimiter<IpAddr>>,
+    trusted_proxies: Arc<Vec<IpNet>>,
 }
 
 // ============================================================================
@@ -103,31 +101,51 @@ struct AdminAuthState {
 pub struct GatewayServer {
     config: Arc<NetworkConfig>,
     storage: Arc<Storage>,
-    freebird_client: Option<Arc<FreebirdClient>>,
     metrics_handle: PrometheusHandle,
     ws_auth_token: Option<Arc<str>>,
     metrics_token: Option<Arc<str>>,
-    behind_proxy: bool,
+    trusted_proxies: Arc<Vec<IpNet>>,
+    global_rate_limit_per_minute: u32,
 }
 
 impl GatewayServer {
     pub fn new(
         config: Arc<NetworkConfig>,
         storage: Arc<Storage>,
-        freebird_client: Option<Arc<FreebirdClient>>,
         metrics_handle: PrometheusHandle,
         ws_auth_token: Option<String>,
         metrics_token: Option<String>,
-        behind_proxy: bool,
+        trusted_proxies: Vec<IpNet>,
     ) -> Self {
+        Self::new_with_global_limit(
+            config,
+            storage,
+            metrics_handle,
+            ws_auth_token,
+            metrics_token,
+            trusted_proxies,
+            600,
+        )
+    }
+
+    pub fn new_with_global_limit(
+        config: Arc<NetworkConfig>,
+        storage: Arc<Storage>,
+        metrics_handle: PrometheusHandle,
+        ws_auth_token: Option<String>,
+        metrics_token: Option<String>,
+        trusted_proxies: Vec<IpNet>,
+        global_rate_limit_per_minute: u32,
+    ) -> Self {
+        assert!(global_rate_limit_per_minute > 0);
         Self {
             config,
             storage,
-            freebird_client,
             metrics_handle,
             ws_auth_token: ws_auth_token.map(Arc::<str>::from),
             metrics_token: metrics_token.map(Arc::<str>::from),
-            behind_proxy,
+            trusted_proxies: Arc::new(trusted_proxies),
+            global_rate_limit_per_minute,
         }
     }
 
@@ -152,13 +170,14 @@ impl GatewayServer {
         let attestation_state = AttestationState {
             config: self.config.clone(),
             storage: self.storage.clone(),
-            freebird_client: self.freebird_client.clone(),
             event_tx: event_tx.clone(),
             rate_limiter: Arc::new(RateLimiter::dashmap(Quota::per_minute(
                 NonZeroU32::new(30).unwrap(),
             ))),
-            creation_locks: Arc::new(DashMap::new()),
-            behind_proxy: self.behind_proxy,
+            global_rate_limiter: Arc::new(RateLimiter::direct(Quota::per_minute(
+                NonZeroU32::new(self.global_rate_limit_per_minute).unwrap(),
+            ))),
+            trusted_proxies: self.trusted_proxies.clone(),
         };
 
         let auth_store = Arc::new(FederationAuthStore::new());
@@ -175,7 +194,7 @@ impl GatewayServer {
             rate_limiter: Arc::new(RateLimiter::dashmap(Quota::per_minute(
                 NonZeroU32::new(10).unwrap(),
             ))),
-            behind_proxy: self.behind_proxy,
+            trusted_proxies: self.trusted_proxies.clone(),
             auth_store: auth_store.clone(),
         };
 
@@ -195,12 +214,19 @@ impl GatewayServer {
             }
         });
 
+        for limiter in [
+            attestation_state.rate_limiter.clone(),
+            federation_state.rate_limiter.clone(),
+        ] {
+            spawn_limiter_housekeeping(limiter, cancel.clone());
+        }
+
         let metrics_state = MetricsState {
             handle: self.metrics_handle,
             metrics_token: self.metrics_token.clone(),
         };
 
-        let behind_proxy = self.behind_proxy;
+        let trusted_proxies = self.trusted_proxies.clone();
 
         let mut app = Router::new()
             .route("/", get(self::routes::root_handler))
@@ -263,8 +289,9 @@ impl GatewayServer {
                 rate_limiter: Arc::new(RateLimiter::dashmap(Quota::per_minute(
                     NonZeroU32::new(5).unwrap(),
                 ))),
-                behind_proxy,
+                trusted_proxies: trusted_proxies.clone(),
             };
+            spawn_limiter_housekeeping(auth_state.rate_limiter.clone(), cancel.clone());
 
             app = app.nest(
                 "/admin",
@@ -305,7 +332,7 @@ async fn admin_auth_middleware(
         return admin_unauthorized_response();
     }
 
-    let client_ip = real_ip(request.headers(), addr, state.behind_proxy);
+    let client_ip = real_ip(request.headers(), addr, &state.trusted_proxies);
 
     // Rate-limit authenticated requests to prevent abuse of expensive admin operations
     if state.rate_limiter.check_key(&client_ip).is_err() {
@@ -318,6 +345,25 @@ async fn admin_auth_middleware(
     }
 
     next.run(request).await
+}
+
+fn spawn_limiter_housekeeping(
+    limiter: Arc<DefaultKeyedRateLimiter<IpAddr>>,
+    cancel: tokio_util::sync::CancellationToken,
+) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {
+                    limiter.retain_recent();
+                    limiter.shrink_to_fit();
+                }
+                _ = cancel.cancelled() => break,
+            }
+        }
+    });
 }
 
 fn is_admin_authorized(request: &Request, expected_key: &str) -> bool {

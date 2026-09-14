@@ -16,10 +16,11 @@ requires a matching peer configuration and checks the configured per-peer
 minimum. The configured federation threshold counts distinct verified peer
 networks.
 
-The `Federated` level is only reached when home batch inclusion verifies and
-the federation policy threshold is met. Federation is additional durability,
-not Byzantine consensus; it does not protect against collusion by enough
-witnesses or operators.
+The `Federated` level is only reached when home batch inclusion is structurally
+consistent and the federation policy threshold is met. The inclusion portion
+is `MerkleConsistent` evidence, not authenticated batching or a signed-log
+commitment. Federation is additional durability, not Byzantine consensus; it
+does not protect against collusion by enough witnesses or operators.
 
 ## External anchors
 

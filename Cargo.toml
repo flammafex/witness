@@ -32,7 +32,6 @@ schemars = "0.8"
 
 # Cryptography
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
-blst = "0.3"
 sha2 = "0.10"
 rand = "0.8"
 zeroize = { version = "1.8", features = ["derive", "zeroize_derive"] }
@@ -59,6 +58,7 @@ clap = { version = "4.4", features = ["derive", "env"] }
 
 # Rate limiting
 governor = "0.8"
+ipnet = "2"
 
 # OpenAPI documentation (witness-gateway `openapi` feature, default off)
 utoipa = { version = "5", features = ["yaml"] }

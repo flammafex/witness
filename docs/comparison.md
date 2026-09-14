@@ -19,7 +19,7 @@ multi-anchor anchoring + accountless + content-private + self-hostable.
 
 | Project | License | Self-Host? | Mechanism | Trust Model | Content-Private | Accountless | Quorum/Threshold | External Anchors | Active? |
 |---|---|---|---|---|---|---|---|---|---|
-| **Witness** | Apache-2.0 | Yes | Ed25519/BLS12-381 threshold sig + RFC 9162 STH | Federated quorum (m-of-n) | Yes (hash only) | Yes | **Yes (per-attestation)** | Internet Archive, Trillian, DNS, Ethereum | Yes (v0.6.0) |
+| **Witness** | Apache-2.0 | Yes | Ed25519 threshold multisignatures + RFC 9162 STH | Federated quorum (m-of-n) | Yes (hash only) | Yes | **Yes (per-attestation)** | Internet Archive, Trillian, DNS, Ethereum | Yes (v0.8.0) |
 | **OpenTimestamps** | LGPL-3.0 | Yes | Bitcoin OP_RETURN + Merkle aggregation | Bitcoin PoW (trust-minimized) | Yes | Yes | No | Bitcoin (core); Litecoin, Ethereum (partial) | Yes |
 | **Sigstore Rekor** | Apache-2.0 | Yes | RFC 6962 Merkle transparency log | Single log operator | Yes | No (OIDC for signing) | No (witness co-signing of checkpoints only) | RFC 3161 TSA | Yes (GA, v2) |
 | **Sigstore TSA** | Apache-2.0 | Yes | RFC 3161 (X.509/PKI) | Centralized TSA | Yes | Yes | No | No | Yes |
@@ -119,7 +119,7 @@ level, not per-entry.
 
 | Capability | Witness | Any single alternative? |
 |---|---|---|
-| Per-attestation threshold signing (m-of-n) | ✅ Ed25519 + BLS12-381 | ❌ None |
+| Per-attestation threshold signing (m-of-n) | ✅ Ed25519 | ❌ None |
 | Instant timestamps (50–150ms) | ✅ | ❌ (OTS ~10min; RFC 3161 TSAs ~100ms but centralized) |
 | Federation cross-anchoring | ✅ | ❌ None |
 | Multi-anchor external anchoring | ✅ IA, Trillian, DNS, Ethereum | Partial (OTS=Bitcoin; Chainpoint=BTC+ETH) |

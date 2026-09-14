@@ -31,14 +31,14 @@ leak content and identifiers elsewhere.
 - Federation inbound routes should use `federation.inbound_auth_token` before
   internet exposure.
 - Production traffic must use HTTPS at the edge. The gateway itself speaks
-  plain HTTP; trusted proxy handling is required before enabling
-  `WITNESS_BEHIND_PROXY`.
-- The built-in SSRF filter must remain enabled for Freebird, witness,
-  federation, and Internet Archive requests. Trillian and DNS anchor requests
+  plain HTTP; configure explicit trusted proxy CIDRs before accepting
+  `X-Forwarded-For`.
+- The built-in SSRF filter must remain enabled for witness, federation, and
+  Internet Archive requests. Trillian and DNS anchor requests
   currently use unrestricted `reqwest`, while Ethereum has URL preflight
   validation only; do not treat all external anchoring traffic as SSRF-safe.
-- Built-in per-IP limits are defense in depth. Public gateways need Freebird
-  or equivalent admission control when timestamp abuse is in scope.
+- Built-in per-IP/global limits are defense in depth. Public gateways need an
+  operator-controlled admission boundary when timestamp abuse is in scope.
 
 ## Read next
 
@@ -52,8 +52,6 @@ leak content and identifiers elsewhere.
 - [Audit status](audit-status.md) — unaudited status and known gaps.
 - [Operational risks](operational-risks.md) — deployment failure and trust
   boundaries.
-- [Freebird](../guides/freebird-rate-limiting.md) — the optional current anonymous rate-limiting
-  integration and its replay/privacy tradeoffs.
 
 For vulnerability reporting and version policy, see the repository's
 `SECURITY.md`. For production procedures, see the

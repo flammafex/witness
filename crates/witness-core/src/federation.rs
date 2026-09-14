@@ -323,7 +323,13 @@ pub struct FederatedVerifyResponse {
     pub message: String,
 }
 
-/// Level of verification achieved
+/// Level of verification achieved.
+///
+/// `MerkleConsistent` is deliberately limited to structural evidence: it says
+/// that the supplied leaf, path, tree size, and root are internally
+/// consistent. A proof bundle does not contain a signed tree head, so this
+/// level does not establish that the batch was published or committed to a
+/// transparency log.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 pub enum VerificationLevel {
     /// No attestation found
@@ -332,8 +338,9 @@ pub enum VerificationLevel {
     /// Basic: Threshold signatures from witnesses (Phase 1)
     Basic,
 
-    /// Batched: Included in merkle tree batch
-    Batched,
+    /// MerkleConsistent: Inclusion data is internally consistent, but is not
+    /// a published or authenticated log commitment.
+    MerkleConsistent,
 
     /// Federated: Cross-anchored by peer networks (Phase 2)
     Federated { peer_count: usize },
@@ -344,7 +351,9 @@ impl std::fmt::Display for VerificationLevel {
         match self {
             VerificationLevel::None => write!(f, "None"),
             VerificationLevel::Basic => write!(f, "Basic (threshold signatures)"),
-            VerificationLevel::Batched => write!(f, "Batched (merkle tree)"),
+            VerificationLevel::MerkleConsistent => {
+                write!(f, "MerkleConsistent (structural merkle proof)")
+            }
             VerificationLevel::Federated { peer_count } => {
                 write!(f, "Federated ({} peer networks)", peer_count)
             }
@@ -360,21 +369,31 @@ pub struct BatchInclusion {
     pub merkle_proof: MerkleProof,
 }
 
-/// Self-contained bundle proving the full chain of trust for a hash.
+/// Self-contained bundle carrying the independently verifiable evidence for a
+/// hash.
 ///
-/// All four layers are independently verifiable, so a client can confirm:
+/// The available layers are independently verifiable, so a client can confirm:
 /// - **Threshold signature** — the home network's witnesses signed the attestation.
-/// - **Batch inclusion** — the attestation was committed to a merkle root.
+/// - **Merkle consistency** — the supplied inclusion data is structurally
+///   consistent with a merkle root and batch size. This is unauthenticated
+///   structural evidence, not proof that the batch was published or committed
+///   to a log.
 /// - **Cross-anchors** — peer networks signed that root.
 /// - **External anchors** — the root was committed to external systems
 ///   (Internet Archive, Trillian, DNS, blockchain).
+///
+/// This bundle intentionally has no signed tree head. An inclusion proof by
+/// itself, including a fabricated singleton batch, cannot represent an
+/// authenticated batching or transparency-log commitment.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ProofBundle {
     /// Threshold-signed attestation from the home network
     pub signed_attestation: SignedAttestation,
 
-    /// Merkle inclusion proof, present once the attestation has been batched
+    /// Merkle inclusion data, present once the attestation has been batched.
+    /// Verification only establishes internal Merkle consistency; it does not
+    /// authenticate publication of the batch root.
     pub batch_inclusion: Option<BatchInclusion>,
 
     /// Cross-anchors from peer networks
@@ -403,13 +422,17 @@ pub struct ProofBundleVerification {
     pub verified_signatures: usize,
     /// Threshold required by the home network
     pub required_signatures: usize,
-    /// Whether the merkle inclusion proof verified, if present
+    /// Whether the supplied merkle inclusion data is internally consistent, if
+    /// present. `Some(true)` is structural evidence only; it is not a
+    /// published/log commitment because [`ProofBundle`] carries no STH.
     pub batch_inclusion_verified: Option<bool>,
     /// Per-peer verification status: `(witnessing_network, verified)`
     pub cross_anchors_verified: Vec<(String, bool)>,
     /// Number of external anchor proofs included (not cryptographically verified here)
     pub external_anchors_present: usize,
-    /// Highest level of verification achieved
+    /// Highest level of verification achieved. A structurally valid batch
+    /// inclusion reports [`VerificationLevel::MerkleConsistent`], not an
+    /// authenticated batching level.
     pub level: VerificationLevel,
 }
 
@@ -505,7 +528,7 @@ pub fn verify_proof_bundle(
             peer_count: verified_peer_count,
         }
     } else if batch_inclusion_verified == Some(true) {
-        VerificationLevel::Batched
+        VerificationLevel::MerkleConsistent
     } else {
         VerificationLevel::Basic
     };
@@ -558,7 +581,7 @@ mod tests {
         let signature = key.sign(&attestation.to_bytes()).to_bytes().to_vec();
         SignedAttestation {
             attestation,
-            signatures: AttestationSignatures::MultiSig {
+            signatures: AttestationSignatures {
                 signatures: vec![WitnessSignature {
                     witness_id: network.witnesses[0].id.clone(),
                     signature,
@@ -775,13 +798,16 @@ mod tests {
         let mut wrong_root = bundle.clone();
         wrong_root.cross_anchors[0].batch.merkle_root = [0xFF; 32];
         let wrong_root_result = verify_proof_bundle(&wrong_root, &cfg).unwrap();
-        assert_eq!(wrong_root_result.level, VerificationLevel::Batched);
+        assert_eq!(wrong_root_result.level, VerificationLevel::MerkleConsistent);
         assert!(!wrong_root_result.cross_anchors_verified[0].1);
 
         let mut wrong_network = bundle.clone();
         wrong_network.cross_anchors[0].batch.network_id = "unrelated".to_string();
         let wrong_network_result = verify_proof_bundle(&wrong_network, &cfg).unwrap();
-        assert_eq!(wrong_network_result.level, VerificationLevel::Batched);
+        assert_eq!(
+            wrong_network_result.level,
+            VerificationLevel::MerkleConsistent
+        );
         assert!(!wrong_network_result.cross_anchors_verified[0].1);
 
         let mut duplicate = bundle.clone();
@@ -804,7 +830,68 @@ mod tests {
         let mut below_threshold = cfg.clone();
         below_threshold.network.federation.peer_networks[0].min_witnesses = 2;
         let below_result = verify_proof_bundle(&bundle, &below_threshold).unwrap();
-        assert_eq!(below_result.level, VerificationLevel::Batched);
+        assert_eq!(below_result.level, VerificationLevel::MerkleConsistent);
         assert!(!below_result.cross_anchors_verified[0].1);
+    }
+
+    #[test]
+    fn fabricated_singleton_batch_is_only_merkle_consistent() {
+        let (home_cfg, home_key) = ed25519_network("home-net");
+        let leaf = [42u8; 32];
+        let attestation = Attestation::new(leaf, home_cfg.id.clone(), 1);
+        let signed = sign_with(&home_cfg, &home_key, attestation);
+        let tree = MerkleTree::new(vec![leaf]);
+        let root = tree.root();
+
+        let bundle = ProofBundle {
+            signed_attestation: signed,
+            batch_inclusion: Some(BatchInclusion {
+                batch: AttestationBatch {
+                    id: 999,
+                    network_id: home_cfg.id.clone(),
+                    merkle_root: root,
+                    period_start: 0,
+                    period_end: 1,
+                    attestation_count: 1,
+                },
+                merkle_proof: tree.inclusion_proof(0).unwrap(),
+            }),
+            cross_anchors: vec![],
+            external_anchors: vec![],
+        };
+        let config = ProofVerificationConfig {
+            network: home_cfg.verification_config().unwrap(),
+            peers: vec![],
+        };
+
+        let result = verify_proof_bundle(&bundle, &config).unwrap();
+
+        assert_eq!(result.batch_inclusion_verified, Some(true));
+        assert_eq!(result.level, VerificationLevel::MerkleConsistent);
+
+        // A singleton has an empty audit path, so anyone can fabricate this
+        // structural tuple around a signed leaf. The bundle has no STH and
+        // therefore cannot encode authenticated batching or log publication.
+        let wire = serde_json::to_value(&bundle).unwrap();
+        assert!(wire.get("sth").is_none());
+        assert!(wire.get("signed_tree_head").is_none());
+        assert!(bundle
+            .batch_inclusion
+            .as_ref()
+            .unwrap()
+            .merkle_proof
+            .siblings
+            .is_empty());
+    }
+
+    #[test]
+    fn verification_level_uses_merkle_consistent_wire_name() {
+        let json = serde_json::to_string(&VerificationLevel::MerkleConsistent).unwrap();
+        assert_eq!(json, "\"MerkleConsistent\"");
+        assert_eq!(
+            serde_json::from_str::<VerificationLevel>(&json).unwrap(),
+            VerificationLevel::MerkleConsistent
+        );
+        assert!(serde_json::from_str::<VerificationLevel>("\"Batched\"").is_err());
     }
 }

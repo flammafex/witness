@@ -4,7 +4,7 @@ info:
   description: |-
     Client-facing HTTP API for the Witness quorum timestamper.
 
-    All hashes and signatures are lowercase hex strings (no `0x` prefix). `AttestationSignatures` is an untagged union: a `signatures` array means Ed25519 multi-sig; both `signature` and `signers` means BLS aggregated. See docs/sdk-enhancement-spec.md §3.4–3.5 for the normative encoding rules.
+    All hashes and signatures are lowercase hex strings (no `0x` prefix). `AttestationSignatures` contains the ordinary Ed25519 signatures from each witness. See docs/sdk-enhancement-spec.md §3.4–3.5 for the normative encoding rules.
 
     Operator-facing routes (`/v1/federation/anchor`, `/metrics`, `/admin/*`) are intentionally not documented here. The WebSocket event stream is documented in docs/asyncapi.yaml.
   contact:
@@ -75,6 +75,8 @@ paths:
                 $ref: '#/components/schemas/AttestationJobResponse'
         '429':
           description: Rate limited
+        '503':
+          description: Active attestation capacity exhausted
   /v1/attestations/{hash}:
     get:
       tags:
@@ -433,40 +435,24 @@ components:
       - confirmed
       - failed
     AttestationSignatures:
-      oneOf:
-      - type: object
-        description: Ed25519 multi-signature (one signature per witness)
-        required:
-        - signatures
-        properties:
-          signature:
-            type: object
-            enum: []
-          signatures:
-            type: array
-            items:
-              $ref: '#/components/schemas/WitnessSignature'
-          signers:
-            type: object
-            enum: []
-      - type: object
-        description: BLS aggregated signature (single signature from multiple witnesses)
-        required:
-        - signature
-        - signers
-        properties:
-          signature:
-            type: string
-            description: Aggregated BLS signature (48 bytes / 96 lowercase hex characters).
-          signatures:
-            type: object
-            enum: []
-          signers:
-            type: array
-            items:
-              type: string
-            description: List of witness IDs that participated
-      description: Signatures on an attestation (multi-sig or aggregated)
+      type: object
+      description: |-
+        Ed25519 multi-signatures, one signature per witness.
+
+        This is intentionally a strict multisig-only type. Its serde shape is
+        `{ "signatures": [...] }`, so a `SignedAttestation` retains the existing
+        nested wire shape `{ "signatures": { "signatures": [...] } }`.
+      required:
+      - signatures
+      properties:
+        signature:
+          not: {}
+        signers:
+          not: {}
+        signatures:
+          type: array
+          items:
+            $ref: '#/components/schemas/WitnessSignature'
     BatchInclusion:
       type: object
       description: Inclusion of an attestation in a batch's merkle tree.
@@ -484,14 +470,10 @@ components:
       required:
       - hash
       properties:
-        freebird_token:
-          oneOf:
-          - type: 'null'
-          - $ref: '#/components/schemas/FreebirdToken'
-            description: Optional Freebird token for Sybil resistance.
         hash:
           type: string
           description: SHA-256 hash to attest (hex encoded).
+      additionalProperties: false
     CrossAnchor:
       type: object
       description: |-
@@ -570,15 +552,6 @@ components:
           items:
             $ref: '#/components/schemas/PeerNetworkVerificationInfo'
           description: Public gateway discovery information for configured peers.
-    FreebirdToken:
-      type: object
-      description: Freebird token for anonymous authorization
-      required:
-      - token_b64
-      properties:
-        token_b64:
-          type: string
-          description: Base64url-encoded Freebird redemption token.
     HealthResponse:
       type: object
       description: Response body for `GET /health`.
@@ -677,6 +650,7 @@ components:
       - hash
       - proof
       - index
+      - tree_size
       - merkle_root
       - batch_id
       properties:
@@ -695,6 +669,11 @@ components:
           type: array
           items:
             type: string
+        tree_size:
+          type: integer
+          format: int64
+          description: Number of leaves in the batch used to construct this proof.
+          minimum: 0
     NetworkConfigPublic:
       type: object
       description: |-
@@ -767,14 +746,22 @@ components:
     ProofBundle:
       type: object
       description: |-
-        Self-contained bundle proving the full chain of trust for a hash.
+        Self-contained bundle carrying the independently verifiable evidence for a
+        hash.
 
-        All four layers are independently verifiable, so a client can confirm:
+        The available layers are independently verifiable, so a client can confirm:
         - **Threshold signature** — the home network's witnesses signed the attestation.
-        - **Batch inclusion** — the attestation was committed to a merkle root.
+        - **Merkle consistency** — the supplied inclusion data is structurally
+          consistent with a merkle root and batch size. This is unauthenticated
+          structural evidence, not proof that the batch was published or committed
+          to a log.
         - **Cross-anchors** — peer networks signed that root.
         - **External anchors** — the root was committed to external systems
           (Internet Archive, Trillian, DNS, blockchain).
+
+        This bundle intentionally has no signed tree head. An inclusion proof by
+        itself, including a fabricated singleton batch, cannot represent an
+        authenticated batching or transparency-log commitment.
       required:
       - signed_attestation
       properties:
@@ -782,7 +769,10 @@ components:
           oneOf:
           - type: 'null'
           - $ref: '#/components/schemas/BatchInclusion'
-            description: Merkle inclusion proof, present once the attestation has been batched
+            description: |-
+              Merkle inclusion data, present once the attestation has been batched.
+              Verification only establishes internal Merkle consistency; it does not
+              authenticate publication of the batch root.
         cross_anchors:
           type: array
           items:
@@ -798,10 +788,13 @@ components:
           description: Threshold-signed attestation from the home network
     SignatureScheme:
       type: string
-      description: Signature scheme used by the network
+      description: |-
+        Signature scheme used by the network.
+
+        The field is retained in network configuration for wire compatibility, but
+        Ed25519 is the only accepted scheme.
       enum:
       - ed25519
-      - bls
     SignedAttestation:
       type: object
       description: Complete signed attestation with all witness signatures
@@ -813,7 +806,7 @@ components:
           $ref: '#/components/schemas/Attestation'
         signatures:
           $ref: '#/components/schemas/AttestationSignatures'
-          description: Signatures (multi-sig or aggregated)
+          description: Ed25519 multi-signatures.
     SignedTreeHead:
       type: object
       description: |-
@@ -871,9 +864,7 @@ components:
           description: Unique witness identifier.
         pubkey:
           type: string
-          description: |-
-            Public key (Ed25519 32 bytes or BLS 96 bytes / 192 lowercase hex
-            characters, hex encoded).
+          description: Ed25519 public key (32 bytes, hex encoded).
     VerifyRequest:
       type: object
       description: Request to verify an attestation
@@ -910,9 +901,7 @@ components:
       properties:
         signature:
           type: string
-          description: |-
-            Signature bytes (Ed25519 64 bytes or BLS 48 bytes / 96 lowercase hex
-            characters, depending on network configuration).
+          description: Ed25519 signature bytes.
         witness_id:
           type: string
           description: ID of the witness that signed

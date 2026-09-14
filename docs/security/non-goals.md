@@ -9,8 +9,7 @@ Witness does not currently provide:
   identifying metadata;
 - anonymity against an operator that correlates IP addresses, timing,
   User-Agent strings, application identifiers, or reverse-proxy logs;
-- protection from timestamp spam unless Freebird or equivalent admission
-  control is required; or
+- protection from timestamp spam beyond configured admission controls; or
 - tamper-evident operator logs outside the signed tree-head/proof model.
 
 Threshold signatures are not a substitute for independent operators, protected

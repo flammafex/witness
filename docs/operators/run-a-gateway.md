@@ -25,11 +25,13 @@ The gateway's relevant flags are:
 | `--admin-api-key` | environment | Admin credential |
 | `--ws-auth-token` | environment | WebSocket credential |
 | `--metrics-token` | environment | Metrics credential |
-| `--behind-proxy` | disabled | Trust forwarded client IPs |
+| `--trusted-proxy` | none | Repeatable trusted reverse-proxy CIDR |
+| `--global-rate-limit-per-minute` | `600` | Global attestation admission limit |
 
 Example with persistent local storage:
 
 ```bash
+WITNESS_JOB_SIGNING_WINDOW_SECS=300 \
 target/release/witness-gateway \
   --config /etc/witness/network.json \
   --host 127.0.0.1 \
@@ -37,10 +39,14 @@ target/release/witness-gateway \
   --database /var/lib/witness/gateway.db
 ```
 
+The signing window is required and must be greater than the 30-second worker
+lease. The example uses 300 seconds.
+
 The gateway speaks plain HTTP. For an internet-exposed service, terminate TLS
 at a trusted reverse proxy or load balancer, restrict operational routes
-there, and set `WITNESS_BEHIND_PROXY=true` (or `--behind-proxy`) only when the
-proxy is authoritative for `X-Forwarded-For`.
+there, and set `WITNESS_TRUSTED_PROXIES` (or repeat `--trusted-proxy`) only for
+the proxy CIDRs that are authoritative for `X-Forwarded-For`. For a local nginx
+upstream, use `WITNESS_TRUSTED_PROXIES=127.0.0.1/32`.
 
 ## Network and witness configuration
 
@@ -64,16 +70,17 @@ being persisted. The gateway has a 30 requests/minute/IP admission limit, but
 this is only defense in depth. See [abuse and rate limiting](abuse-and-rate-limiting.md).
 
 The timestamp is reserved once, at job creation, and is not refreshed on retry.
-If an outage lasts beyond the witnesses' `max_clock_skew` window (300 seconds
-by default), the old reservation cannot be signed when services return. Treat
-that retry as terminal in effect; do not expect the gateway to create a new
-timestamp for the same canonical job.
+Set the required `WITNESS_JOB_SIGNING_WINDOW_SECS`; when it expires, the stable
+terminal result is `status: "failed"` with
+`last_error: "signing_deadline_exceeded"`. Do not expect a new timestamp for
+the same canonical job; submitting the hash again returns that failed job
+instead of creating a replacement tuple.
 
 Configure admin, metrics, WebSocket, and federation authentication before
 exposure. With no WebSocket token, `/ws/events` is unauthenticated and
 immediately broadcasts the lowercase digest and reservation timestamp for each
 new reservation, before confirmation. The hardened outbound client is used for
-witness, federation, Freebird, and Internet Archive requests; Trillian and DNS
+witness, federation, and Internet Archive requests; Trillian and DNS
 use unrestricted `reqwest`, and Ethereum has URL preflight validation only.
 Review every configured outbound URL and treat provider-specific SSRF exposure
 as an operational risk.

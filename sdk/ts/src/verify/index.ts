@@ -120,7 +120,7 @@ export class WitnessVerifier {
    * Verify a self-contained `ProofBundle`.
    *
    * Returns a `ProofBundleVerification` describing the highest level achieved
-   * (none/basic/batched/federated). Throws only if the home network's threshold
+   * (None/Basic/MerkleConsistent/Federated). Throws only if the home network's threshold
    * signature is invalid; other layers are reported per-layer.
    */
   verifyBundle(bundle: ProofBundle): ProofBundleVerification {

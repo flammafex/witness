@@ -27,7 +27,8 @@ Run these commands from the repository root:
 
 `setup.sh` generates local witness keys and writes the example configuration.
 `start.sh` launches witnesses on ports `3001`–`3003` and the gateway on
-`http://localhost:8080`.
+`http://localhost:8080`, setting the required
+`WITNESS_JOB_SIGNING_WINDOW_SECS` to 300 seconds unless you override it.
 
 ## 3. Submit and poll a job
 
@@ -59,20 +60,25 @@ target/release/witness attest --hash "$HASH"
 
 ## 4. Save and verify the signed attestation
 
-Once the job is confirmed, save its response and extract the nested
-`signed_attestation` object. The example scripts use `jq` for this step:
+Once the job is confirmed, save its response. `verify` accepts the confirmed
+job snapshot directly; extracting the nested `signed_attestation` object is
+also supported:
 
 ```bash
 target/release/witness attest --hash "$HASH" --save /tmp/attestation.json
 jq -r '.signed_attestation' /tmp/attestation.json > /tmp/attestation-signed.json
 target/release/witness verify /tmp/attestation-signed.json
+# Equivalently: target/release/witness verify /tmp/attestation.json
 ```
 
 `verify` fetches the public verification configuration from the gateway and
 performs the signature check locally. A valid result prints `VALID`; an
-invalid result prints `INVALID` and exits non-zero. The saved job response is
-not itself the input to `verify`; the command expects the signed attestation
-JSON object extracted above.
+invalid result prints `INVALID` and exits non-zero in text mode or reports
+`"valid": false` and exits non-zero in JSON mode. Nonconfirmed or malformed job
+snapshots are rejected. The fetched configuration is a trust-on-first-use
+choice; use the separate `verify-proof --online` command only when that explicit
+online proof/configuration choice is intended, or use `verify-proof` with local
+configuration files for offline verification.
 
 ## 5. Run the bundled demo
 

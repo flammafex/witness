@@ -26,7 +26,7 @@ Each tarball contains:
 - `bin/witness`
 - `bin/witness-auditor`
 - `configs/`, `docs/`, `examples/`
-- `README.md`, `PRODUCTION.md`, `TESTING.md`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `LICENSE`
+- `README.md`, `TESTING.md`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `LICENSE`
 
 A `SHA256SUMS` file is published alongside the tarballs.
 
@@ -71,6 +71,20 @@ binaries from the Forgejo releases page.
   the public `NetworkVerificationConfig` trust-anchor shape. Witness endpoints,
   witness bearer tokens, and federation authentication tokens are not part of
   the response. `GET /v1/config` remains informational only.
+- **Auditor trust boundary:** `witness-auditor check` and `watch` require an
+  independently supplied, validated `NetworkVerificationConfig`; they never
+  use the audited gateway's `/v1/network` response as a trust anchor.
+- **CLI verification:** `witness verify` accepts direct signed attestations and
+  confirmed saved job snapshots, rejects malformed or nonconfirmed snapshots,
+  and exits non-zero for failed verification in both text and JSON modes.
+  `verify-proof --hash` verifies the fetched bundle's embedded hash matches the
+  requested hash. `verify-proof --online` remains an explicit online choice;
+  local `--network-config` files provide the offline alternative.
+- **Merkle proof level:** `/v1/proof/:hash` includes the exact batch `tree_size`.
+  `MerkleConsistent` means structural self-consistency only, not authenticated
+  batching or a signed-log commitment. `Basic` is home threshold verification;
+  `Federated` additionally requires valid structural inclusion and configured
+  distinct peer cross-anchors.
 - **Federation guarantees:** a `Federated` proof requires valid cross-anchor
   signatures from configured peer networks and pinned peer verification
   configs. The configured peer threshold is an independent durability layer,
@@ -83,6 +97,9 @@ binaries from the Forgejo releases page.
   challenge raises `AuthRequiredError` without reconnecting; a supplied token
   is replied with and the stream continues. Explicit close/abort cancels
   reconnect timers.
+- **BLS removal:** Witness now supports Ed25519 multisignatures only. Legacy BLS
+  configurations and BLS aggregate receipts are unsupported and rejected; no
+  compatibility migration is provided.
 
 ## SDK Version Compatibility
 
@@ -166,7 +183,6 @@ artifacts, and missing WASM before publishing.
 - Smoke-test Docker images if deployment assets changed.
 - Exercise the example network with `./examples/setup.sh`,
   `./examples/start.sh`, `./examples/demo.sh`, and `./examples/stop.sh`.
-- Test Freebird consuming mode against the current Freebird verifier.
 - Check release archives for accidental secrets or generated local state.
 
 ## Verification
@@ -207,11 +223,8 @@ A throwaway prototype crate (outside the repo, under a temp dir) compiled
 - **Toolchain:** `wasm32-unknown-unknown` target installed; `wasm-pack` present;
   `wasm-bindgen` not installed (not needed for the feasibility probe).
 - **Build: SUCCESS.** `witness-core` compiled to `wasm32-unknown-unknown`.
-- **`blst` wasm status: SUPPORTED.** `blst`'s `build.rs` detects `wasm32` and
-  switches to no-`std`, defines `__BLST_NO_ASM__` (no assembly), adds
-  `-ffreestanding`, and sets `SCRATCH_LIMIT`. `blst` compiled cleanly for wasm.
-- **Only blocker found: `getrandom`.** `witness-core`'s keygen functions
-  (`generate_bls_keypair`, `generate_keypair`) use `rand::OsRng`, which pulls in
+- **Only blocker found: `getrandom`.** `witness-core`'s keygen function
+  (`generate_keypair`) uses `rand::OsRng`, which pulls in
   `getrandom`. On `wasm32-unknown-unknown`, `getrandom` requires either its `js`
   feature (wasm-bindgen) or a custom shim. The **verification** functions never
   call OsRng, so a verification-only build can gate keygen behind a feature or
@@ -230,10 +243,6 @@ A throwaway prototype crate (outside the repo, under a temp dir) compiled
 ## Path B feasibility assessment (`@noble/curves`)
 
 - **Ed25519:** `@noble/curves/ed25519` — available.
-- **BLS12-381:** `@noble/curves/bls12-381` — available. Its `shortSignatures`
-  variant is exactly the `min_sig` orientation witness uses (48-byte G1
-  signatures, 96-byte G2 public keys). Custom DST is supported via
-  `hash(msg, DST)`.
 - **SHA-256:** `@noble/hashes` — available.
 - **Merkle / STH digest:** pure JS — available.
 - **Audit status:** noble-curves has been independently audited (Cure53,
@@ -241,13 +250,9 @@ A throwaway prototype crate (outside the repo, under a temp dir) compiled
 
 **Parameters that must be pinned for byte-parity** (from spec §3):
 
-- BLS DST (byte-exact): `WITNESS_BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_`
-  (`crates/witness-core/src/bls.rs`).
-- `min_sig` orientation: 48-byte G1 signatures, 96-byte G2 public keys.
-- Subgroup checks enabled on signature and public key.
-- Untagged-union discrimination (§3.5): presence of a `signatures` array ⇒
-  multi-sig; presence of both `signature` and `signers` ⇒ aggregated; anything
-  else (including payloads with both shapes' keys) ⇒ `DecodeError`.
+- Strict signature-shape decoding (§3.5): only the Ed25519 multisignature
+  `signatures` array is accepted; legacy BLS aggregate, partial, or ambiguous
+  payloads are rejected as `DecodeError`.
 - Hex encoding (§3.4): lowercase, no `0x` prefix; decoders accept mixed-case
   input and reject odd-length/non-hex strings; emitters canonicalize lowercase.
 - RFC 9162 Merkle domain separators (§3.6): leaves `SHA-256(0x00 ‖ leaf)`,
@@ -286,15 +291,13 @@ audit surface and must pass the §4.2 vector-parity gate before any release.
 - **Final bundle size:** the measured ~89 KB gzipped includes the full core; a
   pruned verification-only build should be re-measured in Phase 2 to confirm the
   final number.
-- **`blst` no-`std` mode:** `blst` compiles in no-`std` mode for wasm; confirm the
-  verification functions do not depend on `std`-only features that are disabled.
 
 ## Implementation status (Lane J)
 
 The Phase 0 decision is now implemented in `crates/witness-core-wasm`:
 
 - **Keygen gating:** `witness-core` gained a `keygen` feature (default on) that
-  gates `generate_keypair` / `generate_bls_keypair` (the only `OsRng` users).
+  gates `generate_keypair` (the only `OsRng` user).
   `witness-core-wasm` depends on `witness-core` with `default-features = false`,
   so the wasm build never pulls in `getrandom`. Default behavior is unchanged.
 - **Manual ABI:** the wasm crate uses `#[no_mangle] extern "C"` exports (no

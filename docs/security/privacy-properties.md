@@ -30,11 +30,8 @@ Do not include filenames, content, account identifiers, or other identifying
 metadata in a hash submission's surrounding application unless disclosure is
 acceptable. Witness cannot protect content leaked through another service.
 
-## Freebird tradeoff
+## Admission-control tradeoff
 
-Optional Freebird can make request eligibility unlinkable from issuance,
-depending on the verifier and token flow. It does not hide transport metadata
-or prevent an operator from correlating IP addresses, timing, User-Agent, and
-application identifiers. Consuming `/v1/verify` records token nullifiers;
-non-consuming `/v1/check` does not prevent reuse. Freebird's privacy property
-is therefore not anonymity against the gateway operator.
+Admission controls can reduce abuse but do not hide transport metadata or
+prevent an operator from correlating IP addresses, timing, User-Agent, and
+application identifiers. They are not anonymity against the gateway operator.

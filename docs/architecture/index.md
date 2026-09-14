@@ -20,6 +20,7 @@ has had an external security audit. Witness is pre-1.0 and unaudited.
 | [Workers](workers.md) | Durable leases, retries, batching, and asynchronous anchors |
 | [Storage model](storage-model.md) | SQLite records, migrations, WAL, and local-disk requirements |
 | [Anchoring model](anchoring-model.md) | Federation cross-anchors and external providers |
+| [External anchoring and durable jobs](external-anchoring-and-durable-jobs.md) | Proposed v2 anchor objects, provider jobs, APIs, and recovery semantics |
 | [Verification model](verification-model.md) | Local verification, RFC 9162 proofs, and the auditor |
 | [Deployment modes](deployment-modes.md) | Bare metal, Docker/nginx, Compose, and examples |
 
@@ -57,10 +58,10 @@ signing keys. Clients and auditors do not need private keys.
 
 The Cargo workspace contains these members:
 
-- `witness-core`: shared domain types, Ed25519 and BLS12-381 primitives,
+- `witness-core`: shared domain types, Ed25519 multisignature primitives,
   Merkle trees, RFC 9162 log types, and verification.
 - `witness-node`: the per-witness signing service.
-- `witness-gateway`: the main server, aggregation worker, storage, batching,
+- `witness-gateway`: the main server, threshold-signing worker, storage, batching,
   federation, and external anchoring implementation.
 - `witness-cli`: the `witness` client binary.
 - `witness-auditor`: the independent RFC 9162 STH-chain auditor binary.

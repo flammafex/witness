@@ -33,3 +33,7 @@ public federation policy. It is the input expected by local verification.
 and witness count, but no witness public keys. It is not sufficient as a trust
 anchor. A configuration fetched from a gateway is a trust-on-first-use choice;
 pin or independently review it when the trust anchor matters.
+
+This general online convenience does not apply to the independent auditor:
+`witness-auditor check` and `watch` require an independently supplied pinned
+configuration and never use the audited gateway's `/v1/network` response.

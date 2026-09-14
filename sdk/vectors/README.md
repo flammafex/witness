@@ -16,10 +16,9 @@ crypto parameters in spec §3 (the source of truth is the Rust code).
 |------|----------------------|
 | `to_bytes.json` | `Attestation::to_bytes()` — empty, multibyte (CJK/emoji), length-prefix-boundary `network_id`s |
 | `ed25519.json` | Ed25519 sign/verify — accepted + rejected (wrong key, tampered message, duplicate signer, unknown witness, below-threshold) |
-| `bls.json` | BLS keygen (fixed IKM), sign, aggregate, aggregated verify — rejected (DST mismatch, tampered aggregate, wrong signer set, invalid subgroup) |
 | `merkle.json` | RFC 9162 roots/inclusion/consistency for tree sizes 0..=17 — rejected (tampered root, wrong index, wrong tree size, truncated path) |
-| `sth.json` | STH digest construction + threshold-signed STHs per scheme |
-| `wire.json` | `AttestationSignatures` variants, hex adapters, enums, ambiguous/malformed union payloads |
+| `sth.json` | STH digest construction + Ed25519 threshold-signed STH |
+| `wire.json` | Ed25519 `AttestationSignatures`, hex adapters, enums, legacy aggregate/malformed payloads |
 
 Every file carries a `version` field. Bump it (and regenerate) whenever the
 vector format or the pinned §3 parameters change.
@@ -53,9 +52,9 @@ change: bump the minor version, **regenerate these vectors**, and note it in
 
 ## Strict discrimination (spec §3.5)
 
-`wire.json` includes an "ambiguous" payload carrying **both** the multi-sig
-shape (`signatures`) and the aggregated shape (`signature` + `signers`). Per
-the normative §3.5 rule this is a `DecodeError`, and the Rust
-`AttestationSignatures` decoder in `signature_scheme.rs` now rejects it (it is
-recorded in the `malformed[]` array). The TS SDK implements the same explicit
-discriminating decoder, so Rust and TS agree on strict discrimination.
+`wire.json` includes legacy aggregate payloads (`signature` and/or `signers`),
+including payloads carrying both the multi-sig and aggregate keys. These are
+rejected by the Rust `AttestationSignatures` decoder in
+`signature_scheme.rs` and recorded in the `malformed[]` array. The TS SDK
+implements the same explicit decoder, so Rust and TS agree that only the
+Ed25519 multi-signature shape is valid.

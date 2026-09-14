@@ -33,13 +33,17 @@ The response is a secret-free `NetworkVerificationConfig` containing:
 - `id`;
 - `witnesses`, each with `id` and `pubkey`;
 - `threshold`;
-- `signature_scheme`, `ed25519` or `bls`; and
+- `signature_scheme`, which is `ed25519`; and
 - public federation policy (`enabled`, `peer_networks`, and
   `cross_anchor_threshold`).
 
 It excludes witness endpoints, bearer tokens, inbound federation secrets, and
 external-anchor provider configuration. Peer gateway URLs used for public
 federation discovery may be present in `peer_networks`.
+
+Ed25519 multisignatures are the only supported signature representation. Legacy
+BLS configurations and BLS aggregate receipts are unsupported and rejected;
+they are not converted during configuration or receipt loading.
 
 ## Trust boundary
 

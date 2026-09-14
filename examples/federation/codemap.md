@@ -33,5 +33,4 @@ Clients timestamp via a gateway → the gateway batches pending hashes → every
 
 - Exercises the gateway's federation machinery in `crates/witness-gateway` (batch closing, outbound `/v1/federation/anchor` submission to peer gateways, countersignature collection) and the resulting federation-augmented attestation format in `crates/witness-core`.
 - The three gateways and their peer references mirror the production topology the nginx template supports: `configs/server/nginx.conf` restricts `/v1/federation/anchor` to `127.0.0.1` + `{{PEER_GATEWAY_1}}`/`{{PEER_GATEWAY_2}}` — the two-peer cross-anchor model this example runs is exactly the deployment shape that allowlist was built for.
-- Federation is a headline feature on the landing page (`landing/index.html`, "Independent networks can cross-anchor batches").
-- Sister example: `examples/bls/` shows the BLS aggregation variant; root `examples/setup.sh` shows the single-network Ed25519 baseline.
+- Root `examples/setup.sh` shows the single-network Ed25519 baseline.

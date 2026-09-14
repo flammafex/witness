@@ -34,22 +34,6 @@ export interface WasmExports {
     c: number,
     cl: number,
   ): number;
-  verify_signature_bls(
-    a: number,
-    al: number,
-    b: number,
-    bl: number,
-    c: number,
-    cl: number,
-  ): number;
-  verify_aggregated_signature_bls(
-    a: number,
-    al: number,
-    b: number,
-    bl: number,
-    c: number,
-    cl: number,
-  ): number;
   verify_inclusion(
     a: number,
     al: number,
@@ -168,12 +152,6 @@ export interface WitnessCoreModule {
     networkJson: string,
     peersJson: string,
   ): WasmResult<unknown>;
-  verifySignatureBls(attestationJson: string, sigHex: string, pkHex: string): WasmResult<true>;
-  verifyAggregatedSignatureBls(
-    attestationJson: string,
-    aggSigHex: string,
-    pksJson: string,
-  ): WasmResult<true>;
   verifyInclusion(
     leafHex: string,
     leafIndex: U64,
@@ -230,20 +208,6 @@ export async function loadWitnessCore(): Promise<WitnessCoreModule> {
         jsonInput(networkJson),
         jsonInput(peersJson),
       ]) as WasmResult<unknown>;
-    },
-    verifySignatureBls(attestationJson, sigHex, pkHex) {
-      return invokeWasm(exports, 'verify_signature_bls', [
-        jsonInput(attestationJson),
-        bytes(sigHex),
-        bytes(pkHex),
-      ]) as WasmResult<true>;
-    },
-    verifyAggregatedSignatureBls(attestationJson, aggSigHex, pksJson) {
-      return invokeWasm(exports, 'verify_aggregated_signature_bls', [
-        jsonInput(attestationJson),
-        bytes(aggSigHex),
-        jsonInput(pksJson),
-      ]) as WasmResult<true>;
     },
     verifyInclusion(leafHex, leafIndex, treeSize, siblingsJson, rootHex) {
       return invokeWasm(exports, 'verify_inclusion', [

@@ -21,17 +21,21 @@ SHA-256 values without a `0x` prefix.
 | `GET` | `/v1/attestations/{hash}` | Read a durable job snapshot |
 | `POST` | `/v1/verify` | Gateway verification opinion for a `SignedAttestation` |
 
-`POST /v1/attestations` accepts `{"hash":"<hex>","freebird_token":...}`.
-It returns `200` for a terminal job, `202` for pending/retryable work, and
-may return `429` for rate limiting. The gateway receives the digest, not the
-source content.
+`POST /v1/attestations` accepts `{"hash":"<hex>"}`. It returns `200` for a
+terminal job, `202` for pending/retryable work, and may return `429` for rate
+limiting or `503` with `{"error":"Active job capacity exhausted"}` when the
+bounded active-job limit is full. The gateway receives the digest, not the
+source content. A job whose immutable signing window expires is terminal
+`failed` with `last_error: "signing_deadline_exceeded"` and remains `200`.
+The failed job remains canonical for its hash; submitting that hash again
+returns the same failed snapshot and cannot create a replacement tuple.
 
 ## Proofs and anchors
 
 | Method | Path | Result |
 | --- | --- | --- |
 | `GET` | `/v1/bundle/{hash}` | Full `ProofBundle` |
-| `GET` | `/v1/proof/{hash}` | Batch `MerkleProofResponse` |
+| `GET` | `/v1/proof/{hash}` | Batch `MerkleProofResponse` (including exact `tree_size`) |
 | `GET` | `/v1/anchors/{hash}` | External-anchor proof array |
 
 The full bundle may be confirmed before batching; in that case its optional

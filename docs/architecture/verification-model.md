@@ -35,12 +35,11 @@ The verifier recomputes the canonical attestation bytes and checks the
 signature representation against the configured scheme:
 
 - Ed25519 requires unique known witness IDs and individually valid signatures.
-- BLS requires unique known signer IDs, aggregates the corresponding public
-  keys, and verifies the aggregate.
 
-Both paths require the configured threshold. A signature count in a JSON object
+The configured threshold is required. A signature count in a JSON object
 is not trusted merely because it is large; IDs, keys, scheme, message, and
-threshold are checked together.
+threshold are checked together. Legacy BLS configurations and aggregate receipts
+are unsupported and rejected.
 
 ## Proof-bundle levels
 
@@ -53,9 +52,13 @@ A `ProofBundle` can contain four layers:
 
 The verifier returns per-layer results and a highest achieved level. A bundle
 can be valid at the signature layer before batching; missing batch inclusion is
-not treated as a bad signature. A cross-anchor counts only when its peer
-configuration is supplied and its batch/root/network links are valid. External
-anchors are counted as present evidence, not fully verified provider proofs.
+not treated as a bad signature. A structurally valid inclusion is reported as
+`MerkleConsistent`, not authenticated batching, because the bundle contains no
+signed tree head or published-log commitment. A cross-anchor counts only when
+its peer configuration is supplied, the structural inclusion is valid, and its
+batch/root/network links are valid; the resulting level is `Federated` only
+when the configured distinct-peer threshold is met. External anchors are
+counted as present evidence, not fully verified provider proofs.
 
 ## RFC 9162 log
 
@@ -89,6 +92,8 @@ threshold signature and each RFC 9162 consistency proof, and stores accepted
 STHs and anomalies in its own SQLite database. It detects tree-size regression,
 same-size root changes, invalid STH signatures, and invalid consistency links.
 
-The auditor has no signing keys. Its public configuration is still a trust
-anchor: fetching that configuration from the audited gateway is a TOFU path, so
-operators should consider supplying an independently obtained configuration.
+The auditor has no signing keys. `check` and `watch` require an independently
+obtained, validated, and pinned `NetworkVerificationConfig` at startup. They
+never fetch or trust `/v1/network` from the gateway being audited; every STH
+signature and consistency proof is checked against the supplied pin. `status`
+and `history` only inspect persisted audit state and do not require the pin.

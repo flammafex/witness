@@ -27,7 +27,6 @@ timing, user-agent, and proxy metadata. Do not put names, locations, case IDs,
 or other identifying material into filenames or surrounding requests unless the
 risk has been reviewed.
 
-Freebird can make admission eligibility less linkable to issuance, but it does
-not hide transport metadata or make a deployment safe against a compromised
-operator. Follow the [threat model](../threat-model.md) and local safeguarding
-requirements before using a public service.
+No admission control hides transport metadata or makes a deployment safe against
+a compromised operator. Follow the [threat model](../threat-model.md) and local
+safeguarding requirements before using a public service.

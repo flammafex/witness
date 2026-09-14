@@ -1,6 +1,6 @@
 use axum::{http::StatusCode, response::IntoResponse, Json};
 
-use crate::freebird::FreebirdError;
+use crate::storage::ReserveJobError;
 
 pub enum AppError {
     InvalidHash,
@@ -11,11 +11,9 @@ pub enum AppError {
     InternalError,
     Unauthorized,
     RateLimited,
+    ActiveJobCapacity,
     DatabaseError(sqlx::Error),
     Other(anyhow::Error),
-    FreebirdTokenRequired,
-    FreebirdTokenInvalid,
-    FreebirdVerificationFailed(String),
 }
 
 impl From<sqlx::Error> for AppError {
@@ -30,14 +28,12 @@ impl From<anyhow::Error> for AppError {
     }
 }
 
-impl From<FreebirdError> for AppError {
-    fn from(e: FreebirdError) -> Self {
-        match e {
-            FreebirdError::TokenInvalid => AppError::FreebirdTokenInvalid,
-            FreebirdError::VerificationFailed(msg) => AppError::FreebirdVerificationFailed(msg),
-            FreebirdError::HttpError(e) => {
-                AppError::FreebirdVerificationFailed(format!("HTTP error: {}", e))
-            }
+impl From<ReserveJobError> for AppError {
+    fn from(error: ReserveJobError) -> Self {
+        match error {
+            ReserveJobError::Capacity => AppError::ActiveJobCapacity,
+            ReserveJobError::Database(error) => AppError::DatabaseError(error),
+            ReserveJobError::Other(error) => AppError::Other(error),
         }
     }
 }
@@ -74,6 +70,18 @@ impl IntoResponse for AppError {
                 StatusCode::TOO_MANY_REQUESTS,
                 "Too many requests".to_string(),
             ),
+            AppError::ActiveJobCapacity => {
+                let mut response = (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({ "error": "Active job capacity exhausted" })),
+                )
+                    .into_response();
+                response.headers_mut().insert(
+                    axum::http::header::RETRY_AFTER,
+                    axum::http::HeaderValue::from_static("1"),
+                );
+                return response;
+            }
             AppError::DatabaseError(e) => {
                 tracing::error!("Database error: {}", e);
                 (
@@ -86,21 +94,6 @@ impl IntoResponse for AppError {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "Internal error".to_string(),
-                )
-            }
-            AppError::FreebirdTokenRequired => (
-                StatusCode::UNAUTHORIZED,
-                "Freebird token required".to_string(),
-            ),
-            AppError::FreebirdTokenInvalid => (
-                StatusCode::FORBIDDEN,
-                "Freebird token invalid or already used".to_string(),
-            ),
-            AppError::FreebirdVerificationFailed(msg) => {
-                tracing::error!("Freebird verification failed: {}", msg);
-                (
-                    StatusCode::BAD_GATEWAY,
-                    "Freebird verification failed".to_string(),
                 )
             }
         };

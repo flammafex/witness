@@ -30,7 +30,6 @@ export type WitnessWireTypes =
   | ExternalAnchorsConfig
   | FederationConfig
   | FederationVerificationConfig
-  | FreebirdToken
   | LogConsistencyProof
   | LogInclusionProofResponse
   | MerkleProof
@@ -61,40 +60,24 @@ export type WitnessWireTypes =
  */
 export type AnchorProviderType = "internet_archive" | "trillian" | "dns_txt" | "blockchain";
 /**
- * Signatures on an attestation (multi-sig or aggregated)
- */
-export type AttestationSignatures =
-  | {
-      signature?: never;
-      signatures: WitnessSignature[];
-      signers?: never;
-    }
-  | {
-      /**
-       * Aggregated BLS signature (48 bytes / 96 lowercase hex characters).
-       */
-      signature: string;
-      signatures?: never;
-      /**
-       * List of witness IDs that participated
-       */
-      signers: string[];
-    };
-/**
  * Durable lifecycle state of an attestation job.
  */
 export type AttestationJobStatus = "pending" | "retryable" | "confirmed" | "failed";
 /**
- * Signature scheme used by the network
+ * Signature scheme used by the network.
+ *
+ * The field is retained in network configuration for wire compatibility, but Ed25519 is the only accepted scheme.
  */
-export type SignatureScheme = "ed25519" | "bls";
+export type SignatureScheme = "ed25519";
 /**
- * Level of verification achieved
+ * Level of verification achieved.
+ *
+ * `MerkleConsistent` is deliberately limited to structural evidence: it says that the supplied leaf, path, tree size, and root are internally consistent. A proof bundle does not contain a signed tree head, so this level does not establish that the batch was published or committed to a transparency log.
  */
 export type VerificationLevel =
   | "None"
   | "Basic"
-  | "Batched"
+  | "MerkleConsistent"
   | {
       Federated: {
         peer_count: number;
@@ -202,16 +185,26 @@ export interface AttestationJobResponse {
 export interface SignedAttestation {
   attestation: Attestation;
   /**
-   * Signatures (multi-sig or aggregated)
+   * Ed25519 multi-signatures.
    */
   signatures: AttestationSignatures;
+}
+/**
+ * Ed25519 multi-signatures, one signature per witness.
+ *
+ * This is intentionally a strict multisig-only type. Its serde shape is `{ "signatures": [...] }`, so a `SignedAttestation` retains the existing nested wire shape `{ "signatures": { "signatures": [...] } }`.
+ */
+export interface AttestationSignatures {
+  signature?: never;
+  signatures: WitnessSignature[];
+  signers?: never;
 }
 /**
  * A single witness's signature on an attestation
  */
 export interface WitnessSignature {
   /**
-   * Signature bytes (Ed25519 64 bytes or BLS 48 bytes / 96 lowercase hex characters, depending on network configuration).
+   * Ed25519 signature bytes.
    */
   signature: string;
   /**
@@ -256,22 +249,9 @@ export interface MerkleProof {
  */
 export interface CreateAttestationRequest {
   /**
-   * Optional Freebird token for Sybil resistance.
-   */
-  freebird_token?: FreebirdToken | null;
-  /**
    * SHA-256 hash to attest (hex encoded).
    */
   hash: string;
-}
-/**
- * Freebird token for anonymous authorization
- */
-export interface FreebirdToken {
-  /**
-   * Base64url-encoded Freebird redemption token.
-   */
-  token_b64: string;
 }
 /**
  * Cross-anchor attestation from a peer network.
@@ -471,6 +451,10 @@ export interface MerkleProofResponse {
   index: number;
   merkle_root: string;
   proof: string[];
+  /**
+   * Number of leaves in the batch used to construct this proof.
+   */
+  tree_size: U64;
 }
 /**
  * Network configuration
@@ -493,7 +477,7 @@ export interface NetworkConfig {
    */
   id: string;
   /**
-   * Signature scheme (ed25519 or bls)
+   * Signature scheme (currently only `ed25519`).
    */
   signature_scheme?: SignatureScheme & string;
   /**
@@ -518,7 +502,7 @@ export interface WitnessInfo {
    */
   id: string;
   /**
-   * Public key (Ed25519 32 bytes or BLS 96 bytes / 192 lowercase hex characters, hex encoded).
+   * Ed25519 public key (32 bytes, hex encoded).
    */
   pubkey: string;
 }
@@ -567,18 +551,20 @@ export interface VerificationWitnessInfo {
    */
   id: string;
   /**
-   * Public key (Ed25519 32 bytes or BLS 96 bytes / 192 lowercase hex characters, hex encoded).
+   * Ed25519 public key (32 bytes, hex encoded).
    */
   pubkey: string;
 }
 /**
- * Self-contained bundle proving the full chain of trust for a hash.
+ * Self-contained bundle carrying the independently verifiable evidence for a hash.
  *
- * All four layers are independently verifiable, so a client can confirm: - **Threshold signature** — the home network's witnesses signed the attestation. - **Batch inclusion** — the attestation was committed to a merkle root. - **Cross-anchors** — peer networks signed that root. - **External anchors** — the root was committed to external systems (Internet Archive, Trillian, DNS, blockchain).
+ * The available layers are independently verifiable, so a client can confirm: - **Threshold signature** — the home network's witnesses signed the attestation. - **Merkle consistency** — the supplied inclusion data is structurally consistent with a merkle root and batch size. This is unauthenticated structural evidence, not proof that the batch was published or committed to a log. - **Cross-anchors** — peer networks signed that root. - **External anchors** — the root was committed to external systems (Internet Archive, Trillian, DNS, blockchain).
+ *
+ * This bundle intentionally has no signed tree head. An inclusion proof by itself, including a fabricated singleton batch, cannot represent an authenticated batching or transparency-log commitment.
  */
 export interface ProofBundle {
   /**
-   * Merkle inclusion proof, present once the attestation has been batched
+   * Merkle inclusion data, present once the attestation has been batched. Verification only establishes internal Merkle consistency; it does not authenticate publication of the batch root.
    */
   batch_inclusion?: BatchInclusion | null;
   /**
@@ -599,7 +585,7 @@ export interface ProofBundle {
  */
 export interface ProofBundleVerification {
   /**
-   * Whether the merkle inclusion proof verified, if present
+   * Whether the supplied merkle inclusion data is internally consistent, if present. `Some(true)` is structural evidence only; it is not a published/log commitment because [`ProofBundle`] carries no STH.
    */
   batch_inclusion_verified?: boolean | null;
   /**
@@ -611,7 +597,7 @@ export interface ProofBundleVerification {
    */
   external_anchors_present: number;
   /**
-   * Highest level of verification achieved
+   * Highest level of verification achieved. A structurally valid batch inclusion reports [`VerificationLevel::MerkleConsistent`], not an authenticated batching level.
    */
   level: VerificationLevel;
   /**
@@ -637,13 +623,9 @@ export interface ProofVerificationConfig {
   peers: NetworkVerificationConfig[];
 }
 /**
- * Request to timestamp a hash
+ * Request to timestamp a hash.
  */
 export interface TimestampRequest {
-  /**
-   * Optional Freebird token for Sybil resistance
-   */
-  freebird_token?: FreebirdToken | null;
   /**
    * SHA-256 hash to timestamp (hex encoded)
    */

@@ -8,7 +8,6 @@ import type {
   AttestationJobResponse,
   AttestationJobStatus,
   ExternalAnchorProof,
-  FreebirdToken,
   LogConsistencyProof,
   LogInclusionProofResponse,
   MerkleProofResponse,
@@ -34,9 +33,6 @@ import { formatU64, parseWitnessJson, stringifyWitnessJson, toBigIntU64 } from '
 import { subscribeEvents, type EventsSubscription, type SubscribeOptions } from './ws.js';
 import type { U64 } from './types.generated.js';
 
-/** Freebird token input: a bare string is sugar for `{ tokenB64 }`. */
-export type FreebirdTokenInput = string | { tokenB64: string };
-
 /** Configuration for [`WitnessClient::waitForConfirmation`]. */
 export type PollConfig = {
   /** Base polling interval (ms). Default 2000. */
@@ -55,12 +51,6 @@ function toHex(bytes: Uint8Array): string {
   let out = '';
   for (const b of bytes) out += b.toString(16).padStart(2, '0');
   return out;
-}
-
-function normalizeFreebirdToken(input?: FreebirdTokenInput): FreebirdToken | undefined {
-  if (input === undefined) return undefined;
-  if (typeof input === 'string') return { token_b64: input };
-  return { token_b64: input.tokenB64 };
 }
 
 type RequestOptions = { signal?: AbortSignal; deadlineAt?: number };
@@ -232,21 +222,14 @@ export class WitnessClient {
    * Submit a hash for attestation. Idempotent: duplicate hashes return the
    * canonical existing job.
    */
-  async createAttestation(
-    hash: Uint8Array,
-    opts?: { freebirdToken?: FreebirdTokenInput },
-  ): Promise<AttestationJobResponse> {
+  async createAttestation(hash: Uint8Array): Promise<AttestationJobResponse> {
     WitnessClient.assertHash(hash);
-    const body = {
-      hash: toHex(hash),
-      freebird_token: normalizeFreebirdToken(opts?.freebirdToken),
-    };
     return this.request<AttestationJobResponse>(
       this.url('/v1/attestations'),
       {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: stringifyWitnessJson(body),
+        body: stringifyWitnessJson({ hash: toHex(hash) }),
       },
       false,
     );

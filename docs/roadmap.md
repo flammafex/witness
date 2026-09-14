@@ -10,7 +10,7 @@ Witness is pre-1.0, unaudited, and not Byzantine-fault-tolerant. Current known
 gaps are documented in the [threat model](threat-model.md) and
 [release notes](release.md). The present system includes threshold-signed
 attestations, RFC 9162 log proofs, optional federation and external anchors,
-the CLI/client verification path, and optional Freebird admission control; see
+the CLI/client verification path, and bounded deployment admission controls; see
 the [architecture overview](architecture/index.md).
 
 ## Candidate assurance work
@@ -31,9 +31,6 @@ the [architecture overview](architecture/index.md).
 - **TODO — maintainer review: public API schemas and versioned test vectors.**
   Decide which routes, proof forms, and compatibility guarantees are stable
   enough to publish.
-- **TODO — maintainer review: Freebird compatibility coverage.** Decide the
-  supported V4/V5 verifier matrix and maintain end-to-end tests against the
-  current verifier flows.
 - **TODO — maintainer review: federation operations.** Decide and document a
   supported token-rotation procedure, peer configuration lifecycle, and failure
   expectations.

@@ -9,7 +9,7 @@ use governor::{clock::DefaultClock, state::keyed::DashMapStateStore, Quota, Rate
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU32;
 use std::sync::Arc;
-use witness_core::{SignRequest, SignResponse, SignatureScheme};
+use witness_core::{SignRequest, SignResponse};
 
 use crate::config::WitnessNodeConfig;
 
@@ -121,25 +121,11 @@ async fn sign_handler(
         return Err(AppError::InvalidNetwork);
     }
 
-    // Sign the attestation based on signature scheme
-    let signature = match server.config.signature_scheme {
-        SignatureScheme::Ed25519 => {
-            let signing_key = server.config.ed25519_signing_key().map_err(|e| {
-                tracing::error!("Failed to get Ed25519 signing key: {}", e);
-                AppError::InternalError
-            })?;
-
-            witness_core::sign_attestation(&request.attestation, &signing_key)
-        }
-        SignatureScheme::BLS => {
-            let secret_key = server.config.bls_secret_key().map_err(|e| {
-                tracing::error!("Failed to get BLS secret key: {}", e);
-                AppError::InternalError
-            })?;
-
-            witness_core::sign_attestation_bls(&request.attestation, &secret_key)
-        }
-    };
+    let signing_key = server.config.ed25519_signing_key().map_err(|e| {
+        tracing::error!("Failed to get Ed25519 signing key: {}", e);
+        AppError::InternalError
+    })?;
+    let signature = witness_core::sign_attestation(&request.attestation, &signing_key);
 
     tracing::info!(
         "Signed attestation {} for hash {} using {}",
@@ -192,7 +178,9 @@ mod tests {
     use super::*;
     use axum::http::header::AUTHORIZATION;
     use std::net::SocketAddr;
-    use witness_core::{Attestation, NetworkConfig, SignedAttestation, WitnessInfo};
+    use witness_core::{
+        Attestation, NetworkConfig, SignatureScheme, SignedAttestation, WitnessInfo,
+    };
 
     const NETWORK_ID: &str = "test-net";
     const CURRENT_TOKEN: &str = "current-token";
@@ -217,14 +205,6 @@ mod tests {
         test_config(
             SignatureScheme::Ed25519,
             hex::encode(signing_key.to_bytes()),
-        )
-    }
-
-    fn bls_config() -> WitnessNodeConfig {
-        let (secret_key, _) = witness_core::generate_bls_keypair();
-        test_config(
-            SignatureScheme::BLS,
-            witness_core::encode_bls_secret_key(&secret_key),
         )
     }
 
@@ -458,26 +438,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(verified, 1);
-    }
-
-    #[tokio::test]
-    async fn bls_configuration_signs_and_verifies() {
-        let server = WitnessServer::new(bls_config());
-        let addr: SocketAddr = "127.0.0.1:4009".parse().unwrap();
-        let request = sign_request(NETWORK_ID, now());
-
-        let response = sign_success(
-            &server,
-            addr,
-            auth_headers(Some(CURRENT_TOKEN)),
-            request.clone(),
-        )
-        .await;
-
-        assert_eq!(response.witness_id, server.config.id);
-        let public_key = server.config.bls_public_key().unwrap();
-        witness_core::verify_signature_bls(&request.attestation, &response.signature, &public_key)
-            .expect("BLS signature should verify against the config's public key");
     }
 
     #[tokio::test]

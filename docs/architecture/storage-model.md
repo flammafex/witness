@@ -10,8 +10,6 @@ second busy timeout. Embedded migrations run on startup and are forward-only.
 | --- | --- |
 | `attestations` | Canonical hash, timestamp, network, sequence, job status, lease and retry fields |
 | `signatures` | Individual Ed25519 witness signatures keyed by hash and witness ID |
-| `aggregated_signatures` | One BLS aggregate per hash |
-| `aggregated_signers` | Ordered signer IDs for a BLS aggregate |
 | `sequences` | Per-network next sequence allocator |
 | `batches` | Batch ID, network, period, count, and Merkle root |
 | `batch_attestations` | Batch membership and Merkle index |
@@ -20,8 +18,8 @@ second busy timeout. Embedded migrations run on startup and are forward-only.
 | `cross_anchors` | Peer network and serialized peer signed attestation for a batch |
 | `external_anchor_proofs` | Provider, timestamp, provider JSON, and optional anchored bytes |
 
-The schema also retains compatibility migration logic for legacy BLS rows. New
-BLS data uses the dedicated aggregate tables.
+Legacy BLS configurations and aggregate receipts are unsupported and rejected;
+the current schema does not migrate or reinterpret them.
 
 ## Job state
 

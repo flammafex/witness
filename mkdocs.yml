@@ -1,4 +1,4 @@
-site_name: Witness
+site_name: 🙌 Witness
 site_description: Content-private, accountless quorum timestamping
 site_url: https://witnesses.now
 docs_dir: docs
@@ -62,6 +62,7 @@ nav:
       - Workers: architecture/workers.md
       - Storage model: architecture/storage-model.md
       - Anchoring model: architecture/anchoring-model.md
+      - External anchoring and durable jobs: architecture/external-anchoring-and-durable-jobs.md
       - Verification model: architecture/verification-model.md
       - Deployment modes: architecture/deployment-modes.md
   - Verification:
@@ -116,7 +117,6 @@ nav:
       - Research priority: guides/research-priority.md
       - Human rights records: guides/human-rights-records.md
       - Software distribution: guides/software-distribution.md
-      - Freebird rate limiting: guides/freebird-rate-limiting.md
   - Roadmap: roadmap.md
   - Contributing: contributing.md
   - License: license.md

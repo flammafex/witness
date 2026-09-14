@@ -6,9 +6,9 @@ use reqwest::{Client, RequestBuilder, StatusCode};
 use serde::de::{DeserializeOwned, Error as _};
 use witness_core::types::{AttestationJobResponse, AttestationJobStatus, CreateAttestationRequest};
 use witness_core::{
-    ExternalAnchorProof, FreebirdToken, LogConsistencyProof, LogInclusionProofResponse,
-    MerkleProofResponse, NetworkConfigPublic, NetworkVerificationConfig, ProofBundle,
-    SignedAttestation, SignedTreeHead, VerifyRequest, VerifyResponse,
+    ExternalAnchorProof, LogConsistencyProof, LogInclusionProofResponse, MerkleProofResponse,
+    NetworkConfigPublic, NetworkVerificationConfig, ProofBundle, SignedAttestation, SignedTreeHead,
+    VerifyRequest, VerifyResponse,
 };
 
 use crate::error::{Error, Result};
@@ -145,14 +145,9 @@ impl WitnessClient {
 
     /// Submit a hash for attestation. Idempotent: duplicate hashes return the
     /// canonical existing job.
-    pub async fn create_attestation(
-        &self,
-        hash: [u8; 32],
-        freebird_token: Option<FreebirdToken>,
-    ) -> Result<AttestationJobResponse> {
+    pub async fn create_attestation(&self, hash: [u8; 32]) -> Result<AttestationJobResponse> {
         let request = CreateAttestationRequest {
             hash: Self::hash_path(&hash),
-            freebird_token,
         };
         let req = self
             .client

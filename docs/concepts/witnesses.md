@@ -2,8 +2,8 @@
 
 ## Role
 
-A witness node is a separately operated signing service. It holds one private
-Ed25519 key or BLS secret key and exposes:
+A witness node is a separately operated signing service. It holds one Ed25519
+private key and exposes:
 
 - `POST /v1/sign` for authenticated signing;
 - `GET /v1/info` for its ID, public key, and network ID; and
@@ -27,9 +27,8 @@ Witnesses are signers, not consensus participants. They do not vote on a global
 state, exchange proposals, or decide which timestamp wins. The gateway gathers
 their independent signatures and applies the network threshold.
 
-The default scheme is Ed25519. In BLS mode, witnesses independently sign and the
-gateway aggregates their signatures into one BLS signature while retaining the
-list of signer IDs.
+The node uses Ed25519. Witnesses independently sign and the gateway collects
+their signatures into an Ed25519 multisignature while retaining each signer ID.
 
 ## Assumptions
 
@@ -47,6 +46,4 @@ request metadata.
 
 ## TODO — maintainer review
 
-Clarify the recommended physical and administrative separation of witnesses,
-and specify whether the BLS terminology should consistently say “aggregate of
-independent signatures” rather than imply a distributed threshold-key setup.
+Clarify the recommended physical and administrative separation of witnesses.

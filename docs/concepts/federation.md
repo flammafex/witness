@@ -21,11 +21,13 @@ explicit loopback development URLs, and outbound calls are SSRF-filtered.
 
 ## Implemented verification
 
-For a cross-anchor to count, its root, batch ID, home network ID, and witnessing
-network must link to the bundle's verified home batch. The peer signature must
-meet that peer's configured minimum, and the caller must supply the peer's
-verification configuration. Distinct verified peers must meet the home
-cross-anchor threshold for `VerificationLevel::Federated`.
+For a cross-anchor to count, the bundle's home inclusion must first be
+structurally valid. Its root, batch ID, home network ID, and witnessing network
+must link to that home batch. The peer signature must meet that peer's
+configured minimum, and the caller must supply the peer's verification
+configuration. Distinct verified peers must meet the home cross-anchor
+threshold for `VerificationLevel::Federated`; this level therefore includes
+structural Merkle consistency as well as the peer signatures.
 
 Missing or unavailable peer configurations reduce the achieved level; they do
 not get treated as valid anchors.

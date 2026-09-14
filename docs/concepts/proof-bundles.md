@@ -3,8 +3,7 @@
 A proof bundle is the portable JSON object returned by the gateway's
 `/v1/bundle/:hash` endpoint. It can contain four layers:
 
-1. **Home threshold signature:** the Ed25519 multi-signature or BLS aggregate
-   over the attestation.
+1. **Home threshold signature:** the Ed25519 multisignature over the attestation.
 2. **Batch inclusion:** an RFC 9162 Merkle proof connecting the attestation hash
    to a home-network batch root.
 3. **Federation cross-anchors:** signed commitments to that same batch root by
@@ -13,9 +12,13 @@ A proof bundle is the portable JSON object returned by the gateway's
 
 The core `verify_proof_bundle` function verifies the home signature, checks the
 batch leaf/index/tree-size/root linkage, and verifies each cross-anchor against
-the supplied peer configurations and per-peer minimums. It returns a level:
-`Basic`, `Batched`, or `Federated`; invalid optional layers lower the result or
-are reported per layer rather than silently becoming home-network signatures.
+the supplied peer configurations and per-peer minimums. It returns `Basic` for
+the home threshold signature, `MerkleConsistent` when the optional inclusion
+data is structurally self-consistent, or `Federated` when that structural
+evidence is accompanied by the configured distinct peer cross-anchors. The
+Merkle level is not authenticated batching: bundles contain no signed tree head
+or published-log commitment. Invalid optional layers lower the result or are
+reported per layer rather than silently becoming home-network signatures.
 
 The CLI can load a bundle from disk or fetch it, load a local verification
 configuration (or fetch one in online mode), load peer configurations, and run

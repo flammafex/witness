@@ -23,7 +23,7 @@ The allowlist model is *route-by-route* (not one blanket rule), split into tiers
 ### Root deployment files (covered here thematically)
 
 - **`Dockerfile`** — three-stage build:
-  - *Builder*: `rust:1.91` (pins the toolchain), `apt` installs `pkg-config` + `clang` (for `blst`/BLS), copies the whole workspace, then `cargo build --release`. Critically it sets `CARGO_PROFILE_RELEASE_LTO=off` and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16` to reduce build memory/time in containers — this **overrides** the root `[profile.release]` (`opt-level = 3`, `lto = true`, `codegen-units = 1`, see root `Cargo.toml`), so Docker artifacts are not the same as locally-built release binaries.
+  - *Builder*: `rust:1.91` (pins the toolchain), `apt` installs `pkg-config`, copies the whole workspace, then `cargo build --release`. Critically it sets `CARGO_PROFILE_RELEASE_LTO=off` and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16` to reduce build memory/time in containers — this **overrides** the root `[profile.release]` (`opt-level = 3`, `lto = true`, `codegen-units = 1`, see root `Cargo.toml`), so Docker artifacts are not the same as locally-built release binaries.
   - *`witness-node` runtime*: `debian:bookworm-slim`, non-root `witness` user, `/data` volume, `EXPOSE 3000`, default `CMD` `witness-node --config /data/node-config.json`.
   - *`witness-gateway` runtime*: additionally copies the `witness` CLI and `witness-auditor` binaries, installs `sqlite3` + `gosu`, uses `docker-entrypoint-gateway.sh` as `ENTRYPOINT`, `EXPOSE 8080`, default `CMD` `witness-gateway --config /data/network.json --database /data/gateway.db`.
 - **`docker-compose.yaml`** — pulls prebuilt images from the Forgejo registry (`git.carpocratian.org/sibyl/witness-node:latest`, `witness-gateway:latest`). An ephemeral `setup` service runs once (guarded by `if [ -f /data/network.json ]`) to generate 3 witness keypairs, auth tokens, and `network.json` (threshold 2, network `docker-net`) into the shared `witness-config` volume; then `witness-1..3` (port 3000, healthcheck on `/health`) and `gateway` (publishes `8080:8080`, config from `witness-config`, sqlite db on the persistent `gateway-data` volume, optional `.env`). Single `witness-net` bridge network.
@@ -40,7 +40,9 @@ The allowlist model is *route-by-route* (not one blanket rule), split into tiers
 ## Integration
 
 - `configs/server/nginx.conf` → reverse-proxies `crates/witness-gateway` (ports 8080 + API routes) and `crates/witness-node` (ports 3001–3003, sign/info routes). Route paths must stay in sync with `crates/witness-gateway/src/server/routes.rs` handlers.
+- The nginx template replaces, rather than appends, `X-Forwarded-For` with the
+  address nginx has resolved. The gateway must independently trust only nginx's
+  upstream CIDR via `WITNESS_TRUSTED_PROXIES`/`--trusted-proxy`.
 - `configs/server/nginx.conf` routes mirror the gateway API surface documented for clients (config/attestations/verify/anchors/proof) and must match the allowlist model enforced at the edge.
 - `Dockerfile` + `docker-compose*.yaml` → build/run the same `witness-node` and `witness-gateway` binaries; compose `setup` mirrors what `examples/setup.sh` does on bare metal.
 - Workspace release profile (`Cargo.toml [profile.release]`) is referenced by `Dockerfile` builds (which deliberately override LTO/codegen-units).
-- Nginx `/ws/events` route pairs with the live landing page ticker (`landing/index.html`), which connects to `wss://gateway.metacan.org/ws/events`.

@@ -22,12 +22,11 @@ client                 gateway                    witnesses
 ## 1. Hash admission
 
 `POST /v1/attestations` accepts a SHA-256 hash in the request model. The
-gateway performs a fast duplicate lookup and then repeats the lookup under an
-in-process per-hash lock. This avoids consuming a one-use optional Freebird
-admission token when the hash already has a canonical job.
+gateway performs duplicate lookup and atomically reserves the canonical job in
+SQLite. Existing jobs are returned without consuming active-job capacity.
 
-The gateway applies per-IP admission limiting and, when configured, verifies a
-Freebird token. It then reserves a job in SQLite. The stored attestation tuple
+The gateway applies per-IP and global admission limits, then reserves a job in
+SQLite. The stored attestation tuple
 contains:
 
 - the 32-byte hash;
@@ -52,15 +51,14 @@ to configured witnesses, and accepts only responses that have:
 
 Requests are collected until the configured threshold or the attempt deadline.
 Failed or insufficient attempts become retryable; configuration invariant
-failures become terminal failures. The lease prevents a stale worker from
-overwriting a later attempt.
+failures become terminal failures. Once the immutable signing window expires,
+the job becomes terminal with `last_error: "signing_deadline_exceeded"`. The
+lease prevents a stale worker from overwriting a later attempt.
 
 ## 3. Signed result
 
-For Ed25519, the gateway stores one signature record per witness. For BLS, it
-aggregates the valid signature bytes and stores the aggregate plus ordered
-signer IDs. Before marking the job confirmed, the gateway runs the same
-threshold verifier used by clients. A confirmed job exposes a
+The gateway stores one Ed25519 signature record per witness. Before marking the
+job confirmed, it runs the same threshold verifier used by clients. A confirmed job exposes a
 `SignedAttestation`; pending, retryable, and failed jobs do not expose one as a
 verified result.
 
@@ -84,7 +82,8 @@ verification.
 
 The gateway exposes separate proof surfaces:
 
-- `/v1/proof/:hash` for batch inclusion information;
+- `/v1/proof/:hash` for batch inclusion information, including the exact batch
+  `tree_size`;
 - `/v1/bundle/:hash` for a self-contained bundle;
 - `/v1/anchors/:hash` for external-anchor records;
 - `/v1/log/sth`, `/v1/log/sth/:tree_size`, `/v1/log/consistency`, and

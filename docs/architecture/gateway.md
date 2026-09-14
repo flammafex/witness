@@ -37,28 +37,22 @@ Bearer authentication still applies to witness and federation operations.
 
 ## Admission and deduplication
 
-Admission validates the hash, performs the duplicate checks, applies the
-gateway's per-IP rate limit, optionally calls Freebird, and reserves the
-canonical SQLite job. The reservation and per-network sequence allocation use
-one transaction. On a duplicate, the sequence allocation is rolled back and
-the existing tuple is returned.
+Admission validates the hash, applies the per-IP and global rate limits, and
+atomically reserves the canonical SQLite job subject to the active-job limit.
+The reservation and per-network sequence allocation use one transaction. On a
+duplicate, capacity is bypassed and the existing tuple is returned.
 
 When a new reservation commits, the gateway immediately broadcasts an
 `attestation` WebSocket event containing the lowercase digest and reserved
 timestamp. This broadcast is independent of threshold confirmation and is
 unauthenticated by default unless `WITNESS_WS_AUTH_TOKEN` is configured.
 
-Freebird is optional. In required mode, an absent or invalid token rejects the
-request. In consuming mode the gateway uses Freebird `/v1/verify`; in
-non-consuming mode it uses `/v1/check`. This is admission control, not a
-property of the attestation signature.
-
-## Aggregation and verification
+## Threshold signing and verification
 
 The reconciler performs the fan-out and accepts only valid, unique responses.
 The gateway verifies individual responses before aggregation and verifies the
-final `SignedAttestation` again before persistence. This applies to both
-Ed25519 multi-signatures and BLS aggregates. A witness response that has the
+final `SignedAttestation` again before persistence. This applies to
+Ed25519 multisignatures only. A witness response that has the
 wrong ID or cannot be verified does not count toward the threshold.
 
 The gateway's crypto and serialization implementation comes from
@@ -85,8 +79,8 @@ The [workers page](workers.md) describes lease and retry behavior in detail.
 
 ## Outbound requests
 
-Witness, federation, Freebird, and Internet Archive HTTP clients use the
-gateway's hardened HTTP client and resolver. Trillian and DNS anchor providers
+Witness, federation, and Internet Archive HTTP clients use the gateway's
+hardened HTTP client and resolver. Trillian and DNS anchor providers
 currently use unrestricted `reqwest`; Ethereum performs outbound URL preflight
 validation during initialization but its provider client is not the hardened
 client. Production URLs are expected to be HTTPS; plaintext loopback is an

@@ -37,14 +37,10 @@ Ed25519 multi-signatures use:
 {"signatures":[{"witness_id":"w1","signature":"<hex>"}]}
 ```
 
-BLS aggregation uses:
-
-```json
-{"signature":"<hex>","signers":["w1","w2"]}
-```
-
-The union is discriminated by key presence. Do not send both shapes or only
-one of `signature` and `signers`. The shape must match the network scheme.
+Ed25519 multisignatures are the only supported signature representation. Legacy
+BLS aggregate receipts, including the `{ "signature": ..., "signers": [...] }`
+shape, are unsupported and rejected. Do not send partial or ambiguous signature
+objects; the shape must match the network scheme.
 Fixed byte arrays and signatures are lowercase hex strings in the documented
 wire format. See [OpenAPI](../openapi.yaml) for required properties and the
 complete schemas.

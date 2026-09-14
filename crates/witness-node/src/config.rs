@@ -1,5 +1,4 @@
 use anyhow::{Context, Result};
-use blst::min_sig::{PublicKey as BlsPublicKey, SecretKey as BlsSecretKey};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -12,11 +11,11 @@ pub struct WitnessNodeConfig {
     /// Unique identifier for this witness
     pub id: String,
 
-    /// Signature scheme (ed25519 or bls)
+    /// Signature scheme (retained for configuration compatibility; ed25519 only)
     #[serde(default)]
     pub signature_scheme: SignatureScheme,
 
-    /// Private key (hex encoded) - Ed25519 (32 bytes) or BLS (32 bytes)
+    /// Private key (hex encoded Ed25519 seed, 32 bytes)
     #[serde(skip_serializing)]
     pub private_key: String,
 
@@ -74,19 +73,11 @@ impl WitnessNodeConfig {
         let config: WitnessNodeConfig =
             serde_json::from_str(&content).with_context(|| "Failed to parse config JSON")?;
 
-        // Validate private key
-        match config.signature_scheme {
-            SignatureScheme::Ed25519 => {
-                config
-                    .ed25519_signing_key()
-                    .with_context(|| "Invalid Ed25519 private key in configuration")?;
-            }
-            SignatureScheme::BLS => {
-                config
-                    .bls_secret_key()
-                    .with_context(|| "Invalid BLS private key in configuration")?;
-            }
-        }
+        // Validate private key. SignatureScheme is parsed by witness-core and
+        // currently accepts only Ed25519.
+        config
+            .ed25519_signing_key()
+            .with_context(|| "Invalid Ed25519 private key in configuration")?;
 
         if config.signing_auth_token.trim().is_empty() {
             anyhow::bail!("signing_auth_token must be set and non-empty");
@@ -116,27 +107,67 @@ impl WitnessNodeConfig {
         Ok(signing_key.verifying_key())
     }
 
-    // BLS methods
-    pub fn bls_secret_key(&self) -> Result<BlsSecretKey> {
-        Ok(witness_core::decode_bls_secret_key(&self.private_key)?)
-    }
-
-    pub fn bls_public_key(&self) -> Result<BlsPublicKey> {
-        let secret_key = self.bls_secret_key()?;
-        Ok(secret_key.sk_to_pk())
-    }
-
     // Generic methods
     pub fn public_key(&self) -> String {
-        match self.signature_scheme {
-            SignatureScheme::Ed25519 => self
-                .ed25519_verifying_key()
-                .map(|k| witness_core::encode_public_key(&k))
-                .unwrap_or_else(|_| "invalid".to_string()),
-            SignatureScheme::BLS => self
-                .bls_public_key()
-                .map(|k| witness_core::encode_bls_public_key(&k))
-                .unwrap_or_else(|_| "invalid".to_string()),
+        self.ed25519_verifying_key()
+            .map(|k| witness_core::encode_public_key(&k))
+            .unwrap_or_else(|_| "invalid".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_config(signature_scheme: Option<&str>) -> std::path::PathBuf {
+        let mut value = serde_json::json!({
+            "id": "witness-1",
+            "private_key": hex::encode([7u8; 32]),
+            "network_id": "test-net",
+            "signing_auth_token": "test-token"
+        });
+        if let Some(signature_scheme) = signature_scheme {
+            value["signature_scheme"] = serde_json::Value::String(signature_scheme.into());
         }
+
+        let path = std::env::temp_dir().join(format!(
+            "witness-node-config-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, value.to_string()).unwrap();
+        path
+    }
+
+    #[test]
+    fn missing_signature_scheme_defaults_to_ed25519() {
+        let path = write_config(None);
+        let config = WitnessNodeConfig::load(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+
+        assert_eq!(config.signature_scheme, SignatureScheme::Ed25519);
+        assert_ne!(config.public_key(), "invalid");
+    }
+
+    #[test]
+    fn explicit_ed25519_configuration_loads() {
+        let path = write_config(Some("ed25519"));
+        let config = WitnessNodeConfig::load(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+
+        assert_eq!(config.signature_scheme, SignatureScheme::Ed25519);
+        assert_ne!(config.public_key(), "invalid");
+    }
+
+    #[test]
+    fn explicit_bls_configuration_is_rejected() {
+        let path = write_config(Some("bls"));
+        let result = WitnessNodeConfig::load(&path);
+        std::fs::remove_file(path).unwrap();
+
+        assert!(result.is_err(), "legacy BLS configuration must be rejected");
     }
 }

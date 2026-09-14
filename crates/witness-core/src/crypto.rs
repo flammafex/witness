@@ -1,13 +1,10 @@
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 #[cfg(feature = "keygen")]
 use rand::rngs::OsRng;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
-use crate::{
-    signature_scheme::AttestationSignatures, Attestation, NetworkVerificationConfig, Result,
-    SignatureScheme, SignedAttestation, WitnessError,
-};
+use crate::{Attestation, NetworkVerificationConfig, Result, SignedAttestation, WitnessError};
 
 /// Generate a new Ed25519 keypair
 #[cfg(feature = "keygen")]
@@ -35,7 +32,7 @@ pub fn verify_signature(
     let sig = Signature::from_slice(signature).map_err(|_| WitnessError::InvalidSignature)?;
 
     verifying_key
-        .verify(&message, &sig)
+        .verify_strict(&message, &sig)
         .map_err(|_| WitnessError::InvalidSignature)
 }
 
@@ -52,95 +49,41 @@ pub fn verify_signed_attestation(
         });
     }
 
-    match (&signed.signatures, &config.signature_scheme) {
-        // Ed25519 multi-sig verification
-        (AttestationSignatures::MultiSig { signatures }, SignatureScheme::Ed25519) => {
-            if signatures.is_empty() {
-                return Err(WitnessError::InsufficientSignatures {
-                    got: 0,
-                    required: config.threshold,
-                });
-            }
-
-            let mut unique_signers = HashSet::new();
-            let mut verified_count = 0;
-
-            for witness_sig in signatures {
-                if !unique_signers.insert(witness_sig.witness_id.clone()) {
-                    return Err(WitnessError::DuplicateSigner(
-                        witness_sig.witness_id.clone(),
-                    ));
-                }
-
-                // Find witness in config
-                let witness_info = config
-                    .find_witness(&witness_sig.witness_id)
-                    .ok_or_else(|| WitnessError::WitnessNotFound(witness_sig.witness_id.clone()))?;
-
-                // Decode public key
-                let verifying_key = crate::decode_public_key(&witness_info.pubkey)?;
-
-                // Verify signature
-                if verify_signature(&signed.attestation, &witness_sig.signature, &verifying_key)
-                    .is_ok()
-                {
-                    verified_count += 1;
-                }
-            }
-
-            if verified_count < config.threshold {
-                return Err(WitnessError::InsufficientSignatures {
-                    got: verified_count,
-                    required: config.threshold,
-                });
-            }
-
-            Ok(verified_count)
-        }
-
-        // BLS aggregated signature verification
-        (AttestationSignatures::Aggregated { signature, signers }, SignatureScheme::BLS) => {
-            if signers.is_empty() {
-                return Err(WitnessError::InsufficientSignatures {
-                    got: 0,
-                    required: config.threshold,
-                });
-            }
-
-            if signers.len() < config.threshold {
-                return Err(WitnessError::InsufficientSignatures {
-                    got: signers.len(),
-                    required: config.threshold,
-                });
-            }
-
-            let mut unique_signers = HashSet::new();
-
-            // Collect public keys for all signers
-            let mut public_keys = Vec::new();
-
-            for signer_id in signers {
-                if !unique_signers.insert(signer_id.clone()) {
-                    return Err(WitnessError::DuplicateSigner(signer_id.clone()));
-                }
-
-                let witness_info = config
-                    .find_witness(signer_id)
-                    .ok_or_else(|| WitnessError::WitnessNotFound(signer_id.clone()))?;
-
-                let pubkey = crate::decode_bls_public_key(&witness_info.pubkey)?;
-                public_keys.push(pubkey);
-            }
-
-            // Verify aggregated signature
-            crate::verify_aggregated_signature_bls(&signed.attestation, signature, &public_keys)?;
-
-            Ok(signers.len())
-        }
-
-        // Mismatch between signature type and network configuration
-        _ => Err(WitnessError::InvalidSignature),
+    if signed.signatures.signatures.is_empty() {
+        return Err(WitnessError::InsufficientSignatures {
+            got: 0,
+            required: config.threshold,
+        });
     }
+
+    let mut unique_signers = HashSet::new();
+    let mut verified_count = 0;
+
+    for witness_sig in &signed.signatures.signatures {
+        if !unique_signers.insert(witness_sig.witness_id.clone()) {
+            return Err(WitnessError::DuplicateSigner(
+                witness_sig.witness_id.clone(),
+            ));
+        }
+
+        let witness_info = config
+            .find_witness(&witness_sig.witness_id)
+            .ok_or_else(|| WitnessError::WitnessNotFound(witness_sig.witness_id.clone()))?;
+        let verifying_key = crate::decode_public_key(&witness_info.pubkey)?;
+
+        if verify_signature(&signed.attestation, &witness_sig.signature, &verifying_key).is_ok() {
+            verified_count += 1;
+        }
+    }
+
+    if verified_count < config.threshold {
+        return Err(WitnessError::InsufficientSignatures {
+            got: verified_count,
+            required: config.threshold,
+        });
+    }
+
+    Ok(verified_count)
 }
 
 /// Constant-time string comparison to prevent timing attacks.
@@ -171,13 +114,22 @@ pub fn decode_public_key(hex_str: &str) -> Result<VerifyingKey> {
         .try_into()
         .map_err(|_| WitnessError::InvalidPublicKey("Invalid key length".to_string()))?;
 
-    VerifyingKey::from_bytes(&key_bytes).map_err(|e| WitnessError::InvalidPublicKey(e.to_string()))
+    let verifying_key = VerifyingKey::from_bytes(&key_bytes)
+        .map_err(|e| WitnessError::InvalidPublicKey(e.to_string()))?;
+
+    if verifying_key.is_weak() {
+        return Err(WitnessError::InvalidPublicKey(
+            "Weak Ed25519 public key".to_string(),
+        ));
+    }
+
+    Ok(verifying_key)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AttestationSignatures, SignedAttestation, WitnessSignature};
+    use crate::{AttestationSignatures, SignatureScheme, SignedAttestation, WitnessSignature};
 
     fn test_network_config(pubkey: String) -> NetworkVerificationConfig {
         NetworkVerificationConfig {
@@ -230,6 +182,37 @@ mod tests {
     }
 
     #[test]
+    fn test_reject_weak_ed25519_key_and_universal_forgery() {
+        // The identity point is a canonical small-order Ed25519 public key.
+        let mut identity_bytes = [0u8; 32];
+        identity_bytes[0] = 1;
+        let identity = VerifyingKey::from_bytes(&identity_bytes).unwrap();
+        let attestation = Attestation::new([1; 32], "test-net".to_string(), 1);
+
+        // For the identity key, R = identity and S = 0 is a universal forgery
+        // under the non-strict Ed25519 verification equation.
+        let mut forged_signature = vec![0u8; 64];
+        forged_signature[0] = 1;
+        assert!(verify_signature(&attestation, &forged_signature, &identity).is_err());
+        assert!(decode_public_key(&hex::encode(identity_bytes)).is_err());
+
+        let config = test_network_config(hex::encode(identity_bytes));
+        let signed = SignedAttestation {
+            attestation,
+            signatures: AttestationSignatures {
+                signatures: vec![WitnessSignature {
+                    witness_id: "w1".to_string(),
+                    signature: forged_signature,
+                }],
+            },
+        };
+        assert!(matches!(
+            verify_signed_attestation(&signed, &config),
+            Err(WitnessError::InvalidPublicKey(_))
+        ));
+    }
+
+    #[test]
     fn test_reject_duplicate_multisig_signers() {
         let (signing_key, verifying_key) = generate_keypair();
         let attestation = Attestation::new([1; 32], "test-net".to_string(), 1);
@@ -238,7 +221,7 @@ mod tests {
 
         let signed = SignedAttestation {
             attestation,
-            signatures: AttestationSignatures::MultiSig {
+            signatures: AttestationSignatures {
                 signatures: vec![
                     WitnessSignature {
                         witness_id: "w1".to_string(),
@@ -266,7 +249,7 @@ mod tests {
         let config = test_network_config(encode_public_key(&verifying_key));
         let signed = SignedAttestation {
             attestation,
-            signatures: AttestationSignatures::MultiSig {
+            signatures: AttestationSignatures {
                 signatures: vec![WitnessSignature {
                     witness_id: "w1".to_string(),
                     signature,

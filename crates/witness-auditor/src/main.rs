@@ -1,8 +1,10 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use std::path::Path;
 use std::time::Duration;
 use tracing::{error, info};
 use witness_auditor::{audit, storage};
+use witness_core::NetworkVerificationConfig;
 
 use audit::{Auditor, TickResult};
 use storage::Storage;
@@ -25,8 +27,29 @@ struct Cli {
     )]
     database: String,
 
+    /// Pinned network verification config for check/watch
+    #[arg(long, env = "WITNESS_NETWORK_CONFIG", global = true)]
+    network_config: Option<String>,
+
     #[command(subcommand)]
     command: Commands,
+}
+
+fn load_pinned_config(path: &Path) -> Result<NetworkVerificationConfig> {
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("Failed to open network config: {}", path.display()))?;
+    let config: NetworkVerificationConfig = serde_json::from_reader(file)
+        .with_context(|| format!("Failed to parse network config: {}", path.display()))?;
+    config
+        .validate()
+        .with_context(|| format!("Invalid network config: {}", path.display()))?;
+    Ok(config)
+}
+
+fn load_required_pinned_config(path: Option<&str>) -> Result<NetworkVerificationConfig> {
+    let path = path
+        .ok_or_else(|| anyhow::anyhow!("--network-config PATH is required for check and watch"))?;
+    load_pinned_config(Path::new(path))
 }
 
 #[derive(Subcommand)]
@@ -57,6 +80,12 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
     let cli = Cli::parse();
 
+    let pinned_config = if matches!(&cli.command, Commands::Check | Commands::Watch { .. }) {
+        Some(load_required_pinned_config(cli.network_config.as_deref())?)
+    } else {
+        None
+    };
+
     let storage = Storage::new(&cli.database)
         .await
         .with_context(|| format!("Failed to open database: {}", cli.database))?;
@@ -64,7 +93,11 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Check => {
-            let auditor = Auditor::new(&cli.gateway, storage);
+            let auditor = Auditor::new(
+                &cli.gateway,
+                storage,
+                pinned_config.expect("pinned config required for check"),
+            );
             match auditor.tick().await? {
                 TickResult::NoChange => {
                     println!("No change — latest STH matches stored state.");
@@ -82,7 +115,11 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Watch { interval } => {
-            let auditor = Auditor::new(&cli.gateway, storage);
+            let auditor = Auditor::new(
+                &cli.gateway,
+                storage,
+                pinned_config.expect("pinned config required for watch"),
+            );
             let duration = Duration::from_secs(interval);
             info!(
                 "Starting watch loop for {} (interval: {}s)",
@@ -151,4 +188,32 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_pinned_config_is_rejected_before_auditor_construction() {
+        let error = load_required_pinned_config(None).unwrap_err().to_string();
+        assert!(error.contains("--network-config PATH is required"));
+    }
+
+    #[test]
+    fn invalid_pinned_config_is_rejected_before_auditor_construction() {
+        let path = std::env::temp_dir().join(format!(
+            "witness-auditor-invalid-config-{}-{}.json",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        std::fs::write(&path, "{\"id\":\"\",\"witnesses\":[],\"threshold\":0}").unwrap();
+
+        let error = load_required_pinned_config(path.to_str())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Invalid network config"));
+
+        std::fs::remove_file(path).unwrap();
+    }
 }

@@ -26,7 +26,7 @@ hash, the proof root to equal the batch root, the batch to belong to the home
 network, the index to be below `attestation_count`, and `tree_size` to equal
 that count. It then checks the position-aware RFC 9162 path. An invalid or
 missing optional proof does not invalidate a good home threshold signature,
-but it prevents a `Batched` or `Federated` result.
+but it prevents a `MerkleConsistent` or `Federated` result.
 
 ## Batch proof endpoint
 
@@ -34,9 +34,13 @@ but it prevents a `Batched` or `Federated` result.
 GET /v1/proof/{hash}
 ```
 
-This returns `MerkleProofResponse` with `hash`, `proof`, `index`,
-`merkle_root`, and `batch_id`. It is a legacy batch response and is distinct
-from `batch_inclusion` in a bundle.
+This returns `MerkleProofResponse` with `hash`, `proof`, `index`, `tree_size`,
+`merkle_root`, and `batch_id`. `tree_size` is the exact number of leaves in the
+batch used to construct the proof; verifiers must use it rather than infer the
+size from the path. It is a legacy batch response and is distinct from
+`batch_inclusion` in a bundle. The response supplies Merkle data, but does not
+by itself authenticate that the batch was published or committed to the
+transparency log.
 
 ## Transparency-log inclusion
 

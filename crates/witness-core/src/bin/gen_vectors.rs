@@ -24,12 +24,11 @@ use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
 use witness_core::merkle::{consistency_path, inclusion_path, merkle_tree_hash};
 use witness_core::{
-    aggregate_signatures_bls, Attestation, AttestationSignatures, SignedAttestation, TreeHead,
-    WitnessSignature,
+    Attestation, AttestationSignatures, SignedAttestation, TreeHead, WitnessSignature,
 };
 
 /// Bump whenever the vector format or the pinned §3 parameters change.
-const VERSION: u64 = 2;
+const VERSION: u64 = 3;
 
 fn main() {
     let out_dir = std::env::args()
@@ -41,7 +40,6 @@ fn main() {
 
     write(&out_dir, "to_bytes.json", to_bytes_vectors());
     write(&out_dir, "ed25519.json", ed25519_vectors());
-    write(&out_dir, "bls.json", bls_vectors());
     write(&out_dir, "merkle.json", merkle_vectors());
     write(&out_dir, "sth.json", sth_vectors());
     write(&out_dir, "wire.json", wire_vectors());
@@ -254,130 +252,6 @@ fn ed25519_vectors() -> Value {
     })
 }
 
-/// §4.1.3 — BLS keygen (fixed IKM), sign, aggregate, aggregated verify;
-/// rejected: DST mismatch, tampered aggregate, wrong signer set, invalid
-/// subgroup encodings.
-fn bls_vectors() -> Value {
-    use blst::min_sig::SecretKey;
-
-    // Fixed IKMs (no OsRng).
-    let ikms: Vec<(String, [u8; 32])> = (1..=3).map(|i| (format!("w{i}"), [i as u8; 32])).collect();
-
-    let keys: Vec<(String, SecretKey)> = ikms
-        .iter()
-        .map(|(id, ikm)| (id.clone(), SecretKey::key_gen(ikm, &[]).unwrap()))
-        .collect();
-
-    let keygen: Vec<Value> = keys
-        .iter()
-        .map(|(id, sk)| {
-            json!({
-                "name": id,
-                "ikm_hex": hex::encode(ikms.iter().find(|(n, _)| n == id).unwrap().1),
-                "secret_key_hex": hex::encode(sk.to_bytes()),
-                "public_key_hex": hex::encode(sk.sk_to_pk().to_bytes()),
-            })
-        })
-        .collect();
-
-    let attestation = Attestation {
-        hash: [0xCD; 32],
-        timestamp: 1_700_000_000,
-        network_id: "bls-net".to_string(),
-        sequence: 9,
-    };
-    let msg = attestation.to_bytes();
-    let dst: &[u8] = b"WITNESS_BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_";
-
-    let sigs: Vec<Vec<u8>> = keys
-        .iter()
-        .map(|(_, sk)| sk.sign(&msg, dst, &[]).to_bytes().to_vec())
-        .collect();
-    let pks: Vec<Vec<u8>> = keys
-        .iter()
-        .map(|(_, sk)| sk.sk_to_pk().to_bytes().to_vec())
-        .collect();
-
-    let aggregate = aggregate_signatures_bls(&sigs).unwrap();
-
-    // Signature produced under a *different* DST — must fail the normal
-    // (correct-DST) verifier.
-    let wrong_dst_sig = keys[0].1.sign(&msg, b"WRONG_DST", &[]).to_bytes().to_vec();
-
-    // Invalid subgroup encoding: the point at infinity (48 zero bytes) is not
-    // a valid G1 signature under the subgroup check.
-    let invalid_subgroup = vec![0u8; 48];
-
-    let mut cases = Vec::new();
-
-    // Accepted: single signature.
-    cases.push(json!({
-        "name": "valid_single",
-        "attestation": attestation_json(&attestation),
-        "signature": hex::encode(&sigs[0]),
-        "public_key": hex::encode(&pks[0]),
-        "expect": "accept",
-    }));
-
-    // Accepted: aggregated signature over all three keys.
-    cases.push(json!({
-        "name": "valid_aggregate",
-        "attestation": attestation_json(&attestation),
-        "aggregate_signature": hex::encode(&aggregate),
-        "public_keys": pks.iter().map(hex::encode).collect::<Vec<_>>(),
-        "expect": "accept",
-    }));
-
-    // Rejected: DST mismatch.
-    cases.push(json!({
-        "name": "wrong_dst",
-        "attestation": attestation_json(&attestation),
-        "signature": hex::encode(&wrong_dst_sig),
-        "public_key": hex::encode(&pks[0]),
-        "expect": "reject",
-    }));
-
-    // Rejected: tampered aggregate (flip a byte).
-    let mut tampered = aggregate.clone();
-    tampered[0] ^= 0x01;
-    cases.push(json!({
-        "name": "tampered_aggregate",
-        "attestation": attestation_json(&attestation),
-        "aggregate_signature": hex::encode(&tampered),
-        "public_keys": pks.iter().map(hex::encode).collect::<Vec<_>>(),
-        "expect": "reject",
-    }));
-
-    // Rejected: wrong signer set (aggregate verified against unrelated keys).
-    let wrong_pks: Vec<Vec<u8>> = (0..3)
-        .map(|i| {
-            SecretKey::key_gen(&[0x90 + i as u8; 32], &[])
-                .unwrap()
-                .sk_to_pk()
-                .to_bytes()
-                .to_vec()
-        })
-        .collect();
-    cases.push(json!({
-        "name": "wrong_signer_set",
-        "attestation": attestation_json(&attestation),
-        "aggregate_signature": hex::encode(&aggregate),
-        "public_keys": wrong_pks.iter().map(hex::encode).collect::<Vec<_>>(),
-        "expect": "reject",
-    }));
-
-    // Rejected: invalid subgroup encoding.
-    cases.push(json!({
-        "name": "invalid_subgroup",
-        "attestation": attestation_json(&attestation),
-        "signature": hex::encode(&invalid_subgroup),
-        "public_key": hex::encode(&pks[0]),
-        "expect": "reject",
-    }));
-
-    json!({ "version": VERSION, "ikms": keygen, "cases": cases })
-}
-
 /// §4.1.4 — Merkle roots/inclusion/consistency for tree sizes 0..=17 plus
 /// rejected inclusion cases.
 fn merkle_vectors() -> Value {
@@ -544,56 +418,13 @@ fn sth_vectors() -> Value {
         .collect();
     let ed_signed = SignedAttestation {
         attestation: ed_att,
-        signatures: AttestationSignatures::MultiSig {
+        signatures: AttestationSignatures {
             signatures: ed_sigs,
         },
     };
     let ed_sth = witness_core::SignedTreeHead {
         tree_head: ed_head,
         signed_attestation: ed_signed,
-    };
-
-    // BLS threshold-signed STH.
-    let bls_keys: Vec<(String, blst::min_sig::SecretKey)> = (1..=3)
-        .map(|i| {
-            (
-                format!("w{i}"),
-                blst::min_sig::SecretKey::key_gen(&[0x20 + i as u8; 32], &[]).unwrap(),
-            )
-        })
-        .collect();
-    let bls_witnesses: Vec<Value> = bls_keys
-        .iter()
-        .map(|(id, sk)| {
-            json!({
-                "id": id,
-                "pubkey": hex::encode(sk.sk_to_pk().to_bytes()),
-                "endpoint": "http://localhost",
-            })
-        })
-        .collect();
-    let bls_head = TreeHead {
-        network_id: "sth-bls".to_string(),
-        tree_size: 4,
-        timestamp: 1_700_000_011,
-        root_hash: merkle_tree_hash(&[[0x11; 32], [0x22; 32], [0x33; 32], [0x44; 32]]),
-    };
-    let bls_att = bls_head.to_attestation();
-    let bls_msg = bls_att.to_bytes();
-    let dst: &[u8] = b"WITNESS_BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_";
-    let bls_sigs: Vec<Vec<u8>> = bls_keys[..2]
-        .iter()
-        .map(|(_, sk)| sk.sign(&bls_msg, dst, &[]).to_bytes().to_vec())
-        .collect();
-    let bls_agg = aggregate_signatures_bls(&bls_sigs).unwrap();
-    let bls_signed = SignedAttestation::new_with_aggregated(
-        bls_att,
-        bls_agg,
-        vec!["w1".to_string(), "w2".to_string()],
-    );
-    let bls_sth = witness_core::SignedTreeHead {
-        tree_head: bls_head,
-        signed_attestation: bls_signed,
     };
 
     json!({
@@ -605,17 +436,11 @@ fn sth_vectors() -> Value {
             "sth": serde_json::to_value(&ed_sth).unwrap(),
             "expect": "accept",
         },
-        "bls": {
-            "threshold": 2,
-            "witnesses": bls_witnesses,
-            "sth": serde_json::to_value(&bls_sth).unwrap(),
-            "expect": "accept",
-        },
     })
 }
 
-/// §4.1.6 — Wire encodings: both `AttestationSignatures` variants, hex
-/// adapters, all enums, ambiguous/malformed union payloads.
+/// §4.1.3 — Wire encodings: strict multisig, hex adapters, enums, and
+/// malformed legacy aggregate payloads.
 fn wire_vectors() -> Value {
     // Valid MultiSig JSON.
     let multisig = json!({
@@ -625,23 +450,12 @@ fn wire_vectors() -> Value {
         ]
     });
 
-    // Valid Aggregated JSON.
-    let aggregated = json!({
-        "signature": "deadbeef",
-        "signers": ["w1", "w2", "w3"]
-    });
-
-    // Ambiguous: both shapes' keys present. Per the normative §3.5 rule this
-    // must be a DecodeError (the Rust `AttestationSignatures` decoder now
-    // rejects it), so it lives in `malformed[]`.
-    let ambiguous = json!({
-        "signatures": [ { "witness_id": "w1", "signature": "0102" } ],
+    // Malformed payloads that genuinely fail to deserialize.
+    let malformed_empty = json!({});
+    let malformed_aggregate_only = json!({
         "signature": "deadbeef",
         "signers": ["w1"]
     });
-
-    // Malformed payloads that genuinely fail to deserialize.
-    let malformed_empty = json!({});
     let malformed_partial_aggregated = json!({ "signature": "deadbeef" });
     let malformed_partial_multisig = json!({ "signatures": "not-an-array" });
     let malformed_multisig_plus_signature = json!({ "signatures": [], "signature": "deadbeef" });
@@ -651,6 +465,7 @@ fn wire_vectors() -> Value {
         "signers": ["w1"],
         "signatures": []
     });
+    let malformed_null_aggregate = json!({ "signature": null, "signers": null });
     let malformed_bad_hex = json!({
         "signatures": [ { "witness_id": "w1", "signature": "ZZ" } ]
     });
@@ -699,19 +514,19 @@ fn wire_vectors() -> Value {
     json!({
         "version": VERSION,
         "multisig_json": multisig.to_string(),
-        "aggregated_json": aggregated.to_string(),
         "malformed": [
             { "name": "empty", "json": malformed_empty.to_string(), "expect": "reject" },
+            { "name": "aggregate_only", "json": malformed_aggregate_only.to_string(), "expect": "reject" },
             { "name": "partial_aggregated", "json": malformed_partial_aggregated.to_string(), "expect": "reject" },
             { "name": "partial_multisig", "json": malformed_partial_multisig.to_string(), "expect": "reject" },
             { "name": "multisig_plus_signature", "json": malformed_multisig_plus_signature.to_string(), "expect": "reject" },
             { "name": "multisig_plus_signers", "json": malformed_multisig_plus_signers.to_string(), "expect": "reject" },
             { "name": "aggregate_plus_signatures", "json": malformed_aggregate_plus_signatures.to_string(), "expect": "reject" },
+            { "name": "null_aggregate", "json": malformed_null_aggregate.to_string(), "expect": "reject" },
             { "name": "bad_hex", "json": malformed_bad_hex.to_string(), "expect": "reject" },
-            { "name": "ambiguous_both_shapes", "json": ambiguous.to_string(), "expect": "reject" }
         ],
         "enums": {
-            "signature_scheme": { "ed25519": "ed25519", "bls": "bls" },
+            "signature_scheme": { "ed25519": "ed25519" },
             "attestation_job_status": {
                 "pending": "pending",
                 "retryable": "retryable",

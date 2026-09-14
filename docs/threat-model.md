@@ -15,7 +15,7 @@ Witness aims to provide:
 - append-only log proofs for light clients and auditors
 - optional cross-network federation and external anchoring for independent
   durability
-- anonymous abuse control through Freebird when deployed on public gateways
+- bounded admission and deployment-level abuse control for public gateways
 
 ## Non-Goals
 
@@ -28,8 +28,7 @@ Witness does not currently provide:
   identifying metadata
 - anonymity against an operator who correlates IP addresses, timing, User-Agent
   strings, application identifiers, or reverse-proxy logs
-- protection from timestamp spam unless Freebird or equivalent admission control
-  is required
+- protection from timestamp spam beyond configured admission controls
 - tamper-evident operator logs outside the signed tree-head/proof model
 
 ## Assets
@@ -42,7 +41,6 @@ Important assets include:
 - gateway network configuration files
 - federation inbound and outbound auth tokens
 - external anchor provider credentials and private keys
-- Freebird verifier configuration and trusted issuer policy
 - admin API keys, metrics tokens, and WebSocket tokens
 - release artifacts and container image provenance
 - published SDK contents and dependency metadata
@@ -73,9 +71,9 @@ Important assets include:
 - Witness bearer tokens are high entropy and not reused across unrelated
   deployments.
 - Production traffic uses HTTPS at the edge.
-- Reverse proxies forward client IP headers only when the gateway is configured
-  with `WITNESS_BEHIND_PROXY=true`.
-- Public gateways require Freebird or equivalent admission control.
+- Reverse proxies forward client IP headers only when their CIDRs are explicitly
+  configured in `WITNESS_TRUSTED_PROXIES`.
+- Public gateways require an operator-controlled admission boundary.
 - Operators back up gateway databases and configuration before upgrades.
 
 ## Privacy Model
@@ -93,9 +91,6 @@ may still observe:
 - gateway account or application identifiers layered above Witness
 - reverse-proxy and load-balancer logs
 
-Freebird can make request eligibility unlinkable from issuance, but it does not
-hide transport metadata by itself.
-
 ## SDK Wire and Release Controls
 
 The TypeScript SDK uses `lossless-json` for HTTP responses, request bodies,
@@ -104,8 +99,9 @@ WebSocket events, and WASM JSON inputs. Generated Rust `u64` fields are
 through `u64::MAX` remain exact bigints. Unsafe JavaScript numbers and invalid
 u64 values are rejected. This prevents precision loss from changing a signed
 attestation or log position before local verification. The explicit
-`AttestationSignatures` decoder rejects partial and ambiguous multi-sig/BLS
-union shapes rather than relying on implicit JSON-schema coercion.
+`AttestationSignatures` decoder rejects partial and ambiguous multi-signature
+shapes and rejects legacy BLS aggregate receipts rather than relying on
+implicit JSON-schema coercion.
 
 Hash values emitted or echoed by the SDK are canonical lowercase hex. This is a
 representation guarantee, not a substitute for cryptographic verification.
@@ -122,23 +118,18 @@ audit or Byzantine-fault tolerance.
 ## Federation Security Boundaries
 
 Federation adds independently signed cross-anchors for batch roots. A
-`Federated` verification result requires valid signatures from the configured
-peer networks, the configured peer threshold, and caller-supplied peer
-`NetworkVerificationConfig`s. Missing or unavailable peers reduce the achieved
-verification level. Federation improves independent durability, but does not
-provide Byzantine consensus or protect against collusion by enough witnesses or
-operators.
+`Federated` verification result requires structurally valid home Merkle
+inclusion, valid signatures from the configured peer networks, the configured
+peer threshold, and caller-supplied peer `NetworkVerificationConfig`s. Missing
+or unavailable peers reduce the achieved verification level. Federation
+improves independent durability, but does not provide Byzantine consensus or
+protect against collusion by enough witnesses or operators.
 
 ## Replay And Abuse Model
 
-The gateway has per-IP rate limits as a defense-in-depth control. Public
-gateways should not rely on this alone. Freebird consuming mode calls
-`/v1/verify`, which records the token nullifier and rejects reuse. Non-consuming
-mode calls `/v1/check`, which validates possession but does not prevent token
-reuse.
-
-Use non-consuming mode only when the surrounding application has another replay
-or rate-control boundary.
+The gateway has per-IP and global rate limits as defense-in-depth controls and
+an atomic active-job capacity bound. Public gateways should add deployment-level
+admission controls and should not rely on these limits alone.
 
 ## Current High-Priority Gaps
 
@@ -146,6 +137,4 @@ or rate-control boundary.
 - CI gates for formatting, clippy, tests, and release builds
 - signed release artifacts and image provenance
 - public API schemas and versioned test vectors
-- end-to-end integration tests against current Freebird V4 and V5 verifier
-  flows
 - clearer operator guidance for federation token rotation

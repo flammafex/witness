@@ -16,8 +16,8 @@ This section is for operators of gateways and witness nodes:
 - [Monitoring](monitoring.md) — health, metrics, logs, and incidents.
 - [Backups](backups.md) — SQLite persistence and restore preparation.
 - [Upgrades](upgrades.md) — reviewed, forward-only upgrades.
-- [Abuse and rate limiting](abuse-and-rate-limiting.md) — IP controls and
-  optional Freebird admission.
+- [Abuse and rate limiting](abuse-and-rate-limiting.md) — IP, global, and
+  deployment-level admission controls.
 - [Jurisdictional diversity](jurisdictional-diversity.md) — an operational
   consideration, not a protocol guarantee.
 

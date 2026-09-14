@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use reqwest::Client;
 use std::time::Duration;
-use witness_core::{LogConsistencyProof, NetworkVerificationConfig, SignedTreeHead};
+use witness_core::{LogConsistencyProof, SignedTreeHead};
 
 pub struct GatewayClient {
     client: Client,
@@ -21,28 +21,6 @@ impl GatewayClient {
             client,
             gateway_url,
         }
-    }
-
-    /// Fetch the gateway's current secret-free verification configuration.
-    pub async fn get_network_config(&self) -> Result<NetworkVerificationConfig> {
-        let url = format!("{}/v1/network", self.gateway_url);
-        let response = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .with_context(|| format!("Failed to connect to gateway: {}", self.gateway_url))?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            anyhow::bail!("Gateway returned error {}: {}", status, error_text);
-        }
-
-        response
-            .json()
-            .await
-            .with_context(|| format!("Failed to parse network config from {}", self.gateway_url))
     }
 
     /// Fetch the latest signed tree head.

@@ -1,6 +1,6 @@
 # 🙌 Witness
 
-**A content-private, accountless quorum timestamper. Anonymous rate-limiting available with [Freebird](https://git.carpocratian.org/sibyl/freebird).**
+**A content-private, accountless quorum timestamper.**
 
 Witness lets a federation of independent operators co-sign that a hash existed at a particular time. Clients submit only SHA-256 hashes—never content—and receive a threshold signature from a quorum of witnesses; no account, login, or wallet is required. Batches can be cross-anchored by peer federations and committed to external systems (Internet Archive, Trillian, DNS, Ethereum) for additional, independent durability.
 
@@ -8,20 +8,19 @@ Witness lets a federation of independent operators co-sign that a hash existed a
 
 - **Durable & Free:** Submission returns immediately; leased workers retry quorum signing without gas fees
 - **Threshold Signatures:** Requires multiple independent witnesses to collude to forge
-- **Signature Schemes:** Ed25519 (fast) or `blst::min_sig` BLS12-381 (48-byte G1 aggregate signature, 96-byte G2 public key, 75% signature-byte saving vs three 64-byte Ed25519 signatures)
+- **Signature Scheme:** Ed25519 multisignatures (fast, one signature per participating witness)
 - **Federation:** Independent networks cross-anchor for additional security
 - **External Anchoring:** Batch merkle roots to Internet Archive, Trillian, DNS, or Ethereum
 - **Light Clients:** Merkle proofs for verification without full history
 - **Privacy:** Only hashes are submitted, not content
-- **Sybil Resistance:** Optional [Freebird](https://git.carpocratian.org/sibyl/freebird) integration for anonymous rate limiting
+- **Admission Controls:** Built-in per-IP and global limits, plus operator-controlled proxy/network admission
 
 ## Project Documents
 
 - [Security Policy](SECURITY.md): vulnerability reporting, production baseline, and known limitations.
 - [Threat Model](docs/threat-model.md): security goals, assumptions, non-goals, actors, and current gaps.
-- [Production Deployment](PRODUCTION.md): gateway deployment, TLS/proxy setup, monitoring, backups, and upgrades.
+- [Operator documentation](docs/operators/index.md): gateway deployment, TLS/proxy setup, monitoring, backups, and upgrades.
 - [Release Packaging](docs/release.md): release artifacts, checksums, container tags, and pre-tag checklist.
-- [Freebird Integration](docs/freebird-integration.md): current verifier contract and public-gateway abuse-control guidance.
 - [Testing Guide](TESTING.md): local, unit, integration, and manual test workflows.
 - [Contributing](CONTRIBUTING.md): development checks and security-sensitive change guidance.
 - [Changelog](CHANGELOG.md): release notes and compatibility changes.
@@ -86,9 +85,9 @@ Client → Gateway → durable job in SQLite
 
 | Component | Description |
 |-----------|-------------|
-| **witness-core** | Types, crypto (Ed25519 + BLS12-381), merkle trees |
+| **witness-core** | Types, Ed25519 multisignature verification, merkle trees |
 | **witness-node** | Witness server that signs attestations |
-| **witness-gateway** | Client API, signature aggregation, batching, storage |
+| **witness-gateway** | Client API, threshold signing, batching, storage |
 | **witness-cli** | Command-line tool for timestamping and verification |
 
 ## CLI Usage
@@ -106,6 +105,9 @@ witness status <hash>
 # Verify an attestation
 witness verify attestation.json
 
+# Verify a full proof online (explicit trust choice)
+witness verify-proof --hash <hash> --online
+
 # View network config
 witness config
 ```
@@ -119,9 +121,10 @@ witness config
 | `POST` | `/v1/attestations` | Atomically reserve or retrieve an attestation job |
 | `GET` | `/v1/attestations/:hash` | Read a stable job snapshot |
 | `POST` | `/v1/verify` | Verify a signed attestation |
-| `GET` | `/v1/proof/:hash` | Get merkle inclusion proof (light client) |
+| `GET` | `/v1/proof/:hash` | Get merkle inclusion proof and exact batch `tree_size` (light client) |
 | `GET` | `/v1/anchors/:hash` | Get external anchor proofs |
-| `GET` | `/v1/config` | Get network configuration |
+| `GET` | `/v1/config` | Get informational network configuration summary |
+| `GET` | `/v1/network` | Get secret-free verification configuration |
 | `GET` | `/ws/events` | WebSocket for real-time attestation events |
 | `GET` | `/health` | Health check |
 | `GET` | `/metrics` | Prometheus metrics |
@@ -158,9 +161,11 @@ includes `signed_attestation`.
 ```
 
 For `retryable`, `next_attempt_at` and a bounded `last_error` describe the next
-worker attempt. Witness outages, invalid responses, timeouts, and temporary BLS
-aggregation failures retry with bounded exponential backoff. The same persisted
-tuple is signed on every attempt.
+worker attempt. Witness outages, invalid responses, timeouts, and temporary
+signing failures retry with bounded exponential backoff. The same persisted
+tuple is signed on every attempt. If the immutable tuple reaches its signing
+deadline, the job becomes terminal `failed` with the stable `last_error` value
+`signing_deadline_exceeded`; its timestamp is never refreshed.
 
 Batch and transparency-log order follows confirmation availability and batch
 closure, not reservation time: each batch orders its eligible jobs by
@@ -176,6 +181,27 @@ commands. Deploy the migrated gateway database and the new gateway/CLI together;
 older clients receive `404 Not Found`. Jobs left pending before a restart are
 unlocked by migration or reclaimed after lease expiry and resumed by the worker.
 
+### Gateway admission and workers
+
+The gateway requires a signing window at startup:
+
+```bash
+export WITNESS_JOB_SIGNING_WINDOW_SECS=300
+```
+
+The value must be greater than the 30-second worker lease. Expired jobs remain
+canonical failed duplicates: submitting the same hash again returns the failed
+job rather than creating a replacement tuple.
+
+The window is measured from the reserved attestation timestamp. A job that
+cannot complete before `timestamp + window` is terminally failed rather than
+given a new timestamp. The failed job remains the canonical record for its
+hash, so a later submission returns the same failed job rather than creating a
+new tuple. `WITNESS_ATTESTATION_WORKERS` controls the bounded worker pool
+(default `4`, maximum `64`), and `WITNESS_MAX_ACTIVE_JOBS` bounds active
+pending/retryable jobs (default `1000`). Existing duplicate hashes are returned
+even when active-job capacity is full.
+
 ## Configuration
 
 ### Network Configuration (`network.json`)
@@ -184,7 +210,7 @@ unlocked by migration or reclaimed after lease expiry and resumed by the worker.
 {
   "id": "my-network",
   "threshold": 2,
-  "signature_scheme": "Ed25519",
+  "signature_scheme": "ed25519",
   "witnesses": [
     {"id": "witness-1", "pubkey": "...", "endpoint": "http://localhost:3001", "auth_token": "<random-secret>"},
     {"id": "witness-2", "pubkey": "...", "endpoint": "http://localhost:3002", "auth_token": "<random-secret>"},
@@ -201,22 +227,16 @@ unlocked by migration or reclaimed after lease expiry and resumed by the worker.
 }
 ```
 
-### Signature Schemes
+### Signature Scheme
 
 **Ed25519** (default)
 - Fast signing (~50μs)
 - Multiple signatures stored (N × 64 bytes)
 - Best for: low latency, few witnesses
 
-**BLS12-381**
-- `blst::min_sig`: 48-byte compressed G1 aggregate signature and 96-byte compressed G2 public key
-- 75% signature-byte saving versus three 64-byte Ed25519 signatures
-- Best for: high throughput, many witnesses
-
-```bash
-# Generate BLS keys
-witness-node --generate-key --bls
-```
+Only Ed25519 multisignatures are supported. The `signature_scheme` value must be
+`ed25519`; legacy BLS configurations and BLS aggregate receipts are unsupported
+and rejected.
 
 ### External Anchoring
 
@@ -237,36 +257,13 @@ Anchor batch merkle roots to external services for additional security:
 }
 ```
 
-### Freebird (Sybil Resistance)
-
-Anonymous rate limiting without user tracking:
-
-```bash
-# Gateway configuration
-export FREEBIRD_VERIFIER_URL=https://freebird-verifier.example.org
-export FREEBIRD_REQUIRED=true  # Reject requests without valid tokens
-export FREEBIRD_CONSUME_TOKENS=true  # Default: consume tokens via /v1/verify (recommended)
-
-# CLI usage
-witness attest --file doc.pdf --freebird-token token.json
-```
-
-`token.json` uses the current Freebird verifier token shape:
-
-```json
-{"token_b64":"<base64url-freebird-token>"}
-```
-
-`FREEBIRD_CONSUME_TOKENS=false` switches to non-consuming `/v1/check` mode. This allows token reuse until expiry and should only be used for explicit proof-of-possession flows with strict rate limiting.
-
-For local integration tests only, `FREEBIRD_ALLOW_INSECURE_LOCAL=true` permits a plaintext loopback verifier URL such as `http://127.0.0.1:8082`. Do not set it for public deployments.
-
 ### Admin Dashboard Auth
 
 Admin UI requires an API key when enabled:
 
 ```bash
 # Option 1: CLI flag
+WITNESS_JOB_SIGNING_WINDOW_SECS=300 \
 cargo run --release -p witness-gateway -- \
   --config examples/network.json \
   --port 8080 \
@@ -275,6 +272,7 @@ cargo run --release -p witness-gateway -- \
 
 # Option 2: environment variable
 export WITNESS_ADMIN_API_KEY="replace-with-random-secret"
+export WITNESS_JOB_SIGNING_WINDOW_SECS=300
 cargo run --release -p witness-gateway -- \
   --config examples/network.json \
   --port 8080 \
@@ -343,14 +341,6 @@ Each datacenter hosts witnesses from all networks—no single failure takes down
 ./examples/federation/demo.sh
 ```
 
-### BLS Signatures
-
-```bash
-./examples/bls/setup.sh
-./examples/bls/start.sh
-./examples/bls/demo.sh
-```
-
 ## Security Model
 
 ### Threats Mitigated
@@ -358,11 +348,11 @@ Each datacenter hosts witnesses from all networks—no single failure takes down
 | Threat | Mitigation |
 |--------|------------|
 | Single witness compromise | Threshold signatures (N-of-M) |
-| Signature forgery | Ed25519/BLS cryptographic security |
+| Signature forgery | Ed25519 cryptographic security |
 | Timestamp manipulation | Multiple independent witnesses |
 | Content exposure | Only hashes submitted |
 | Network compromise | Federation + external anchoring |
-| Denial of service | Freebird token-based rate limiting |
+| Denial of service | Per-IP/global limits plus deployment-level admission controls |
 
 ### Residual Risks
 
@@ -372,11 +362,11 @@ Each datacenter hosts witnesses from all networks—no single failure takes down
 
 ## Performance
 
-| Metric | Ed25519 | BLS |
-|--------|---------|-----|
-| Typical worker signing pass | 50-150ms | 60-180ms |
-| Signature size (3 witnesses) | 192 bytes | 48 bytes |
-| Throughput | 100-500 req/s | 80-400 req/s |
+| Metric | Ed25519 |
+|--------|---------|
+| Typical worker signing pass | 50-150ms |
+| Signature size (3 witnesses) | 192 bytes |
+| Throughput | 100-500 req/s |
 
 API submission latency is separate from signing latency: `POST /v1/attestations`
 only durably reserves the tuple, and clients poll while workers obtain quorum.

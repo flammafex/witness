@@ -4,7 +4,7 @@ use sqlx::{
     sqlite::{
         SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePool, SqliteSynchronous,
     },
-    Row,
+    Row, Transaction,
 };
 use std::{str::FromStr, time::Duration};
 use witness_core::types::{AttestationJobResponse, AttestationJobStatus};
@@ -14,9 +14,11 @@ use witness_core::{
 };
 
 use crate::epoch::epoch_secs;
+use crate::job_policy::AttestationJobPolicy;
 
 pub struct Storage {
     pool: SqlitePool,
+    job_policy: AttestationJobPolicy,
 }
 
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -28,6 +30,16 @@ const MAX_RETRY_DELAY_SECS: u64 = 300;
 pub struct JobReservation {
     pub job: AttestationJobResponse,
     pub created: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ReserveJobError {
+    #[error("active attestation job capacity exhausted")]
+    Capacity,
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+    #[error(transparent)]
+    Other(#[from] anyhow::Error),
 }
 
 /// Exclusive, expiring ownership returned to an attestation worker.
@@ -50,6 +62,13 @@ pub struct LogState {
 
 impl Storage {
     pub async fn new(database_url: &str) -> Result<Self> {
+        Self::new_with_policy(database_url, AttestationJobPolicy::for_tests()).await
+    }
+
+    pub async fn new_with_policy(
+        database_url: &str,
+        job_policy: AttestationJobPolicy,
+    ) -> Result<Self> {
         let opts = SqliteConnectOptions::from_str(database_url)?
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
@@ -59,7 +78,7 @@ impl Storage {
             .max_connections(5)
             .connect_with(opts)
             .await?;
-        Ok(Self { pool })
+        Ok(Self { pool, job_policy })
     }
 
     pub async fn migrate(&self) -> Result<()> {
@@ -67,107 +86,14 @@ impl Storage {
             .run(&self.pool)
             .await
             .map_err(|e| anyhow::anyhow!("Database migration failed: {}", e))?;
-        self.migrate_bls_legacy_rows().await?;
         Ok(())
     }
 
-    /// One-time data migration: move legacy "BLS_AGGREGATED:a,b,c" rows from the
-    /// `signatures` table into the new `aggregated_signatures` / `aggregated_signers`
-    /// tables.  Safe to run repeatedly — uses INSERT OR IGNORE and only deletes rows
-    /// that were successfully moved.
-    async fn migrate_bls_legacy_rows(&self) -> Result<()> {
-        let rows = sqlx::query(
-            r#"
-            SELECT hash, witness_id, signature
-            FROM signatures
-            WHERE witness_id LIKE 'BLS_AGGREGATED:%'
-            "#,
-        )
-        .fetch_all(&self.pool)
-        .await?;
-
-        if rows.is_empty() {
-            return Ok(());
-        }
-
-        tracing::info!(
-            "Migrating {} legacy BLS_AGGREGATED rows to dedicated tables",
-            rows.len()
-        );
-
-        for row in &rows {
-            let hash: String = row.get("hash");
-            let witness_id: String = row.get("witness_id");
-            let signature: Vec<u8> = row.get("signature");
-
-            let signers_str = witness_id
-                .strip_prefix("BLS_AGGREGATED:")
-                .unwrap_or_default();
-            let signers: Vec<&str> = signers_str.split(',').filter(|s| !s.is_empty()).collect();
-
-            let mut tx = self.pool.begin().await?;
-
-            sqlx::query(
-                r#"INSERT INTO aggregated_signatures (hash, signature, scheme)
-                   VALUES (?1, ?2, 'bls')
-                   ON CONFLICT(hash) DO NOTHING"#,
-            )
-            .bind(&hash)
-            .bind(&signature)
-            .execute(&mut *tx)
-            .await?;
-
-            for (position, signer) in signers.iter().enumerate() {
-                sqlx::query(
-                    r#"INSERT INTO aggregated_signers (hash, witness_id, position)
-                       VALUES (?1, ?2, ?3)
-                       ON CONFLICT(hash, witness_id) DO NOTHING"#,
-                )
-                .bind(&hash)
-                .bind(signer)
-                .bind(position as i64)
-                .execute(&mut *tx)
-                .await?;
-            }
-
-            sqlx::query(
-                r#"DELETE FROM signatures WHERE hash = ?1 AND witness_id LIKE 'BLS_AGGREGATED:%'"#,
-            )
-            .bind(&hash)
-            .execute(&mut *tx)
-            .await?;
-
-            tx.commit().await?;
-        }
-
-        tracing::info!("BLS legacy row migration complete");
-        Ok(())
-    }
-
-    /// Read signatures for a hash — checks the aggregated tables first, falls back to
-    /// the multi-sig `signatures` table.
+    /// Read the ordinary witness signatures for a hash.
     async fn read_signatures_on(
         conn: &mut SqliteConnection,
         hash_hex: &str,
     ) -> Result<AttestationSignatures> {
-        let agg_row = sqlx::query(r#"SELECT signature FROM aggregated_signatures WHERE hash = ?1"#)
-            .bind(hash_hex)
-            .fetch_optional(&mut *conn)
-            .await?;
-
-        if let Some(agg_row) = agg_row {
-            let signature: Vec<u8> = agg_row.get("signature");
-            let signer_rows = sqlx::query(
-                r#"SELECT witness_id FROM aggregated_signers
-                   WHERE hash = ?1 ORDER BY position ASC"#,
-            )
-            .bind(hash_hex)
-            .fetch_all(&mut *conn)
-            .await?;
-            let signers: Vec<String> = signer_rows.iter().map(|r| r.get("witness_id")).collect();
-            return Ok(AttestationSignatures::Aggregated { signature, signers });
-        }
-
         let sig_rows = sqlx::query(
             r#"SELECT witness_id, signature FROM signatures
                    WHERE hash = ?1 ORDER BY witness_id ASC"#,
@@ -184,7 +110,7 @@ impl Storage {
             })
             .collect();
 
-        Ok(AttestationSignatures::MultiSig {
+        Ok(AttestationSignatures {
             signatures: witness_sigs,
         })
     }
@@ -194,20 +120,134 @@ impl Storage {
         Self::read_signatures_on(&mut conn, hash_hex).await
     }
 
+    async fn expire_stale_jobs_on(
+        &self,
+        tx: &mut Transaction<'_, sqlx::Sqlite>,
+        now_db: i64,
+    ) -> Result<()> {
+        let window_db = self.job_policy.signing_window_secs as i64;
+        sqlx::query(
+            r#"
+            UPDATE attestations
+            SET status = 'failed',
+                lease_token = NULL,
+                lease_expires_at = NULL,
+                next_attempt_at = NULL,
+                last_error = 'signing_deadline_exceeded'
+            WHERE status IN ('pending', 'retryable')
+              AND ?1 >= ?2
+              AND timestamp <= (?1 - ?2)
+            "#,
+        )
+        .bind(now_db)
+        .bind(window_db)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    /// Expire all active jobs whose immutable timestamp has reached its
+    /// exclusive deadline. This operation is atomic with the transaction
+    /// which invokes it.
+    pub async fn expire_stale_jobs(&self, now: u64) -> Result<()> {
+        let now_db = Self::u64_to_i64(now, "expiry time")?;
+        let mut tx = self.pool.begin().await?;
+        self.expire_stale_jobs_on(&mut tx, now_db).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    fn claim_timestamp_cutoff(&self, now: u64, attempt_budget_secs: u64) -> Result<i64> {
+        let cutoff = i128::from(now)
+            .checked_add(i128::from(attempt_budget_secs))
+            .ok_or_else(|| anyhow::anyhow!("claim attempt budget overflow"))?
+            - i128::from(self.job_policy.signing_window_secs);
+        Ok(if cutoff < 0 {
+            -1
+        } else {
+            i64::try_from(cutoff)
+                .map_err(|_| anyhow::anyhow!("claim cutoff exceeds SQLite range"))?
+        })
+    }
+
+    async fn read_job_on(
+        tx: &mut Transaction<'_, sqlx::Sqlite>,
+        hash_hex: &str,
+    ) -> Result<Option<AttestationJobResponse>> {
+        let row = sqlx::query(
+            r#"
+            SELECT hash, timestamp, network_id, sequence, status, attempts,
+                   next_attempt_at, last_error
+            FROM attestations WHERE hash = ?1
+            "#,
+        )
+        .bind(hash_hex)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some(row) = row else { return Ok(None) };
+        let attestation = Self::attestation_from_row(&row)?;
+        let status = Self::job_status_from_db(&row.get::<String, _>("status"))?;
+        let attempts: i64 = row.get("attempts");
+        let signed_attestation = if status == AttestationJobStatus::Confirmed {
+            Some(SignedAttestation {
+                attestation: attestation.clone(),
+                signatures: Self::read_signatures_on(&mut *tx, hash_hex).await?,
+            })
+        } else {
+            None
+        };
+        Ok(Some(AttestationJobResponse {
+            attestation,
+            status,
+            signed_attestation,
+            attempts: u32::try_from(attempts)
+                .map_err(|_| anyhow::anyhow!("invalid job attempt count"))?,
+            next_attempt_at: row
+                .get::<Option<i64>, _>("next_attempt_at")
+                .map(|value| Self::nonnegative_i64_to_u64(value, "next attempt time"))
+                .transpose()?,
+            last_error: row
+                .get::<Option<String>, _>("last_error")
+                .map(|error| Self::sanitize_job_error(&error)),
+        }))
+    }
+
     /// Atomically reserve the one canonical tuple for `hash` across all
     /// networks in this database. Sequence allocation and insertion share a
-    /// short RAII transaction. The sequence upsert is the first statement and
-    /// acquires SQLite's writer lock before insertion; a duplicate explicitly
-    /// rolls the allocation back and returns the existing tuple unchanged.
+    /// short RAII transaction. Stale-job expiry and duplicate/capacity checks
+    /// precede sequence allocation; a duplicate returns the existing tuple
+    /// unchanged without consuming capacity or a sequence.
     pub async fn reserve_job(
         &self,
         hash: &[u8; 32],
         network_id: &str,
         now: u64,
-    ) -> Result<JobReservation> {
+    ) -> std::result::Result<JobReservation, ReserveJobError> {
         let hash_hex = hex::encode(hash);
         let now_db = Self::u64_to_i64(now, "reservation time")?;
         let mut tx = self.pool.begin().await?;
+
+        self.expire_stale_jobs_on(&mut tx, now_db).await?;
+
+        // Return the canonical tuple before checking capacity. This also
+        // commits expiry of a duplicate without changing its tuple.
+        if let Some(job) = Self::read_job_on(&mut tx, &hash_hex).await? {
+            tx.commit().await?;
+            return Ok(JobReservation {
+                job,
+                created: false,
+            });
+        }
+
+        let active: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM attestations WHERE status IN ('pending', 'retryable')",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if active >= self.job_policy.max_active_jobs as i64 {
+            tx.rollback().await?;
+            return Err(ReserveJobError::Capacity);
+        }
 
         let sequence_row = sqlx::query(
             r#"
@@ -289,6 +329,10 @@ impl Storage {
         OsRng.fill_bytes(&mut token_bytes);
         let lease_token = hex::encode(token_bytes);
 
+        let claim_cutoff = self.claim_timestamp_cutoff(now, lease_duration_secs)?;
+        let mut tx = self.pool.begin().await?;
+        self.expire_stale_jobs_on(&mut tx, now_db).await?;
+
         let row = sqlx::query(
             r#"
             UPDATE attestations
@@ -303,11 +347,13 @@ impl Storage {
                   AND next_attempt_at <= ?4
                   AND (lease_expires_at IS NULL OR lease_expires_at <= ?4)
                   AND attempts < 4294967295
+                  AND (?5 < 0 OR timestamp > ?5)
                 ORDER BY next_attempt_at ASC, sequence ASC, hash ASC
                 LIMIT 1
             )
               AND status IN ('pending', 'retryable')
               AND (lease_expires_at IS NULL OR lease_expires_at <= ?4)
+              AND (?5 < 0 OR timestamp > ?5)
             RETURNING hash, timestamp, network_id, sequence, attempts
             "#,
         )
@@ -315,12 +361,15 @@ impl Storage {
         .bind(lease_expires_at_db)
         .bind(network_id)
         .bind(now_db)
-        .fetch_optional(&self.pool)
+        .bind(claim_cutoff)
+        .fetch_optional(&mut *tx)
         .await?;
 
         let Some(row) = row else {
+            tx.commit().await?;
             return Ok(None);
         };
+        tx.commit().await?;
         let attempts: i64 = row.get("attempts");
 
         Ok(Some(JobClaim {
@@ -349,6 +398,7 @@ impl Storage {
         let timestamp_db = Self::u64_to_i64(signed.attestation.timestamp, "attestation timestamp")?;
         let sequence_db = Self::u64_to_i64(signed.attestation.sequence, "attestation sequence")?;
         let mut tx = self.pool.begin().await?;
+        self.expire_stale_jobs_on(&mut tx, now_db).await?;
         let updated = sqlx::query(
             r#"
             UPDATE attestations
@@ -377,7 +427,7 @@ impl Storage {
         .await?;
 
         if updated.rows_affected() == 0 {
-            tx.rollback().await?;
+            tx.commit().await?;
             return Ok(false);
         }
 
@@ -385,47 +435,15 @@ impl Storage {
             .bind(&hash_hex)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("DELETE FROM aggregated_signers WHERE hash = ?1")
-            .bind(&hash_hex)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM aggregated_signatures WHERE hash = ?1")
-            .bind(&hash_hex)
-            .execute(&mut *tx)
-            .await?;
 
-        match &signed.signatures {
-            AttestationSignatures::MultiSig { signatures } => {
-                for signature in signatures {
-                    sqlx::query(
-                        "INSERT INTO signatures(hash, witness_id, signature) VALUES (?1, ?2, ?3)",
-                    )
-                    .bind(&hash_hex)
-                    .bind(&signature.witness_id)
-                    .bind(&signature.signature)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-            }
-            AttestationSignatures::Aggregated { signature, signers } => {
-                sqlx::query(
-                    "INSERT INTO aggregated_signatures(hash, signature, scheme) VALUES (?1, ?2, 'bls')",
-                )
+        let AttestationSignatures { signatures } = &signed.signatures;
+        for signature in signatures {
+            sqlx::query("INSERT INTO signatures(hash, witness_id, signature) VALUES (?1, ?2, ?3)")
                 .bind(&hash_hex)
-                .bind(signature)
+                .bind(&signature.witness_id)
+                .bind(&signature.signature)
                 .execute(&mut *tx)
                 .await?;
-                for (position, signer) in signers.iter().enumerate() {
-                    sqlx::query(
-                        "INSERT INTO aggregated_signers(hash, witness_id, position) VALUES (?1, ?2, ?3)",
-                    )
-                    .bind(&hash_hex)
-                    .bind(signer)
-                    .bind(position as i64)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-            }
         }
 
         tx.commit().await?;
@@ -447,6 +465,8 @@ impl Storage {
         Self::u64_to_i64(latest_retry, "job retry time")?;
         let now_db = Self::u64_to_i64(now, "reschedule time")?;
         let error = Self::sanitize_job_error(error);
+        let mut tx = self.pool.begin().await?;
+        self.expire_stale_jobs_on(&mut tx, now_db).await?;
         let result = sqlx::query(
             r#"
             UPDATE attestations
@@ -465,8 +485,9 @@ impl Storage {
         .bind(&error)
         .bind(&hash_hex)
         .bind(lease_token)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(result.rows_affected() == 1)
     }
 
@@ -481,6 +502,8 @@ impl Storage {
         let hash_hex = hex::encode(hash);
         let now_db = Self::u64_to_i64(now, "failure time")?;
         let error = Self::sanitize_job_error(error);
+        let mut tx = self.pool.begin().await?;
+        self.expire_stale_jobs_on(&mut tx, now_db).await?;
         let result = sqlx::query(
             r#"
             UPDATE attestations
@@ -499,8 +522,9 @@ impl Storage {
         .bind(&hash_hex)
         .bind(lease_token)
         .bind(now_db)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(result.rows_affected() == 1)
     }
 
@@ -509,51 +533,11 @@ impl Storage {
     pub async fn get_job(&self, hash: &[u8; 32]) -> Result<Option<AttestationJobResponse>> {
         let hash_hex = hex::encode(hash);
         let mut tx = self.pool.begin().await?;
-        let row = sqlx::query(
-            r#"
-            SELECT hash, timestamp, network_id, sequence, status, attempts,
-                   next_attempt_at, last_error
-            FROM attestations
-            WHERE hash = ?1
-            "#,
-        )
-        .bind(&hash_hex)
-        .fetch_optional(&mut *tx)
-        .await?;
-
-        let Some(row) = row else {
-            tx.commit().await?;
-            return Ok(None);
-        };
-        let attestation = Self::attestation_from_row(&row)?;
-        let status_text: String = row.get("status");
-        let status = Self::job_status_from_db(&status_text)?;
-        let attempts: i64 = row.get("attempts");
-        let signed_attestation = if status == AttestationJobStatus::Confirmed {
-            let signatures = Self::read_signatures_on(&mut tx, &hash_hex).await?;
-            Some(SignedAttestation {
-                attestation: attestation.clone(),
-                signatures,
-            })
-        } else {
-            None
-        };
-        let response = AttestationJobResponse {
-            attestation,
-            status,
-            signed_attestation,
-            attempts: u32::try_from(attempts)
-                .map_err(|_| anyhow::anyhow!("invalid job attempt count"))?,
-            next_attempt_at: row
-                .get::<Option<i64>, _>("next_attempt_at")
-                .map(|value| Self::nonnegative_i64_to_u64(value, "next attempt time"))
-                .transpose()?,
-            last_error: row
-                .get::<Option<String>, _>("last_error")
-                .map(|error| Self::sanitize_job_error(&error)),
-        };
+        self.expire_stale_jobs_on(&mut tx, Self::u64_to_i64(epoch_secs(), "read time")?)
+            .await?;
+        let response = Self::read_job_on(&mut tx, &hash_hex).await?;
         tx.commit().await?;
-        Ok(Some(response))
+        Ok(response)
     }
 
     fn attestation_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Attestation> {
@@ -656,49 +640,19 @@ impl Storage {
         .execute(&self.pool)
         .await?;
 
-        // Store signatures based on type
-        match &signed.signatures {
-            AttestationSignatures::MultiSig { signatures } => {
-                // Store individual signatures
-                for sig in signatures {
-                    sqlx::query(
-                        r#"
+        for sig in &signed.signatures.signatures {
+            sqlx::query(
+                r#"
                         INSERT INTO signatures (hash, witness_id, signature)
                         VALUES (?1, ?2, ?3)
                         ON CONFLICT(hash, witness_id) DO NOTHING
                         "#,
-                    )
-                    .bind(&hash_hex)
-                    .bind(&sig.witness_id)
-                    .bind(&sig.signature)
-                    .execute(&self.pool)
-                    .await?;
-                }
-            }
-            AttestationSignatures::Aggregated { signature, signers } => {
-                sqlx::query(
-                    r#"INSERT INTO aggregated_signatures (hash, signature, scheme)
-                       VALUES (?1, ?2, 'bls')
-                       ON CONFLICT(hash) DO NOTHING"#,
-                )
-                .bind(&hash_hex)
-                .bind(signature)
-                .execute(&self.pool)
-                .await?;
-
-                for (position, signer) in signers.iter().enumerate() {
-                    sqlx::query(
-                        r#"INSERT INTO aggregated_signers (hash, witness_id, position)
-                           VALUES (?1, ?2, ?3)
-                           ON CONFLICT(hash, witness_id) DO NOTHING"#,
-                    )
-                    .bind(&hash_hex)
-                    .bind(signer)
-                    .bind(position as i64)
-                    .execute(&self.pool)
-                    .await?;
-                }
-            }
+            )
+            .bind(&hash_hex)
+            .bind(&sig.witness_id)
+            .bind(&sig.signature)
+            .execute(&self.pool)
+            .await?;
         }
 
         Ok(())
@@ -713,16 +667,18 @@ impl Storage {
 
     pub async fn get_attestation_status(&self, hash: &[u8; 32]) -> Result<Option<String>> {
         let hash_hex = hex::encode(hash);
-
+        let mut tx = self.pool.begin().await?;
+        self.expire_stale_jobs_on(&mut tx, Self::u64_to_i64(epoch_secs(), "status time")?)
+            .await?;
         let row = sqlx::query(
             r#"
             SELECT status FROM attestations WHERE hash = ?1
             "#,
         )
         .bind(&hash_hex)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
-
+        tx.commit().await?;
         Ok(row.map(|r| r.get::<String, _>("status")))
     }
 
@@ -912,13 +868,7 @@ impl Storage {
             WHERE a.network_id = ?1
               AND a.batch_id IS NULL
               AND a.status = 'confirmed'
-              AND (
-                  EXISTS (SELECT 1 FROM signatures ms WHERE ms.hash = a.hash)
-                  OR (
-                      EXISTS (SELECT 1 FROM aggregated_signatures ag WHERE ag.hash = a.hash)
-                      AND EXISTS (SELECT 1 FROM aggregated_signers asi WHERE asi.hash = a.hash)
-                  )
-              )
+              AND EXISTS (SELECT 1 FROM signatures ms WHERE ms.hash = a.hash)
             ORDER BY a.sequence ASC, a.hash ASC, s.witness_id ASC
             "#,
         )
@@ -969,7 +919,7 @@ impl Storage {
             let signatures = if sigs.is_empty() {
                 self.read_signatures(&hash_str).await?
             } else {
-                AttestationSignatures::MultiSig { signatures: sigs }
+                AttestationSignatures { signatures: sigs }
             };
             attestations.push(SignedAttestation {
                 attestation,
@@ -1034,13 +984,7 @@ impl Storage {
                   AND a.network_id = ?2
                   AND a.status = 'confirmed'
                   AND a.batch_id IS NULL
-                  AND (
-                      EXISTS (SELECT 1 FROM signatures ms WHERE ms.hash = a.hash)
-                      OR (
-                          EXISTS (SELECT 1 FROM aggregated_signatures ag WHERE ag.hash = a.hash)
-                          AND EXISTS (SELECT 1 FROM aggregated_signers asi WHERE asi.hash = a.hash)
-                      )
-                  )
+                  AND EXISTS (SELECT 1 FROM signatures ms WHERE ms.hash = a.hash)
                 "#,
             )
             .bind(&hash_hex)
@@ -1621,7 +1565,7 @@ impl Storage {
             let signatures = if sigs.is_empty() {
                 self.read_signatures(&hash_str).await?
             } else {
-                AttestationSignatures::MultiSig { signatures: sigs }
+                AttestationSignatures { signatures: sigs }
             };
             attestations.push(SignedAttestation {
                 attestation,
@@ -1688,7 +1632,7 @@ mod tests {
             sequence,
         };
 
-        let signatures = AttestationSignatures::MultiSig {
+        let signatures = AttestationSignatures {
             signatures: vec![
                 WitnessSignature {
                     witness_id: "witness-1".to_string(),
@@ -1710,7 +1654,7 @@ mod tests {
     fn signed_job(attestation: Attestation, witness_id: &str) -> SignedAttestation {
         SignedAttestation {
             attestation,
-            signatures: AttestationSignatures::MultiSig {
+            signatures: AttestationSignatures {
                 signatures: vec![WitnessSignature {
                     witness_id: witness_id.to_string(),
                     signature: vec![7; 64],
@@ -1906,7 +1850,7 @@ mod tests {
 
         let signed = SignedAttestation {
             attestation: current.attestation.clone(),
-            signatures: AttestationSignatures::MultiSig {
+            signatures: AttestationSignatures {
                 signatures: vec![WitnessSignature {
                     witness_id: "current".to_string(),
                     signature: vec![1, 2, 3],
@@ -1946,7 +1890,7 @@ mod tests {
             .unwrap();
         let mut mismatched = SignedAttestation {
             attestation: claim.attestation.clone(),
-            signatures: AttestationSignatures::MultiSig {
+            signatures: AttestationSignatures {
                 signatures: vec![WitnessSignature {
                     witness_id: "verified".to_string(),
                     signature: vec![1],
@@ -1961,7 +1905,7 @@ mod tests {
 
         let valid = SignedAttestation {
             attestation: claim.attestation,
-            signatures: AttestationSignatures::MultiSig {
+            signatures: AttestationSignatures {
                 signatures: vec![WitnessSignature {
                     witness_id: "verified".to_string(),
                     signature: vec![1],
@@ -2037,7 +1981,7 @@ mod tests {
         // transaction, including deletion of the legacy fragment.
         let invalid = SignedAttestation {
             attestation: claim.attestation.clone(),
-            signatures: AttestationSignatures::MultiSig {
+            signatures: AttestationSignatures {
                 signatures: vec![
                     WitnessSignature {
                         witness_id: "duplicate".to_string(),
@@ -2068,7 +2012,7 @@ mod tests {
 
         let valid = SignedAttestation {
             attestation: claim.attestation.clone(),
-            signatures: AttestationSignatures::MultiSig {
+            signatures: AttestationSignatures {
                 signatures: vec![WitnessSignature {
                     witness_id: "verified".to_string(),
                     signature: vec![9, 8, 7],
@@ -2086,7 +2030,7 @@ mod tests {
 
         let replacement = SignedAttestation {
             attestation: claim.attestation,
-            signatures: AttestationSignatures::MultiSig {
+            signatures: AttestationSignatures {
                 signatures: vec![WitnessSignature {
                     witness_id: "replacement".to_string(),
                     signature: vec![6],
@@ -2099,81 +2043,12 @@ mod tests {
             .unwrap());
         let unchanged = storage.get_job(&hash).await.unwrap().unwrap();
         let unchanged = unchanged.signed_attestation.unwrap();
-        match unchanged.signatures {
-            AttestationSignatures::MultiSig { signatures } => {
-                assert_eq!(signatures[0].witness_id, "verified");
-                assert_eq!(signatures[0].signature, vec![9, 8, 7]);
-            }
-            _ => panic!("expected multisig"),
-        }
+        let AttestationSignatures { signatures } = unchanged.signatures;
+        assert_eq!(signatures[0].witness_id, "verified");
+        assert_eq!(signatures[0].signature, vec![9, 8, 7]);
 
         storage.pool.close().await;
         remove_test_db(&path);
-    }
-
-    #[tokio::test]
-    async fn bls_finalization_replaces_all_pending_signature_representations() {
-        let storage = setup_test_db().await;
-        let hash = [42u8; 32];
-        storage.reserve_job(&hash, "network", 100).await.unwrap();
-        let claim = storage
-            .claim_job("network", 100, 30)
-            .await
-            .unwrap()
-            .unwrap();
-        let hash_hex = hex::encode(hash);
-        sqlx::query(
-            "INSERT INTO signatures(hash, witness_id, signature) VALUES (?1, 'legacy-ed', X'01')",
-        )
-        .bind(&hash_hex)
-        .execute(&storage.pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO aggregated_signatures(hash, signature, scheme) VALUES (?1, X'02', 'bls')",
-        )
-        .bind(&hash_hex)
-        .execute(&storage.pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO aggregated_signers(hash, witness_id, position) VALUES (?1, 'legacy-bls', 0)",
-        )
-        .bind(&hash_hex)
-        .execute(&storage.pool)
-        .await
-        .unwrap();
-
-        let signed = SignedAttestation::new_with_aggregated(
-            claim.attestation,
-            vec![9, 9],
-            vec!["new-a".to_string(), "new-b".to_string()],
-        );
-        assert!(storage
-            .complete_verified_job(&signed, &claim.lease_token, 101)
-            .await
-            .unwrap());
-        let ed_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM signatures WHERE hash = ?1")
-            .bind(&hash_hex)
-            .fetch_one(&storage.pool)
-            .await
-            .unwrap();
-        assert_eq!(ed_count, 0);
-        let aggregate: Vec<u8> =
-            sqlx::query_scalar("SELECT signature FROM aggregated_signatures WHERE hash = ?1")
-                .bind(&hash_hex)
-                .fetch_one(&storage.pool)
-                .await
-                .unwrap();
-        assert_eq!(aggregate, vec![9, 9]);
-        let signers: Vec<String> = sqlx::query_scalar(
-            "SELECT witness_id FROM aggregated_signers WHERE hash = ?1 ORDER BY position",
-        )
-        .bind(&hash_hex)
-        .fetch_all(&storage.pool)
-        .await
-        .unwrap();
-        assert_eq!(signers, vec!["new-a", "new-b"]);
     }
 
     #[tokio::test]
@@ -2187,7 +2062,7 @@ mod tests {
         let claim = reader.claim_job("network", 100, 30).await.unwrap().unwrap();
         let signed = SignedAttestation {
             attestation: claim.attestation,
-            signatures: AttestationSignatures::MultiSig {
+            signatures: AttestationSignatures {
                 signatures: vec![WitnessSignature {
                     witness_id: "verified".to_string(),
                     signature: vec![7, 7],
@@ -2205,14 +2080,10 @@ mod tests {
                     AttestationJobStatus::Confirmed => {
                         let result = snapshot.signed_attestation.unwrap();
                         assert_eq!(result.attestation, signed.attestation);
-                        match result.signatures {
-                            AttestationSignatures::MultiSig { signatures } => {
-                                assert_eq!(signatures.len(), 1);
-                                assert_eq!(signatures[0].witness_id, "verified");
-                                assert_eq!(signatures[0].signature, vec![7, 7]);
-                            }
-                            _ => panic!("expected multisig"),
-                        }
+                        let AttestationSignatures { signatures } = result.signatures;
+                        assert_eq!(signatures.len(), 1);
+                        assert_eq!(signatures[0].witness_id, "verified");
+                        assert_eq!(signatures[0].signature, vec![7, 7]);
                     }
                     status => panic!("unexpected status: {status:?}"),
                 }
@@ -2303,199 +2174,192 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migration_recovers_legacy_jobs_and_sequence_counter() {
-        use sqlx::migrate::Migrate;
-
-        let (url, path) = file_test_db("legacy-migration");
+    async fn fresh_database_migrates_to_the_current_schema() {
+        let (url, path) = file_test_db("fresh-migration");
         let storage = Storage::new(&url).await.unwrap();
-        let migrator = sqlx::migrate!("./migrations");
-        let mut conn = storage.pool.acquire().await.unwrap();
-        conn.ensure_migrations_table().await.unwrap();
-        for migration in migrator.iter().filter(|migration| migration.version <= 7) {
-            conn.apply(migration).await.unwrap();
+        storage.migrate().await.unwrap();
+
+        let migration_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
+            .fetch_one(&storage.pool)
+            .await
+            .unwrap();
+        assert_eq!(migration_count, 1);
+        let migration_version: i64 = sqlx::query_scalar("SELECT version FROM _sqlx_migrations")
+            .fetch_one(&storage.pool)
+            .await
+            .unwrap();
+        assert_eq!(migration_version, 1);
+
+        for table in [
+            "attestations",
+            "signatures",
+            "batches",
+            "batch_attestations",
+            "cross_anchors",
+            "sequences",
+            "external_anchor_proofs",
+            "signed_tree_heads",
+            "log_state",
+        ] {
+            let exists: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            )
+            .bind(table)
+            .fetch_one(&storage.pool)
+            .await
+            .unwrap();
+            assert_eq!(exists, 1, "missing current table {table}");
         }
 
-        sqlx::query(
-            r#"
-            INSERT INTO attestations(hash, timestamp, network_id, sequence, created_at, status)
-            VALUES
-                (?1, 10, 'network', 7, 10, 'pending'),
-                (?2, 11, 'network', 9, 11, 'confirmed'),
-                (?3, 12, 'network', 10, 12, 'confirmed'),
-                (?4, 13, 'network', 11, 13, 'mystery'),
-                (?5, 14, 'network', 12, 14, 'confirmed'),
-                (?6, 15, 'network', 13, 15, 'confirmed'),
-                (?7, 16, 'lagging-network', 20, 16, 'confirmed')
-            "#,
-        )
-        .bind(hex::encode([61u8; 32]))
-        .bind(hex::encode([62u8; 32]))
-        .bind(hex::encode([63u8; 32]))
-        .bind(hex::encode([64u8; 32]))
-        .bind(hex::encode([65u8; 32]))
-        .bind(hex::encode([66u8; 32]))
-        .bind(hex::encode([67u8; 32]))
-        .execute(&mut *conn)
-        .await
-        .unwrap();
-        sqlx::query(
-            r#"
-            INSERT INTO signatures(hash, witness_id, signature) VALUES
-                (?1, 'ed25519-witness', zeroblob(64)),
-                (?2, 'unknown-state-witness', zeroblob(64)),
-                (?3, 'BLS_AGGREGATED:bls-one,bls-two', zeroblob(96)),
-                (?4, 'lagging-witness', zeroblob(64)),
-                (?5, 'partial-pending', X'00')
-            "#,
-        )
-        .bind(hex::encode([62u8; 32]))
-        .bind(hex::encode([64u8; 32]))
-        .bind(hex::encode([65u8; 32]))
-        .bind(hex::encode([67u8; 32]))
-        .bind(hex::encode([61u8; 32]))
-        .execute(&mut *conn)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO aggregated_signatures(hash, signature, scheme) VALUES (?1, zeroblob(96), 'bls')",
-        )
-        .bind(hex::encode([66u8; 32]))
-        .execute(&mut *conn)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO aggregated_signers(hash, witness_id, position) VALUES (?1, 'bls-dedicated', 0)",
-        )
-        .bind(hex::encode([66u8; 32]))
-        .execute(&mut *conn)
-        .await
-        .unwrap();
-        sqlx::query("INSERT INTO sequences(network_id, next_val) VALUES ('network', 99)")
-            .execute(&mut *conn)
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO sequences(network_id, next_val) VALUES ('empty-network', 99)")
-            .execute(&mut *conn)
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO sequences(network_id, next_val) VALUES ('lagging-network', 1)")
-            .execute(&mut *conn)
-            .await
-            .unwrap();
-        let migration = migrator
-            .iter()
-            .find(|migration| migration.version == 8)
-            .unwrap();
-        conn.apply(migration).await.unwrap();
-        drop(conn);
-
-        let pending = storage.get_job(&[61u8; 32]).await.unwrap().unwrap();
-        assert_eq!(pending.status, AttestationJobStatus::Pending);
-        assert_eq!(pending.next_attempt_at, Some(0));
-        assert_eq!(pending.attempts, 0);
-        assert!(pending.signed_attestation.is_none());
-        let confirmed = storage.get_job(&[62u8; 32]).await.unwrap().unwrap();
-        assert_eq!(confirmed.status, AttestationJobStatus::Confirmed);
-        assert!(confirmed.signed_attestation.is_some());
-        let unsigned = storage.get_job(&[63u8; 32]).await.unwrap().unwrap();
-        assert_eq!(unsigned.status, AttestationJobStatus::Failed);
-        assert_eq!(
-            unsigned.last_error.as_deref(),
-            Some("legacy confirmed row has no signatures")
-        );
-        assert!(unsigned.signed_attestation.is_none());
-        let unknown = storage.get_job(&[64u8; 32]).await.unwrap().unwrap();
-        assert_eq!(unknown.status, AttestationJobStatus::Failed);
-        assert_eq!(
-            unknown.last_error.as_deref(),
-            Some("unsupported legacy attestation status")
-        );
-        let legacy_bls = storage.get_job(&[65u8; 32]).await.unwrap().unwrap();
-        assert_eq!(legacy_bls.status, AttestationJobStatus::Confirmed);
-        storage.migrate_bls_legacy_rows().await.unwrap();
-        let legacy_bls = storage
-            .get_job(&[65u8; 32])
-            .await
-            .unwrap()
-            .unwrap()
-            .signed_attestation
-            .unwrap();
-        assert!(legacy_bls.is_aggregated());
-        assert_eq!(legacy_bls.signature_count(), 2);
-        let dedicated_bls = storage.get_job(&[66u8; 32]).await.unwrap().unwrap();
-        assert_eq!(dedicated_bls.status, AttestationJobStatus::Confirmed);
-        assert!(dedicated_bls.signed_attestation.unwrap().is_aggregated());
-        let next_val: i64 =
-            sqlx::query_scalar("SELECT next_val FROM sequences WHERE network_id = 'network'")
-                .fetch_one(&storage.pool)
-                .await
-                .unwrap();
-        assert_eq!(next_val, 99);
-        let empty_next_val: i64 =
-            sqlx::query_scalar("SELECT next_val FROM sequences WHERE network_id = 'empty-network'")
-                .fetch_one(&storage.pool)
-                .await
-                .unwrap();
-        assert_eq!(empty_next_val, 99);
-        let lagging_next_val: i64 = sqlx::query_scalar(
-            "SELECT next_val FROM sequences WHERE network_id = 'lagging-network'",
+        let attestation_sql: String = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'attestations'",
         )
         .fetch_one(&storage.pool)
         .await
         .unwrap();
-        assert_eq!(lagging_next_val, 21);
-        assert!(sqlx::query(
-            "INSERT INTO attestations(hash, timestamp, network_id, sequence, created_at, status, attempts) VALUES (?1, 17, 'network', 9, 17, 'pending', 0)",
+        for column in [
+            "batch_id",
+            "status",
+            "lease_token",
+            "lease_expires_at",
+            "attempts",
+            "next_attempt_at",
+            "last_error",
+            "completed_at",
+        ] {
+            assert!(attestation_sql.contains(column), "missing column {column}");
+        }
+
+        for (object_type, name) in [
+            ("index", "idx_attestations_timestamp"),
+            ("index", "idx_attestations_status"),
+            ("index", "idx_attestations_network_sequence"),
+            ("index", "idx_attestation_jobs_due"),
+            ("index", "idx_cross_anchors_batch"),
+            ("index", "idx_sth_batch_id"),
+            ("index", "idx_sth_network_latest"),
+            ("index", "idx_external_anchors_batch"),
+            ("trigger", "attestations_status_insert"),
+            ("trigger", "attestations_status_update"),
+        ] {
+            let exists: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = ?1 AND name = ?2",
+            )
+            .bind(object_type)
+            .bind(name)
+            .fetch_one(&storage.pool)
+            .await
+            .unwrap();
+            assert_eq!(exists, 1, "missing current {object_type} {name}");
+        }
+
+        let legacy_table_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'cross_anchor_signatures'",
         )
-        .bind(hex::encode([68u8; 32]))
-        .execute(&storage.pool)
+        .fetch_one(&storage.pool)
         .await
-        .is_err());
+        .unwrap();
+        assert_eq!(legacy_table_count, 0);
+
+        for table in ["aggregated_signatures", "aggregated_signers"] {
+            let exists: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            )
+            .bind(table)
+            .fetch_one(&storage.pool)
+            .await
+            .unwrap();
+            assert_eq!(exists, 0, "removed aggregate table still exists: {table}");
+        }
 
         storage.pool.close().await;
         remove_test_db(&path);
     }
 
     #[tokio::test]
-    async fn migration_rejects_duplicate_network_sequences_without_rewriting_tuples() {
-        use sqlx::migrate::Migrate;
+    async fn fresh_schema_restart_preserves_multisig_witness_id() {
+        let (url, path) = file_test_db("prefixed-multisig-witness-id");
+        let hash = [68u8; 32];
+        let witness_id = "prefixed-witness-id";
+        let signature = vec![1, 2, 3, 4];
 
-        let (url, path) = file_test_db("duplicate-sequence-migration");
-        let storage = Storage::new(&url).await.unwrap();
-        let migrator = sqlx::migrate!("./migrations");
+        let first = Storage::new(&url).await.unwrap();
+        first.migrate().await.unwrap();
+        first
+            .store_attestation(
+                &SignedAttestation {
+                    attestation: Attestation {
+                        hash,
+                        timestamp: 1700000000,
+                        network_id: "test-network".to_string(),
+                        sequence: 1,
+                    },
+                    signatures: AttestationSignatures {
+                        signatures: vec![WitnessSignature {
+                            witness_id: witness_id.to_string(),
+                            signature: signature.clone(),
+                        }],
+                    },
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        first.pool.close().await;
+
+        let second = Storage::new(&url).await.unwrap();
+        second.migrate().await.unwrap();
+
+        let hash_hex = hex::encode(hash);
+        let stored: (String, Vec<u8>) =
+            sqlx::query_as("SELECT witness_id, signature FROM signatures WHERE hash = ?1")
+                .bind(&hash_hex)
+                .fetch_one(&second.pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, (witness_id.to_string(), signature.clone()));
+
+        let retrieved = second.get_attestation(&hash).await.unwrap().unwrap();
+        let AttestationSignatures { signatures } = retrieved.signatures;
+        assert_eq!(signatures.len(), 1);
+        assert_eq!(signatures[0].witness_id, witness_id);
+        assert_eq!(signatures[0].signature, signature);
+
+        second.pool.close().await;
+        remove_test_db(&path);
+    }
+
+    #[tokio::test]
+    async fn fresh_schema_rejects_duplicate_network_sequences_without_rewriting_tuples() {
+        let storage = setup_test_db().await;
         let mut conn = storage.pool.acquire().await.unwrap();
-        conn.ensure_migrations_table().await.unwrap();
-        for migration in migrator.iter().filter(|migration| migration.version <= 7) {
-            conn.apply(migration).await.unwrap();
-        }
         sqlx::query(
             r#"
             INSERT INTO attestations(hash, timestamp, network_id, sequence, created_at, status)
-            VALUES
-                (?1, 10, 'network', 1, 10, 'pending'),
-                (?2, 11, 'network', 1, 11, 'pending')
+            VALUES (?1, 10, 'network', 1, 10, 'pending')
             "#,
         )
         .bind(hex::encode([69u8; 32]))
-        .bind(hex::encode([70u8; 32]))
         .execute(&mut *conn)
         .await
         .unwrap();
-        let migration = migrator
-            .iter()
-            .find(|migration| migration.version == 8)
-            .unwrap();
-        assert!(conn.apply(migration).await.is_err());
+        sqlx::query(
+            r#"
+            INSERT INTO attestations(hash, timestamp, network_id, sequence, created_at, status)
+            VALUES (?1, 11, 'network', 1, 11, 'pending')
+            "#,
+        )
+        .bind(hex::encode([70u8; 32]))
+        .execute(&mut *conn)
+        .await
+        .unwrap_err();
 
         let sequences: Vec<i64> =
             sqlx::query_scalar("SELECT sequence FROM attestations ORDER BY hash")
                 .fetch_all(&mut *conn)
                 .await
                 .unwrap();
-        assert_eq!(sequences, vec![1, 1]);
-        drop(conn);
-        storage.pool.close().await;
-        remove_test_db(&path);
+        assert_eq!(sequences, vec![1]);
     }
 
     #[tokio::test]
@@ -2518,51 +2382,10 @@ mod tests {
         assert_eq!(retrieved.attestation.network_id, "test-network");
 
         // Check signatures
-        match &retrieved.signatures {
-            AttestationSignatures::MultiSig { signatures } => {
-                assert_eq!(signatures.len(), 2);
-                assert_eq!(signatures[0].witness_id, "witness-1");
-                assert_eq!(signatures[1].witness_id, "witness-2");
-            }
-            _ => panic!("Expected MultiSig"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_store_and_get_attestation_bls() {
-        let storage = setup_test_db().await;
-
-        let hash = [1u8; 32];
-        let attestation = Attestation {
-            hash,
-            timestamp: 1700000000,
-            network_id: "test-network".to_string(),
-            sequence: 1,
-        };
-
-        let signed = SignedAttestation {
-            attestation,
-            signatures: AttestationSignatures::Aggregated {
-                signature: vec![10, 20, 30, 40],
-                signers: vec!["witness-1".to_string(), "witness-2".to_string()],
-            },
-        };
-
-        // Store
-        storage.store_attestation(&signed, None).await.unwrap();
-
-        // Retrieve
-        let retrieved = storage.get_attestation(&hash).await.unwrap().unwrap();
-
-        match &retrieved.signatures {
-            AttestationSignatures::Aggregated { signature, signers } => {
-                assert_eq!(signature, &vec![10, 20, 30, 40]);
-                assert_eq!(signers.len(), 2);
-                assert_eq!(signers[0], "witness-1");
-                assert_eq!(signers[1], "witness-2");
-            }
-            _ => panic!("Expected Aggregated"),
-        }
+        let AttestationSignatures { signatures } = &retrieved.signatures;
+        assert_eq!(signatures.len(), 2);
+        assert_eq!(signatures[0].witness_id, "witness-1");
+        assert_eq!(signatures[1].witness_id, "witness-2");
     }
 
     #[tokio::test]
@@ -3067,5 +2890,145 @@ mod tests {
         let hash = [11u8; 32];
         let status = storage.get_attestation_status(&hash).await.unwrap();
         assert_eq!(status, None);
+    }
+
+    #[tokio::test]
+    async fn deadline_expiry_is_terminal_and_duplicate_keeps_tuple() {
+        let policy = AttestationJobPolicy::new(31, 1, 10).unwrap();
+        let storage = Storage::new_with_policy("sqlite::memory:", policy)
+            .await
+            .unwrap();
+        storage.migrate().await.unwrap();
+        let hash = [124u8; 32];
+        let original = storage.reserve_job(&hash, "network", 100).await.unwrap();
+        assert!(storage
+            .claim_job("network", 100, 5)
+            .await
+            .unwrap()
+            .is_some());
+
+        storage.expire_stale_jobs(131).await.unwrap();
+        let duplicate = storage
+            .reserve_job(&hash, "other-network", 131)
+            .await
+            .unwrap();
+        assert!(!duplicate.created);
+        assert_eq!(duplicate.job.attestation, original.job.attestation);
+        assert_eq!(duplicate.job.status, AttestationJobStatus::Failed);
+        assert_eq!(
+            duplicate.job.last_error.as_deref(),
+            Some("signing_deadline_exceeded")
+        );
+        assert!(storage
+            .claim_job("network", 131, 1)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn concurrent_distinct_reservations_enforce_global_capacity() {
+        let (url, path) = file_test_db("distinct-capacity-race");
+        let policy = AttestationJobPolicy::new(31, 1, 1).unwrap();
+        let first = Storage::new_with_policy(&url, policy).await.unwrap();
+        first.migrate().await.unwrap();
+        let second = Storage::new_with_policy(&url, policy).await.unwrap();
+        let first_hash = [125u8; 32];
+        let second_hash = [126u8; 32];
+        let first_timestamp = epoch_secs();
+        let second_timestamp = first_timestamp + 1;
+
+        let (first_result, second_result) = tokio::join!(
+            first.reserve_job(&first_hash, "network-a", first_timestamp),
+            second.reserve_job(&second_hash, "network-b", second_timestamp),
+        );
+
+        let (winner, winner_hash, winner_network, winner_timestamp, loser_hash, loser_network) =
+            match (&first_result, &second_result) {
+                (Ok(result), Err(ReserveJobError::Capacity)) if result.created => (
+                    result,
+                    &first_hash,
+                    "network-a",
+                    first_timestamp,
+                    &second_hash,
+                    "network-b",
+                ),
+                (Err(ReserveJobError::Capacity), Ok(result)) if result.created => (
+                    result,
+                    &second_hash,
+                    "network-b",
+                    second_timestamp,
+                    &first_hash,
+                    "network-a",
+                ),
+                _ => panic!("expected exactly one created reservation and one capacity error: {first_result:?}, {second_result:?}"),
+            };
+
+        assert_eq!(winner.job.attestation.hash, *winner_hash);
+        assert_eq!(winner.job.attestation.network_id, winner_network);
+        assert_eq!(winner.job.attestation.timestamp, winner_timestamp);
+        assert_eq!(winner.job.attestation.sequence, 1);
+        assert_eq!(winner.job.status, AttestationJobStatus::Pending);
+        assert!(winner.job.signed_attestation.is_none());
+        let loser_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM attestations WHERE hash = ?1")
+                .bind(hex::encode(loser_hash))
+                .fetch_one(&first.pool)
+                .await
+                .unwrap();
+        assert_eq!(loser_count, 0);
+
+        let attestation_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM attestations")
+            .fetch_one(&first.pool)
+            .await
+            .unwrap();
+        assert_eq!(attestation_count, 1);
+        let sequence_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sequences")
+            .fetch_one(&first.pool)
+            .await
+            .unwrap();
+        assert_eq!(sequence_count, 1);
+        let winning_next_value: i64 =
+            sqlx::query_scalar("SELECT next_val FROM sequences WHERE network_id = ?1")
+                .bind(winner_network)
+                .fetch_one(&first.pool)
+                .await
+                .unwrap();
+        assert_eq!(winning_next_value, 2);
+        let losing_sequence_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sequences WHERE network_id = ?1")
+                .bind(loser_network)
+                .fetch_one(&first.pool)
+                .await
+                .unwrap();
+        assert_eq!(losing_sequence_count, 0);
+
+        first.pool.close().await;
+        second.pool.close().await;
+        remove_test_db(&path);
+    }
+
+    #[tokio::test]
+    async fn active_capacity_is_atomic_across_pools_and_duplicates_bypass_it() {
+        let (url, path) = file_test_db("active-capacity");
+        let policy = AttestationJobPolicy::new(1_000, 1, 1).unwrap();
+        let first = Storage::new_with_policy(&url, policy).await.unwrap();
+        first.migrate().await.unwrap();
+        let second = Storage::new_with_policy(&url, policy).await.unwrap();
+        let first_hash = [125u8; 32];
+        let duplicate_hash = [126u8; 32];
+        first
+            .reserve_job(&first_hash, "network", 100)
+            .await
+            .unwrap();
+        let (duplicate, rejected) = tokio::join!(
+            second.reserve_job(&first_hash, "other-network", 101),
+            second.reserve_job(&duplicate_hash, "network", 101),
+        );
+        assert!(!duplicate.unwrap().created);
+        assert!(matches!(rejected, Err(ReserveJobError::Capacity)));
+        first.pool.close().await;
+        second.pool.close().await;
+        remove_test_db(&path);
     }
 }

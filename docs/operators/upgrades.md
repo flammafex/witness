@@ -22,9 +22,10 @@ binary and run automatically at startup; they are forward-only.
 7. Confirm that threshold collection, database writes, metrics, and intended
    authentication controls behave as expected.
 
-Do not run multiple gateway processes against one SQLite file. Graceful
-shutdown allows in-flight requests to complete subject to the service
-manager's stop timeout, but operators should still use a controlled window.
+Do not run multiple gateway processes against one SQLite file. Shutdown cancels
+active signing attempts rather than draining them; their leases expire and can
+be reclaimed by a surviving or restarted worker. Operators should still use a
+controlled upgrade window.
 
 ## Rollback boundary
 

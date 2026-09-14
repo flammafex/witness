@@ -118,10 +118,16 @@ fn fast_poll() -> PollConfig {
 }
 
 #[tokio::test]
-async fn create_and_get_attestation_roundtrip() {
+async fn create_attestation_sends_normal_no_token_request() {
     let expected_hash = hex::encode(HASH);
     let app = Router::new()
-        .route("/v1/attestations", post(|| async { Json(pending_job()) }))
+        .route(
+            "/v1/attestations",
+            post(|Json(request): Json<serde_json::Value>| async move {
+                assert_eq!(request, serde_json::json!({ "hash": hex::encode(HASH) }));
+                Json(pending_job())
+            }),
+        )
         .route(
             "/v1/attestations/:hash",
             get(move |Path(hash): Path<String>| {
@@ -135,7 +141,7 @@ async fn create_and_get_attestation_roundtrip() {
     let url = spawn_server(app).await;
     let client = WitnessClient::new(&url).unwrap();
 
-    let created = client.create_attestation(HASH, None).await.unwrap();
+    let created = client.create_attestation(HASH).await.unwrap();
     assert_eq!(created.status, AttestationJobStatus::Pending);
 
     let fetched = client.get_attestation(HASH).await.unwrap();

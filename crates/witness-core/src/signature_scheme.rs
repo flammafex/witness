@@ -1,118 +1,79 @@
 use serde::{Deserialize, Deserializer, Serialize};
 
-/// Signature scheme used by the network
+/// Signature scheme used by the network.
+///
+/// The field is retained in network configuration for wire compatibility, but
+/// Ed25519 is the only accepted scheme.
 #[derive(
     Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, schemars::JsonSchema,
 )]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum SignatureScheme {
-    /// Ed25519 signatures (Phase 1, multi-sig)
     #[default]
     Ed25519,
-
-    /// BLS signatures (Phase 4, aggregated)
-    #[serde(rename = "bls")]
-    BLS,
 }
 
 impl std::fmt::Display for SignatureScheme {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            SignatureScheme::Ed25519 => write!(f, "ed25519"),
-            SignatureScheme::BLS => write!(f, "bls"),
-        }
+        write!(f, "ed25519")
     }
 }
 
-/// Signatures on an attestation (multi-sig or aggregated)
+/// Ed25519 multi-signatures, one signature per witness.
+///
+/// This is intentionally a strict multisig-only type. Its serde shape is
+/// `{ "signatures": [...] }`, so a `SignedAttestation` retains the existing
+/// nested wire shape `{ "signatures": { "signatures": [...] } }`.
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(untagged)]
-pub enum AttestationSignatures {
-    /// Ed25519 multi-signature (one signature per witness)
-    MultiSig {
-        signatures: Vec<crate::WitnessSignature>,
-    },
-
-    /// BLS aggregated signature (single signature from multiple witnesses)
-    Aggregated {
-        /// Aggregated BLS signature (48 bytes / 96 lowercase hex characters).
-        #[serde(with = "crate::serde_hex::vec")]
-        #[schemars(with = "String")]
-        #[cfg_attr(feature = "openapi", schema(value_type = String))]
-        signature: Vec<u8>,
-
-        /// List of witness IDs that participated
-        signers: Vec<String>,
-    },
+pub struct AttestationSignatures {
+    pub signatures: Vec<crate::WitnessSignature>,
 }
 
-/// Manual `Deserialize` implementing the §3.5 discrimination rule.
-///
-/// The union is discriminated by key presence: a `signatures` array ⇒
-/// `MultiSig`; both `signature` and `signers` ⇒ `Aggregated`; anything else —
-/// including payloads carrying *both* shapes' keys — is a `DecodeError`.
-/// This is stricter than `#[serde(untagged)]` (which would accept ambiguous
-/// payloads as `MultiSig`, first-variant-wins). `Serialize` is unchanged, so
-/// the wire format is byte-identical.
+/// Reject aggregate-only and mixed legacy payloads rather than silently
+/// ignoring their discriminator keys. Unknown non-discriminative keys remain
+/// tolerated for forward compatibility.
 impl<'de> Deserialize<'de> for AttestationSignatures {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct Probe {
-            #[serde(default)]
-            signatures: Option<Vec<crate::WitnessSignature>>,
-            #[serde(default)]
-            signature: Option<String>, // hex string; decode after discrimination
-            #[serde(default)]
-            signers: Option<Vec<String>>,
+        let value = serde_json::Value::deserialize(d)?;
+        let object = value.as_object().ok_or_else(|| {
+            serde::de::Error::custom("malformed attestation signatures: expected an object")
+        })?;
+
+        if object.contains_key("signature") || object.contains_key("signers") {
+            return Err(serde::de::Error::custom(
+                "malformed attestation signatures: expected multisig `signatures` only",
+            ));
         }
-        let p = Probe::deserialize(d)?;
-        match (p.signatures, p.signature, p.signers) {
-            (Some(signatures), None, None) => Ok(Self::MultiSig { signatures }),
-            (None, Some(sig_hex), Some(signers)) => Ok(Self::Aggregated {
-                signature: hex::decode(sig_hex).map_err(serde::de::Error::custom)?,
-                signers,
-            }),
-            // ambiguous (signatures + either aggregated key), partial
-            // aggregated (exactly one of signature/signers), or neither shape
-            _ => Err(serde::de::Error::custom(
-                "ambiguous or malformed attestation signatures: \
-                 expected `signatures` OR both of `signature`+`signers`",
-            )),
-        }
+
+        let signatures = object.get("signatures").ok_or_else(|| {
+            serde::de::Error::custom(
+                "malformed attestation signatures: expected multisig `signatures` only",
+            )
+        })?;
+        let signatures =
+            serde_json::from_value(signatures.clone()).map_err(serde::de::Error::custom)?;
+        Ok(Self { signatures })
     }
 }
 
 impl AttestationSignatures {
     pub fn new_multisig() -> Self {
-        AttestationSignatures::MultiSig {
+        Self {
             signatures: Vec::new(),
         }
     }
 
-    pub fn new_aggregated(signature: Vec<u8>, signers: Vec<String>) -> Self {
-        AttestationSignatures::Aggregated { signature, signers }
-    }
-
     pub fn add_signature_multisig(&mut self, witness_id: String, signature: Vec<u8>) {
-        if let AttestationSignatures::MultiSig { signatures } = self {
-            signatures.push(crate::WitnessSignature {
-                witness_id,
-                signature,
-            });
-        }
+        self.signatures.push(crate::WitnessSignature {
+            witness_id,
+            signature,
+        });
     }
 
     pub fn signer_count(&self) -> usize {
-        match self {
-            AttestationSignatures::MultiSig { signatures } => signatures.len(),
-            AttestationSignatures::Aggregated { signers, .. } => signers.len(),
-        }
-    }
-
-    pub fn is_aggregated(&self) -> bool {
-        matches!(self, AttestationSignatures::Aggregated { .. })
+        self.signatures.len()
     }
 }
 
@@ -124,109 +85,68 @@ mod tests {
         r#"{"signatures":[{"witness_id":"w1","signature":"0102030405"},{"witness_id":"w2","signature":"aabbcc"}]}"#
     }
 
-    fn aggregated_json() -> &'static str {
-        r#"{"signature":"deadbeef","signers":["w1","w2","w3"]}"#
-    }
-
     #[test]
     fn accepts_canonical_multisig() {
-        let v: AttestationSignatures = serde_json::from_str(multisig_json()).unwrap();
-        assert!(matches!(v, AttestationSignatures::MultiSig { .. }));
-    }
-
-    #[test]
-    fn accepts_canonical_aggregated() {
-        let v: AttestationSignatures = serde_json::from_str(aggregated_json()).unwrap();
-        assert!(matches!(v, AttestationSignatures::Aggregated { .. }));
+        let value: AttestationSignatures = serde_json::from_str(multisig_json()).unwrap();
+        assert_eq!(value.signatures.len(), 2);
     }
 
     #[test]
     fn accepts_empty_multisig() {
-        let v: AttestationSignatures = serde_json::from_str(r#"{"signatures":[]}"#).unwrap();
-        assert!(
-            matches!(v, AttestationSignatures::MultiSig { signatures } if signatures.is_empty())
-        );
+        let value: AttestationSignatures = serde_json::from_str(r#"{"signatures":[]}"#).unwrap();
+        assert!(value.signatures.is_empty());
     }
 
     #[test]
     fn accepts_multisig_with_unknown_key() {
-        // Unknown non-discriminative keys stay tolerated (no deny_unknown_fields).
-        let v: AttestationSignatures =
+        let value: AttestationSignatures =
             serde_json::from_str(r#"{"signatures":[],"extra":"ignored"}"#).unwrap();
-        assert!(matches!(v, AttestationSignatures::MultiSig { .. }));
+        assert!(value.signatures.is_empty());
     }
 
     #[test]
-    fn rejects_both_shapes_ambiguous() {
-        let res: Result<AttestationSignatures, _> = serde_json::from_str(
-            r#"{"signatures":[{"witness_id":"w1","signature":"0102"}],"signature":"deadbeef","signers":["w1"]}"#,
-        );
-        assert!(res.is_err());
-    }
+    fn rejects_legacy_aggregate_wire_shapes() {
+        let cases = [
+            r#"{"signature":"deadbeef","signers":["w1"]}"#,
+            r#"{"signatures":[],"signature":"deadbeef","signers":["w1"]}"#,
+            r#"{"signatures":[],"signature":"deadbeef"}"#,
+            r#"{"signatures":[],"signers":["w1"]}"#,
+            r#"{"signature":"deadbeef"}"#,
+            r#"{"signers":["w1"]}"#,
+            r#"{"signature":null,"signers":["w1"]}"#,
+            r#"{"signature":"deadbeef","signers":null}"#,
+            r#"{"signature":null,"signers":null}"#,
+            r#"{"signatures":[],"signature":null,"signers":null}"#,
+        ];
 
-    #[test]
-    fn rejects_signatures_plus_signature() {
-        let res: Result<AttestationSignatures, _> =
-            serde_json::from_str(r#"{"signatures":[],"signature":"deadbeef"}"#);
-        assert!(res.is_err());
-    }
-
-    #[test]
-    fn rejects_signatures_plus_signers() {
-        let res: Result<AttestationSignatures, _> =
-            serde_json::from_str(r#"{"signatures":[],"signers":["w1"]}"#);
-        assert!(res.is_err());
-    }
-
-    #[test]
-    fn rejects_partial_aggregated_signature_only() {
-        let res: Result<AttestationSignatures, _> =
-            serde_json::from_str(r#"{"signature":"deadbeef"}"#);
-        assert!(res.is_err());
-    }
-
-    #[test]
-    fn rejects_partial_aggregated_signers_only() {
-        let res: Result<AttestationSignatures, _> = serde_json::from_str(r#"{"signers":["w1"]}"#);
-        assert!(res.is_err());
-    }
-
-    #[test]
-    fn rejects_empty_object() {
-        let res: Result<AttestationSignatures, _> = serde_json::from_str(r#"{}"#);
-        assert!(res.is_err());
-    }
-
-    #[test]
-    fn rejects_non_hex_aggregated_signature() {
-        let res: Result<AttestationSignatures, _> =
-            serde_json::from_str(r#"{"signature":"ZZ","signers":["w1"]}"#);
-        assert!(res.is_err());
-    }
-
-    #[test]
-    fn rejects_signatures_wrong_type() {
-        let res: Result<AttestationSignatures, _> =
-            serde_json::from_str(r#"{"signatures":"not-an-array"}"#);
-        assert!(res.is_err());
-    }
-
-    #[test]
-    fn round_trip_both_variants() {
-        let ms = AttestationSignatures::MultiSig {
-            signatures: vec![crate::WitnessSignature {
-                witness_id: "w1".to_string(),
-                signature: vec![0x01, 0x02],
-            }],
-        };
-        let agg = AttestationSignatures::Aggregated {
-            signature: vec![0xde, 0xad, 0xbe, 0xef],
-            signers: vec!["w1".to_string(), "w2".to_string()],
-        };
-        for v in [ms, agg] {
-            let json = serde_json::to_string(&v).unwrap();
-            let back: AttestationSignatures = serde_json::from_str(&json).unwrap();
-            assert_eq!(serde_json::to_string(&back).unwrap(), json);
+        for json in cases {
+            let result = serde_json::from_str::<AttestationSignatures>(json);
+            assert!(result.is_err(), "legacy shape should reject: {json}");
         }
+    }
+
+    #[test]
+    fn rejects_missing_or_null_multisig_field() {
+        for json in [
+            r#"{}"#,
+            r#"{"signatures":null}"#,
+            r#"{"signatures":"not-an-array"}"#,
+        ] {
+            assert!(serde_json::from_str::<AttestationSignatures>(json).is_err());
+        }
+    }
+
+    #[test]
+    fn signature_scheme_is_lowercase_ed25519_only() {
+        assert_eq!(
+            serde_json::to_string(&SignatureScheme::Ed25519).unwrap(),
+            "\"ed25519\""
+        );
+        assert_eq!(
+            serde_json::from_str::<SignatureScheme>("\"ed25519\"").unwrap(),
+            SignatureScheme::Ed25519
+        );
+        assert!(serde_json::from_str::<SignatureScheme>("\"bls\"").is_err());
+        assert!(serde_json::from_str::<SignatureScheme>("\"BLS\"").is_err());
     }
 }

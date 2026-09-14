@@ -14,7 +14,7 @@ Three modules making up the `witness` binary: the clap command tree (`main.rs`) 
 ### `witness-client` (external dependency)
 
 - **Responsibility**: the CLI delegates all gateway HTTP to the `witness-client` crate (`WitnessClient`), which returns typed `witness-core` responses and a typed `Error` enum. The CLI maps `witness_client::Error` to `anyhow` via `?`.
-- **Key methods used**: `create_attestation([u8;32], freebird_token)`, `get_attestation([u8;32])`, `public_config()`, `network()` / `network_from(url)`, `get_bundle([u8;32])`, `sth()`, `consistency(first, second)`, `get_anchors([u8;32])`.
+- **Key methods used**: `create_attestation([u8;32])`, `get_attestation([u8;32])`, `public_config()`, `network()` / `network_from(url)`, `get_bundle([u8;32])`, `sth()`, `consistency(first, second)`, `get_anchors([u8;32])`.
 - **Anchors semantics**: the SDK maps an unknown attestation (404) to `Error::NotFound`; the CLI catches it in `anchors.rs` and renders an empty list, preserving the historical display.
 - **Consumers**: every `commands/*` module; `Config` in `main.rs`. The SDK's own `witness-client` test suite pins the `/v1/attestations*` contracts against an `axum` mock gateway.
 

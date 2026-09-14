@@ -7,6 +7,12 @@ stable API policy is published.
 
 ## Unreleased
 
+### Removed
+
+- Removed the pre-launch Freebird integration, token-bearing request/config
+  claims, guide, and smoke test. Public deployments now use bounded gateway
+  admission and deployment-level controls.
+
 ### Added
 
 - **Rust SDK — `witness-client` crate** (`crates/witness-client`): a typed,
@@ -37,6 +43,21 @@ stable API policy is published.
 
 ### Changed
 
+- **Phase 3 verification contracts:** `witness-auditor check` and `watch` now
+  require an independently supplied, validated network configuration and never
+  use the audited gateway's `/v1/network` as a trust anchor. `witness verify`
+  accepts confirmed saved job snapshots while rejecting nonconfirmed or malformed
+  snapshots; failed verification exits non-zero in text and JSON. `verify-proof
+  --hash` binds the fetched bundle to the requested hash, while `--online`
+  remains an explicit online trust choice.
+- **Proof semantics:** `/v1/proof/:hash` exposes the exact batch `tree_size`.
+  `MerkleConsistent` now names structural Merkle self-consistency only; it is
+  not authenticated batching or a published-log commitment. `Basic` remains
+  home threshold-signature verification, and `Federated` requires valid
+  structural inclusion plus the configured distinct peer cross-anchors.
+- **Breaking (pre-launch):** Removed BLS support. Witness now accepts Ed25519
+  multisignatures only; legacy BLS configurations and aggregate receipts are
+  unsupported and rejected, with no compatibility migration.
 - **Spec correction (not a protocol change):** hex decoding in the SDKs now
   matches actual `hex::decode` behavior — decoders accept mixed-case hex and
   reject odd-length strings and non-hex characters. The previous spec §3.4

@@ -1,5 +1,4 @@
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{
@@ -7,7 +6,6 @@ use axum::{
     http::{header::AUTHORIZATION, StatusCode},
     response::{IntoResponse, Json},
 };
-use tokio::sync::Mutex;
 use witness_core::merkle::{consistency_path, inclusion_path};
 use witness_core::types::{AttestationJobResponse, AttestationJobStatus, CreateAttestationRequest};
 use witness_core::{
@@ -269,6 +267,7 @@ pub(super) async fn get_proof_handler(
         hash: canonical_hash,
         proof: proof.siblings.iter().map(hex::encode).collect(),
         index: merkle_index,
+        tree_size: proof.tree_size,
         merkle_root: hex::encode(merkle_root),
         batch_id: batch_id as u64,
     }))
@@ -522,7 +521,8 @@ pub(super) async fn get_log_proof_handler(
     responses(
         (status = 200, description = "Attestation job reached a terminal state (confirmed or failed)", body = AttestationJobResponse),
         (status = 202, description = "Attestation job is pending or retryable", body = AttestationJobResponse),
-        (status = 429, description = "Rate limited")
+        (status = 429, description = "Rate limited"),
+        (status = 503, description = "Active attestation capacity exhausted")
     )
 ))]
 pub(super) async fn create_attestation_handler(
@@ -534,69 +534,25 @@ pub(super) async fn create_attestation_handler(
     let _timer = RequestTimer::new("attestations");
     let hash = decode_hash(&request.hash)?;
 
-    if let Some(job) = state.storage.get_job(&hash).await? {
-        return Ok((job_http_status(job.status), Json(job)));
+    // The direct limiter is deliberately checked before even looking up a
+    // duplicate. Otherwise a cheap duplicate probe could bypass admission
+    // controls and consume unbounded database work.
+    if state.global_rate_limiter.check().is_err() {
+        tracing::warn!("Global attestation rate limit exceeded");
+        return Err(AppError::RateLimited);
     }
 
-    // Serialize admission and reservation for the same hash within this
-    // gateway process. The database remains the cross-process canonicality
-    // authority; the second lookup avoids consuming one-use admission tokens
-    // for ordinary retries and local races.
-    let creation_lock = state
-        .creation_locks
-        .entry(hash)
-        .or_insert_with(|| Arc::new(Mutex::new(())))
-        .clone();
-    let creation_guard = creation_lock.lock().await;
-    match state.storage.get_job(&hash).await {
-        Ok(Some(job)) => {
-            drop(creation_guard);
-            state.creation_locks.remove(&hash);
-            return Ok((job_http_status(job.status), Json(job)));
-        }
-        Ok(None) => {}
-        Err(error) => {
-            drop(creation_guard);
-            state.creation_locks.remove(&hash);
-            return Err(AppError::from(error));
-        }
+    let client_ip = real_ip(&headers, addr, &state.trusted_proxies);
+    if state.rate_limiter.check_key(&client_ip).is_err() {
+        tracing::warn!("Attestation rate limit exceeded for IP: {}", client_ip);
+        return Err(AppError::RateLimited);
     }
 
-    let reservation_result: Result<_, AppError> = async {
-        let client_ip = real_ip(&headers, addr, state.behind_proxy);
-
-        if state.rate_limiter.check_key(&client_ip).is_err() {
-            tracing::warn!("Attestation rate limit exceeded for IP: {}", client_ip);
-            return Err(AppError::RateLimited);
-        }
-
-        tracing::info!("Received attestation request for hash: {}", request.hash);
-
-        if let Some(ref freebird) = state.freebird_client {
-            match &request.freebird_token {
-                Some(token) => {
-                    freebird.verify(token).await?;
-                    tracing::info!("Freebird token verified for hash: {}", request.hash);
-                }
-                None if freebird.is_required() => {
-                    return Err(AppError::FreebirdTokenRequired);
-                }
-                None => {
-                    tracing::debug!("No Freebird token provided (permissive mode)");
-                }
-            }
-        }
-
-        state
-            .storage
-            .reserve_job(&hash, &state.config.id, epoch_secs())
-            .await
-            .map_err(AppError::from)
-    }
-    .await;
-    drop(creation_guard);
-    state.creation_locks.remove(&hash);
-    let reservation = reservation_result?;
+    tracing::info!("Received attestation request for hash: {}", request.hash);
+    let reservation = state
+        .storage
+        .reserve_job(&hash, &state.config.id, epoch_secs())
+        .await?;
 
     if reservation.created {
         let event = attestation_created_event(hash, reservation.job.attestation.timestamp);
@@ -642,7 +598,7 @@ pub(super) async fn federation_anchor_handler(
         }
     }
 
-    let client_ip = real_ip(&headers, addr, state.behind_proxy);
+    let client_ip = real_ip(&headers, addr, &state.trusted_proxies);
     if state.rate_limiter.check_key(&client_ip).is_err() {
         tracing::warn!("Federation rate limit exceeded for IP: {}", client_ip);
         return Err(AppError::RateLimited);

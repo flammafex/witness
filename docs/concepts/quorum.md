@@ -9,14 +9,9 @@ assumptions of the selected signature scheme.
 
 For Ed25519, every signer is checked individually. Duplicate witness IDs,
 unknown IDs, invalid signatures, and fewer than `threshold` valid signatures are
-rejected. For BLS, the signer list must be distinct, meet the threshold, map to
-configured BLS public keys, and verify as one aggregate signature. Current BLS
-verification does not perform proof-of-possession checks, so the configured
-membership must come from a trusted key-registration process that authenticates
-each witness/key binding and requires PoP. Without that assumption, the listed
-distinct IDs and threshold count do not by themselves prove distinct witness
-participation. The gateway performs verification before persistence and the
-shared verifier repeats the check for clients.
+rejected. The gateway performs verification before persistence and the shared
+verifier repeats the check for clients. Legacy BLS configurations and aggregate
+receipts are unsupported and rejected.
 
 The same configured threshold is used for signed tree heads. Federation has a
 separate threshold for distinct peer networks, and each peer can require its
@@ -32,9 +27,7 @@ The security interpretation is “fewer than the threshold of signing keys will
 not collude or be compromised,” and the configured witnesses are meaningfully
 independent. Availability additionally assumes at least the threshold can be
 reached; an outage below threshold causes retries or failure, not a weakened
-attestation. For BLS, this interpretation also assumes trusted membership-key
-registration with proof-of-possession before keys enter the verification
-configuration.
+attestation.
 
 ## Non-goals
 

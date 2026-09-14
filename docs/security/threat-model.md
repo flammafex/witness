@@ -17,7 +17,7 @@ Witness aims to provide:
 - append-only log proofs for light clients and auditors;
 - optional cross-network federation and external anchoring for independent
   durability; and
-- anonymous abuse control through optional Freebird on public gateways.
+- bounded admission and deployment-level abuse control on public gateways.
 
 ## Non-goals
 
@@ -30,8 +30,7 @@ Witness does not currently provide:
   identifying metadata;
 - anonymity against an operator that correlates IP addresses, timing,
   User-Agent strings, application identifiers, or reverse-proxy logs;
-- protection from timestamp spam unless Freebird or equivalent admission
-  control is required; or
+- protection from timestamp spam beyond configured admission controls; or
 - tamper-evident operator logs outside the signed tree-head/proof model.
 
 ## Assets
@@ -44,7 +43,6 @@ Important assets include:
 - gateway network configuration files;
 - federation inbound and outbound auth tokens;
 - external anchor provider credentials and private keys;
-- Freebird verifier configuration and trusted issuer policy;
 - admin API keys, metrics tokens, and WebSocket tokens;
 - release artifacts and container image provenance; and
 - published SDK contents and dependency metadata.
@@ -73,15 +71,12 @@ Important assets include:
   stronger trust is required.
 - Witness signing keys are generated with a secure RNG and stored on protected
   hosts.
-- BLS membership keys are admitted through a trusted registration process that
-  authenticates each witness/key binding and requires proof-of-possession;
-  current aggregate verification does not perform PoP checks.
 - Witness bearer tokens are high entropy and are not reused across unrelated
   deployments.
 - Production traffic uses HTTPS at the edge.
-- Reverse proxies forward client IP headers only when the gateway is configured
-  with `WITNESS_BEHIND_PROXY=true`.
-- Public gateways require Freebird or equivalent admission control.
+- Reverse proxies forward client IP headers only when their CIDRs are explicitly
+  configured in `WITNESS_TRUSTED_PROXIES`.
+- Public gateways require an operator-controlled admission boundary.
 - Operators back up gateway databases and configuration before upgrades.
 
 ## Threats and mitigations
@@ -102,10 +97,7 @@ A compromised witness can sign invalid or misleading attestations. A colluding
 set that controls enough configured witnesses can satisfy the threshold and
 produce evidence that clients may accept. The threshold is an operator-chosen
 trust assumption, not Byzantine agreement; use independent operators and
-client-side verification where that distinction matters. For BLS, the same
-interpretation additionally depends on trusted key registration and PoP. Without
-that assumption, distinct IDs in an aggregate do not by themselves establish
-participation by distinct witnesses.
+client-side verification where that distinction matters.
 
 ### Gateway omission, equivocation, and database compromise
 
@@ -127,27 +119,25 @@ and trusted operators.
 
 ### Spam, replay, and resource exhaustion
 
-A spam client can submit hashes cheaply or replay admission credentials. The
-gateway's per-IP limits are defense in depth. Optional Freebird provides the
-current anonymous admission/rate-limiting boundary: consuming mode calls
-`/v1/verify`, records the token nullifier, and rejects reuse; non-consuming mode
-calls `/v1/check` and does not prevent reuse. Non-consuming mode therefore
-requires another replay or rate-control boundary.
+A spam client can submit hashes cheaply. The gateway's per-IP/global limits and
+active-job capacity are defense in depth; public deployments need an additional
+operator-controlled admission boundary.
 
 ### Network interception and proxy confusion
 
 Without TLS, a network attacker can observe or modify traffic, including
 hashes and bearer credentials. A misconfigured proxy can also make forwarded
 client IPs spoofable. Terminate TLS at a trusted edge, keep internal paths
-trusted, and enable `WITNESS_BEHIND_PROXY` only when the proxy is authoritative.
+trusted, and configure only authoritative proxy CIDRs in
+`WITNESS_TRUSTED_PROXIES`.
 
 ### SSRF and malicious outbound destinations
 
-External anchors and Freebird make outbound requests. The hardened client and
-resolver cover witness, federation, Freebird, and Internet Archive paths, but
+External anchors make outbound requests. The hardened client and resolver cover
+witness, federation, and Internet Archive paths, but
 Trillian and DNS currently use unrestricted `reqwest`; Ethereum validates its
 RPC URL before initialization only. A malicious or mistaken provider URL could
-therefore target internal services. Review provider and verifier URLs as an
+therefore target internal services. Review provider URLs as an
 operational control, and treat the filter as defense in depth rather than a
 universal guarantee for external anchoring.
 
@@ -177,18 +167,17 @@ hide source IP, timing/frequency, User-Agent, application identifiers, or
 reverse-proxy/load-balancer logs. In addition, without
 `WITNESS_WS_AUTH_TOKEN`, `/ws/events` immediately broadcasts each newly
 reserved digest and timestamp, exposing submission activity before
-confirmation. Freebird can make request eligibility unlinkable from issuance,
-but it does not hide transport metadata by itself.
+confirmation. Admission controls do not hide transport metadata.
 See [Privacy properties](privacy-properties.md).
 
 ## Federation boundary
 
-Federated verification requires valid signatures from configured peer networks,
-the configured peer threshold, and caller-supplied peer verification
-configurations. Missing or unavailable peers reduce the achieved verification
-level. Federation improves independent durability; it is not Byzantine
-consensus and does not protect against collusion by enough witnesses or
-operators.
+Federated verification requires structurally valid home Merkle inclusion, valid
+signatures from configured peer networks, the configured peer threshold, and
+caller-supplied peer verification configurations. Missing or unavailable peers
+reduce the achieved verification level. Federation improves independent
+durability; it is not Byzantine consensus and does not protect against
+collusion by enough witnesses or operators.
 
 ## SDK and release controls
 
@@ -196,7 +185,7 @@ The TypeScript SDK uses `lossless-json` for HTTP responses, request bodies,
 WebSocket events, and WASM JSON inputs. Generated Rust `u64` values use
 `number | bigint`; unsafe JavaScript numbers and invalid values are rejected.
 The explicit `AttestationSignatures` decoder rejects partial and ambiguous
-multi-signature/BLS union shapes. Hashes emitted or echoed by the SDK are
+multi-signature shapes and rejects legacy BLS aggregate receipts. Hashes emitted or echoed by the SDK are
 canonical lowercase hex, but representation is not cryptographic verification.
 WebSocket authentication challenges without a token stop reconnecting and
 raise `AuthRequiredError`.
@@ -211,5 +200,4 @@ publishing does not imply an audit or BFT tolerance.
 - CI gates for formatting, clippy, tests, and release builds;
 - signed release artifacts and image provenance;
 - public API schemas and versioned test vectors;
-- end-to-end tests against current Freebird V4 and V5 verifier flows; and
 - clearer operator guidance for federation token rotation.

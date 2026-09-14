@@ -5,7 +5,7 @@
 // explicit `decodeAttestationSignatures` discriminating decoder (§3.5).
 
 export { WitnessClient } from './client.js';
-export type { PollConfig, FreebirdTokenInput } from './client.js';
+export type { PollConfig } from './client.js';
 
 export {
   WitnessError,

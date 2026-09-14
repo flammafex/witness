@@ -39,13 +39,9 @@ enum Commands {
         #[arg(short, long, default_value = "text")]
         output: String,
 
-        /// Save attestation to file
+        /// Save attestation job snapshot to file
         #[arg(short, long)]
         save: Option<String>,
-
-        /// Path to Freebird token JSON file
-        #[arg(long)]
-        freebird_token: Option<String>,
     },
 
     /// Get attestation job status by hash
@@ -160,9 +156,8 @@ async fn main() -> Result<()> {
             hash,
             output,
             save,
-            freebird_token,
         } => {
-            timestamp::run(&cli.gateway, file, hash, &output, save, freebird_token).await?;
+            timestamp::run(&cli.gateway, file, hash, &output, save).await?;
         }
         Commands::Status { hash, output } => {
             get::run(&cli.gateway, &hash, &output).await?;
@@ -225,5 +220,24 @@ mod tests {
         assert!(Cli::try_parse_from(["witness", "status", &"01".repeat(32)]).is_ok());
         assert!(Cli::try_parse_from(["witness", "timestamp", "--hash", &"01".repeat(32)]).is_err());
         assert!(Cli::try_parse_from(["witness", "get", &"01".repeat(32)]).is_err());
+    }
+
+    #[test]
+    fn legacy_freebird_option_is_unknown() {
+        let result = Cli::try_parse_from([
+            "witness",
+            "attest",
+            "--hash",
+            &"01".repeat(32),
+            "--freebird-token",
+            "token.json",
+        ]);
+        let error = match result {
+            Ok(_) => panic!("legacy option should be rejected"),
+            Err(error) => error,
+        };
+        assert!(error
+            .to_string()
+            .contains("unexpected argument '--freebird-token'"));
     }
 }

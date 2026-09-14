@@ -6,7 +6,11 @@ verification, and optional proof-layer results.
 ## HTTP behavior
 
 - `POST /v1/attestations` returns `200` for a terminal job, `202` for
-  pending/retryable work, and `429` when rate limited.
+  pending/retryable work, `429` when rate limited, and `503` when active-job
+  capacity is exhausted. A terminal expiry is reported in the job snapshot as
+  `status: "failed"` with `last_error: "signing_deadline_exceeded"`. The
+  failed snapshot is canonical for its hash, so retrying the same submission
+  returns it rather than creating a replacement tuple.
 - `GET /v1/attestations/{hash}` returns `404` when no job exists.
 - `GET /v1/bundle/{hash}` returns `404` when the attestation is absent or has
   no confirmed signed attestation.
@@ -28,8 +32,9 @@ the CLI's decoder also accepts uppercase input and canonicalizes output.
 
 `verify` in text mode prints `INVALID` and exits non-zero when local threshold
 verification fails. With `--output json`, it reports the same verification
-failure as `"valid": false` but exits successfully; scripts must inspect the
-JSON field rather than relying only on the exit status. `verify-proof` exits
+failure as `"valid": false` and also exits non-zero. It accepts a direct
+`SignedAttestation` or a confirmed job snapshot, but rejects malformed and
+nonconfirmed snapshots. `verify-proof` exits
 non-zero for invalid home configuration, an invalid home threshold signature,
 malformed input, or missing required offline configuration. Invalid optional
 batch or cross-anchor layers are returned in a successful result with lower
@@ -43,8 +48,10 @@ error.
 ## Verification limits
 
 `Basic`/`VALID` establishes only that the supplied configuration verifies the
-required signed digest. `Batched` adds a verified Merkle inclusion. `Federated`
-adds verified peer cross-anchors meeting policy. External-anchor objects are
-reported as present, not independently verified. None of these outcomes proves
+required signed digest. `MerkleConsistent` adds an internally self-consistent
+Merkle inclusion, not an authenticated batching or published-log commitment.
+`Federated` adds verified peer cross-anchors meeting policy on top of that
+structural inclusion. External-anchor objects are reported as present, not
+independently verified. None of these outcomes proves
 content authenticity, ownership, confidentiality, globally agreed time, or
 continued provider availability.

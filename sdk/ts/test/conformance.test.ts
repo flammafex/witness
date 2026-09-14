@@ -14,11 +14,18 @@ import { fileURLToPath } from 'node:url';
 import { loadWitnessCore, type WitnessCoreModule } from '../src/wasm/loader';
 import { decodeAttestationSignatures, decodeHex } from '../src/decode';
 import { DecodeError } from '../src/errors';
+import type { MerkleProofResponse } from '../src/types.generated';
 
 const vectorsDir = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'vectors');
 
 function loadVector(name: string): any {
   return JSON.parse(readFileSync(join(vectorsDir, name), 'utf8'));
+}
+
+function loadSchema(): any {
+  return JSON.parse(
+    readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'schema', 'schema.json'), 'utf8'),
+  );
 }
 
 function hex(bytes: Uint8Array): string {
@@ -44,7 +51,7 @@ function expectReject(result: { ok?: unknown; err?: unknown }, label: string): v
 describe('conformance: to_bytes (§4.1.1)', () => {
   it('matches every canonical-byte vector', () => {
     const v = loadVector('to_bytes.json');
-    expect(v.version).toBe(2);
+    expect(v.version).toBe(3);
     for (const vec of v.vectors) {
       const result = core.attestationToBytes(JSON.stringify(vec.attestation));
       expect(result, `case ${vec.name}`).toMatchObject({ ok: vec.to_bytes_hex });
@@ -70,24 +77,6 @@ describe('conformance: ed25519 (§4.1.2)', () => {
         JSON.stringify(signed),
         JSON.stringify(config),
       );
-      if (case_.expect === 'accept') expectAccept(result, case_.name);
-      else expectReject(result, case_.name);
-    }
-  });
-});
-
-describe('conformance: bls (§4.1.3)', () => {
-  it('matches accepted + rejected cases', () => {
-    const v = loadVector('bls.json');
-    for (const case_ of v.cases) {
-      const att = JSON.stringify(case_.attestation);
-      const result = case_.aggregate_signature
-        ? core.verifyAggregatedSignatureBls(
-            att,
-            case_.aggregate_signature,
-            JSON.stringify(case_.public_keys),
-          )
-        : core.verifySignatureBls(att, case_.signature, case_.public_key);
       if (case_.expect === 'accept') expectAccept(result, case_.name);
       else expectReject(result, case_.name);
     }
@@ -152,27 +141,29 @@ describe('conformance: sth (§4.1.5)', () => {
       const res = core.treeHeadDigest(JSON.stringify(d.tree_head));
       expect(res, `digest ${d.name}`).toMatchObject({ ok: d.digest_hex });
     }
-    for (const key of ['ed25519', 'bls']) {
-      const sec = v[key];
-      const config = {
-        id: sec.sth.tree_head.network_id,
-        witnesses: sec.witnesses,
-        threshold: sec.threshold,
-        signature_scheme: key,
-      };
-      const res = core.verifySignedTreeHead(JSON.stringify(sec.sth), JSON.stringify(config));
-      expect(res, `${key} sth`).toHaveProperty('ok');
-    }
+    const sec = v.ed25519;
+    const config = {
+      id: sec.sth.tree_head.network_id,
+      witnesses: sec.witnesses,
+      threshold: sec.threshold,
+      signature_scheme: 'ed25519',
+    };
+    const res = core.verifySignedTreeHead(JSON.stringify(sec.sth), JSON.stringify(config));
+    expect(res, 'ed25519 sth').toHaveProperty('ok');
+
+    const legacyConfig = { ...config, signature_scheme: 'bls' };
+    expectReject(
+      core.verifySignedTreeHead(JSON.stringify(sec.sth), JSON.stringify(legacyConfig)),
+      'legacy bls config',
+    );
   });
 });
 
 describe('conformance: wire (§4.1.6)', () => {
-  it('decodes both AttestationSignatures variants', () => {
+  it('decodes the Ed25519 AttestationSignatures variant', () => {
     const v = loadVector('wire.json');
     const ms = decodeAttestationSignatures(v.multisig_json);
     expect(ms.kind).toBe('multisig');
-    const agg = decodeAttestationSignatures(v.aggregated_json);
-    expect(agg.kind).toBe('aggregated');
   });
 
   it('rejects malformed/ambiguous union payloads (TS decoder)', () => {
@@ -184,11 +175,12 @@ describe('conformance: wire (§4.1.6)', () => {
 
   it('TS decoder agrees with the WASM (single trust root) decoder', () => {
     const v = loadVector('wire.json');
-    // Accepted shapes: both decoders accept.
-    for (const json of [v.multisig_json, v.aggregated_json]) {
-      expect(core.decodeAttestationSignatures(json)).toHaveProperty('ok');
-      expect(() => decodeAttestationSignatures(json)).not.toThrow();
-    }
+    expect(core.decodeAttestationSignatures(v.multisig_json)).toHaveProperty('ok');
+    expect(() => decodeAttestationSignatures(v.multisig_json)).not.toThrow();
+    const legacyAggregate = v.malformed.find((m: { name: string }) => m.name === 'aggregate_only');
+    expect(legacyAggregate).toBeDefined();
+    expect(core.decodeAttestationSignatures(legacyAggregate!.json)).toHaveProperty('err');
+    expect(() => decodeAttestationSignatures(legacyAggregate!.json)).toThrow(DecodeError);
     // Malformed shapes: both decoders reject.
     for (const m of v.malformed) {
       expect(core.decodeAttestationSignatures(m.json), `wasm malformed ${m.name}`).toHaveProperty(
@@ -200,7 +192,6 @@ describe('conformance: wire (§4.1.6)', () => {
   it('matches enum wire values', () => {
     const v = loadVector('wire.json');
     expect(v.enums.signature_scheme.ed25519).toBe('ed25519');
-    expect(v.enums.signature_scheme.bls).toBe('bls');
     expect(v.enums.attestation_job_status.pending).toBe('pending');
     expect(v.enums.attestation_job_status.retryable).toBe('retryable');
     expect(v.enums.attestation_job_status.confirmed).toBe('confirmed');
@@ -226,5 +217,56 @@ describe('conformance: wire (§4.1.6)', () => {
     for (const r of decode.reject) {
       expect(() => decodeHex(r.input), `reject ${r.name}`).toThrow(DecodeError);
     }
+  });
+});
+
+describe('conformance: finalized proof contracts', () => {
+  it('rejects legacy freebird_token request payloads in the generated schema', () => {
+    const schema = loadSchema();
+    const legacyPayload = {
+      hash: '00'.repeat(32),
+      freebird_token: { token_b64: 'legacy' },
+    };
+
+    for (const name of ['CreateAttestationRequest', 'TimestampRequest']) {
+      const request = schema.definitions[name];
+      expect(request.additionalProperties).toBe(false);
+      expect(request.properties).not.toHaveProperty('freebird_token');
+
+      const unknownKeys = Object.keys(legacyPayload).filter(
+        (key) => !Object.prototype.hasOwnProperty.call(request.properties, key),
+      );
+      expect(unknownKeys, `${name} legacy payload`).toEqual(['freebird_token']);
+    }
+  });
+
+  it('requires MerkleProofResponse.tree_size in the generated schema', () => {
+    const schema = loadSchema();
+    const proof = schema.definitions.MerkleProofResponse;
+
+    expect(proof.required).toContain('tree_size');
+    expect(proof.properties.tree_size).toMatchObject({
+      format: 'uint64',
+      tsType: 'U64',
+      type: 'integer',
+    });
+
+    const typedProof: MerkleProofResponse = {
+      batch_id: 7,
+      hash: '00'.repeat(32),
+      index: 0,
+      merkle_root: '11'.repeat(32),
+      proof: [],
+      tree_size: 1,
+    };
+    expect(typedProof.tree_size).toBe(1);
+  });
+
+  it('exposes MerkleConsistent and rejects the retired Batched level in schema', () => {
+    const schema = loadSchema();
+    const level = JSON.stringify(schema.definitions.VerificationLevel);
+
+    expect(level).toContain('MerkleConsistent');
+    expect(level).not.toContain('Batched');
   });
 });

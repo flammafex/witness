@@ -30,7 +30,7 @@ Call out changes that affect:
 - attestation serialization
 - Merkle roots, inclusion proofs, consistency proofs, or signed tree heads
 - witness auth tokens
-- Freebird verification
+- gateway admission, signing-window, and trusted-proxy configuration
 - federation auth
 - external anchor providers
 - admin, metrics, or WebSocket authentication
@@ -39,22 +39,11 @@ Call out changes that affect:
 Security-sensitive changes should include tests or test vectors that show both
 the accepted and rejected cases.
 
-## Freebird Compatibility
-
-Freebird evolves independently. When changing Witness admission-control logic,
-verify against the current Freebird verifier API. Current verifier requests use:
-
-```json
-{ "token_b64": "<base64url-freebird-token>" }
-```
-
-See [Freebird Integration](docs/freebird-integration.md).
-
 ## Documentation
 
 Public behavior changes should update the relevant docs:
 
 - `README.md` for common user-facing behavior
-- `PRODUCTION.md` for operator-facing deployment guidance
+- `docs/operators/` for operator-facing deployment guidance
 - `SECURITY.md` and `docs/threat-model.md` for security boundaries
 - `docs/release.md` and `CHANGELOG.md` for release-impacting changes

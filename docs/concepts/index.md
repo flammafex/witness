@@ -28,8 +28,7 @@ existing job rather than creating another attestation.
 - [Timestamping](timestamping.md) — the signed attestation and job lifecycle.
 - [Witnesses](witnesses.md) — node roles, keys, and signing requests.
 - [Quorum](quorum.md) — configurable m-of-n acceptance and its limits.
-- [Threshold signatures](threshold-signatures.md) — Ed25519 multi-signatures
-  and BLS aggregation.
+- [Threshold signatures](threshold-signatures.md) — Ed25519 multisignatures.
 - [Merkle batches](merkle-batches.md) — batch roots and the RFC 9162 log.
 - [Proof bundles](proof-bundles.md) — layered, offline-verifiable evidence.
 - [External anchoring](external-anchoring.md) — optional provider commitments.
@@ -39,8 +38,8 @@ existing job rather than creating another attestation.
 
 ## Current boundary
 
-**Implemented:** Ed25519 multi-signatures, BLS12-381 aggregate signatures,
-configurable witness thresholds, hash-only submission, batch Merkle proofs,
+**Implemented:** Ed25519 multisignatures, configurable witness thresholds,
+hash-only submission, batch Merkle proofs,
 RFC 9162 Signed Tree Heads and consistency verification, optional peer
 cross-anchoring, and optional Internet Archive, Trillian, DNS TXT, and
 Ethereum/blockchain anchors.

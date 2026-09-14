@@ -41,6 +41,26 @@ Monitor WebSocket connections and route exposure as well. Without
 lowercase digest and timestamp, so an internet-reachable `/ws/events` can expose
 submission activity even before an attestation is confirmed.
 
+## Independent STH auditing
+
+Run `witness-auditor` with a separately obtained and reviewed
+`NetworkVerificationConfig` pin. `check` performs one cycle and `watch` keeps
+polling; both require the pin and validate every STH and consistency proof
+against it:
+
+```bash
+witness-auditor --gateway https://gateway.example.com \
+  --network-config /etc/witness/network-verification.json check
+witness-auditor --gateway https://gateway.example.com \
+  --network-config /etc/witness/network-verification.json watch --interval 60
+```
+
+The auditor never uses the target gateway's `/v1/network` response as its trust
+anchor. Keep its SQLite database on persistent storage, preferably in a
+separate failure domain from the gateway. Use `status` and `history` to inspect
+accepted checkpoints and recorded anomalies; those read-only commands do not
+require a network pin.
+
 ## Common operational symptoms
 
 If startup reports a missing witness `auth_token`, every witness entry in
@@ -55,17 +75,12 @@ If timestamp requests have high tail latency, inspect witness health and
 latency. An unreachable or slow witness can delay threshold collection even
 though collection stops once the configured threshold is reached.
 
-After a prolonged witness outage, also inspect the age of pending/retryable
-jobs. Their reservation timestamps do not move, and witnesses reject an old
-timestamp after `max_clock_skew` (300 seconds by default). Such a job can no
-longer succeed merely because witnesses recover; treat it as a terminal
-operational failure rather than expecting a refreshed timestamp.
-
-If Freebird verification fails, confirm that the configured verifier URL is
-reachable from the gateway, that the request shape is `{ "token_b64": "..." }`,
-and that the selected `/v1/verify` or `/v1/check` path matches the configured
-consuming mode. The hardened client rejects private address ranges, so the
-verifier must be reachable within the deployment's permitted network design.
+After a prolonged witness outage, inspect the age of pending/retryable jobs and
+the configured signing window. Their reservation timestamps do not move. Once
+the window expires, the stable terminal result is
+`last_error: "signing_deadline_exceeded"`; do not expect a refreshed timestamp.
+The expired job remains canonical for its hash, so a duplicate submission
+returns the same failed job rather than creating a replacement tuple.
 
 For external anchors, do not infer the same protection from a successful
 configuration review: Trillian and DNS use unrestricted `reqwest`, and
@@ -79,7 +94,7 @@ Set `RUST_LOG` to control tracing verbosity. Use normal verbosity for routine
 operation and increase it temporarily for troubleshooting. Review log and
 reverse-proxy retention because source IPs, timing, User-Agent strings, paths,
 and application identifiers can be identifying metadata. Never log private
-keys, bearer tokens, Freebird tokens, or full secret-bearing configuration.
+keys, bearer tokens, or full secret-bearing configuration.
 
 Operational logs and the SQLite database are not automatically tamper-evident.
 For independent evidence, clients should verify attestations and proof

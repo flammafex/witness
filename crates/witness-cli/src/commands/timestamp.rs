@@ -1,7 +1,6 @@
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use std::fs;
-use witness_core::FreebirdToken;
 
 use witness_client::WitnessClient;
 
@@ -11,7 +10,6 @@ pub async fn run(
     hash_hex: Option<String>,
     output_format: &str,
     save_path: Option<String>,
-    freebird_token_path: Option<String>,
 ) -> Result<()> {
     // Determine the hash to timestamp
     let hash = if let Some(path) = file_path {
@@ -44,30 +42,13 @@ pub async fn run(
         anyhow::bail!("Must provide either --file or --hash");
     };
 
-    // Load Freebird token from file if provided
-    let freebird_token = if let Some(token_path) = freebird_token_path {
-        let token_content = fs::read_to_string(&token_path)
-            .with_context(|| format!("Failed to read Freebird token file: {}", token_path))?;
-        let token: FreebirdToken = serde_json::from_str(&token_content)
-            .with_context(|| "Failed to parse Freebird token JSON")?;
-        Some(token)
-    } else {
-        None
-    };
-
     // Reserve the canonical attestation job.
     if output_format == "text" {
-        if freebird_token.is_some() {
-            println!("Submitting attestation job with Freebird token...");
-        } else {
-            println!("Submitting attestation job...");
-        }
+        println!("Submitting attestation job...");
     }
 
     let client = WitnessClient::new(gateway_url)?;
-    let job = client
-        .create_attestation(decode_hash(&hash)?, freebird_token)
-        .await?;
+    let job = client.create_attestation(decode_hash(&hash)?).await?;
 
     // Output results
     match output_format {

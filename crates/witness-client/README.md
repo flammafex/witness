@@ -42,7 +42,7 @@ async fn main() -> Result<(), witness_client::Error> {
 
     // 2. Submit a hash and wait for confirmation.
     let hash = [0u8; 32]; // your SHA-256 content hash
-    client.create_attestation(hash, None).await?;
+    client.create_attestation(hash).await?;
     let signed = client.wait_for_confirmation(hash, Default::default()).await?;
 
     // 3. Verify LOCALLY against the pinned config — never trust the gateway's
@@ -74,7 +74,7 @@ not client endpoint choice.
 
 | Area | Method |
 |---|---|
-| Write | `create_attestation(hash, freebird_token)` — idempotent on duplicate hash |
+| Write | `create_attestation(hash)` — idempotent on duplicate hash |
 | Read | `get_attestation(hash)`, `wait_for_confirmation(hash, poll)`, `get_bundle(hash)`, `get_proof(hash)`, `get_anchors(hash)`, `health()` |
 | Config | `public_config()` (informational), `network()`, `network_from(url)` (trust-anchor fetch) |
 | Log | `sth()`, `sth_at_size(size)`, `consistency(first, second)`, `log_proof(hash, size)` |
@@ -103,7 +103,7 @@ never re-implements any cryptography.
 | Function | Verifies | Returns |
 |---|---|---|
 | `verify(&signed, &config)` | threshold-signed attestation | number of valid signatures |
-| `verify_proof_bundle(&bundle, &config)` | self-contained proof bundle (home network + batch + cross-anchors) | `ProofBundleVerification` (level: none/basic/batched/federated) |
+| `verify_proof_bundle(&bundle, &config)` | self-contained proof bundle (home network + batch + cross-anchors) | `ProofBundleVerification` (level: none/basic/merkle-consistent/federated) |
 | `verify_sth(&sth, &config)` | signed tree head | number of valid signatures |
 | `verify_consistency(&proof, &config)` | RFC 9162 consistency between two STHs | `()` |
 | `verify_log_inclusion(&proof, leaf)` | RFC 9162 inclusion proof against the STH in the response | `()` |
@@ -141,7 +141,7 @@ within the server's 5s window). A close code of 4001 indicates an auth failure.
 
 ## Security notes
 
-- Never log Freebird tokens or WS auth tokens.
+- Never log WS auth tokens.
 - Verification against a config fetched from the same gateway is
   trust-on-first-use; pin `network.json`-derived configs for a stronger anchor.
 - The SDK accepts a caller-supplied gateway URL and performs no URL filtering.

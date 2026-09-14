@@ -6,6 +6,9 @@
 
 set -e
 
+# Apply the same required signing window to both gateway processes.
+export WITNESS_JOB_SIGNING_WINDOW_SECS="${WITNESS_JOB_SIGNING_WINDOW_SECS:-300}"
+
 echo "Starting dual-gateway Witness network..."
 echo
 
@@ -114,10 +117,10 @@ echo "  Gateway 2: examples/gateway2/*.log"
 echo
 echo "Try it:"
 echo "  # Timestamp via Gateway 1"
-echo "  cargo run -p witness-cli -- --gateway http://localhost:5001 timestamp --file README.md"
+echo "  cargo run -p witness-cli -- --gateway http://localhost:5001 attest --file README.md"
 echo
 echo "  # Timestamp via Gateway 2"
-echo "  cargo run -p witness-cli -- --gateway http://localhost:5002 timestamp --file README.md"
+echo "  cargo run -p witness-cli -- --gateway http://localhost:5002 attest --file README.md"
 echo
 echo "Stop with: kill \$(cat examples/gateway*/witness*.pid examples/gateway*/gateway.pid)"
 echo

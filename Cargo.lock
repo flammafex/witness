@@ -337,18 +337,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blst"
-version = "0.3.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dcdb4c7013139a150f9fc55d123186dbfaba0d912817466282c73ac49e71fb45"
-dependencies = [
- "cc",
- "glob",
- "threadpool",
- "zeroize",
-]
-
-[[package]]
 name = "bs58"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4273,15 +4261,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "threadpool"
-version = "1.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d050e60b33d41c19108b32cea32164033a9013fe3b46cbd4457559bfbf77afaa"
-dependencies = [
- "num_cpus",
-]
-
-[[package]]
 name = "time"
 version = "0.3.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5436,7 +5415,6 @@ dependencies = [
 name = "witness-core"
 version = "0.8.0"
 dependencies = [
- "blst",
  "ed25519-dalek",
  "hex",
  "rand 0.8.5",
@@ -5448,7 +5426,6 @@ dependencies = [
  "thiserror 1.0.69",
  "url",
  "utoipa",
- "zeroize",
 ]
 
 [[package]]
@@ -5469,7 +5446,6 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.21.7",
- "blst",
  "clap",
  "dashmap 5.5.3",
  "ed25519-dalek",
@@ -5478,6 +5454,7 @@ dependencies = [
  "governor",
  "hex",
  "hyper 0.14.32",
+ "ipnet",
  "metrics",
  "metrics-exporter-prometheus",
  "rand 0.8.5",
@@ -5502,7 +5479,6 @@ version = "0.8.0"
 dependencies = [
  "anyhow",
  "axum",
- "blst",
  "clap",
  "ed25519-dalek",
  "governor",

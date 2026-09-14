@@ -6,9 +6,9 @@ Per-subcommand implementations for the `witness` CLI. Each module formats user i
 
 ### `attest` — `timestamp.rs`
 
-- **Args**: `--file` (SHA-256 computed client-side) xor `--hash` (64-hex SHA-256), `--output`, `--save`, `--freebird-token <json>`.
-- **Route**: `POST /v1/attestations` via `WitnessClient::create_attestation(hash, freebird_token)`.
-- **Behavior**: reads file/hash, optionally loads a `FreebirdToken` from JSON, submits the attestation job, prints `AttestationJobResponse` (status, hash, timestamp, network, sequence, attempts, signature count once signed) and optionally persists the job snapshot to `--save`.
+- **Args**: `--file` (SHA-256 computed client-side) xor `--hash` (64-hex SHA-256), `--output`, `--save`.
+- **Route**: `POST /v1/attestations` via `WitnessClient::create_attestation(hash)`.
+- **Behavior**: reads file/hash, submits the attestation job, prints `AttestationJobResponse` (status, hash, timestamp, network, sequence, attempts, signature count once signed) and optionally persists the job snapshot to `--save`.
 
 ### `status` — `get.rs`
 
@@ -20,7 +20,12 @@ Per-subcommand implementations for the `witness` CLI. Each module formats user i
 
 - **Args**: positional attestation JSON file, `--output`.
 - **Route**: `GET /v1/network` (fetch secret-free `NetworkVerificationConfig`) via `WitnessClient::network()`; the signed attestation itself is read from the local file.
-- **Behavior**: parses a `SignedAttestation` from file, then **locally** verifies via `witness_core::verify_signed_attestation(&attestation, &config)`; prints valid/invalid verdict with `verified vs threshold` signature counts. Exit code 1 on invalid.
+- **Behavior**: parses either a direct `SignedAttestation` or an
+  `AttestationJobResponse` with `status=confirmed` and a matching nested signed
+  object; rejects malformed and nonconfirmed snapshots. It then **locally**
+  verifies via `witness_core::verify_signed_attestation(&attestation, &config)`;
+  prints valid/invalid verdict with `verified vs threshold` signature counts.
+  Exit code 1 on invalid in both text and JSON output.
 
 ### `config` — inline in `main.rs`
 
@@ -49,4 +54,10 @@ Per-subcommand implementations for the `witness` CLI. Each module formats user i
 
 - **Args**: `--bundle <file>` xor `--hash`; `--network-config <file>` or `--online` (mutually exclusive intent); repeatable `--peer-config <file>`; `--output`.
 - **Routes**: bundle from `GET /v1/bundle/{hash}` (or a local file); home config from `GET /v1/network` (or `--network-config` file); in `--online` mode, missing peer configs referenced by `bundle.cross_anchors` are fetched from each peer's gateway via `GET /v1/network` (`WitnessClient::network_from`).
-- **Behavior**: assembles `ProofVerificationConfig { network, peers }` and **locally** runs `witness_core::verify_proof_bundle(&bundle, &config)` — verifying threshold signatures, Merkle batch inclusion, cross-anchors, and reporting external-anchor presence and an assurance `level`. Failing verification exits 1. Supports fully offline verification from files.
+- **Behavior**: checks that a fetched bundle's attestation hash equals the
+  requested `--hash`, then assembles `ProofVerificationConfig { network, peers }`
+  and **locally** runs `witness_core::verify_proof_bundle(&bundle, &config)` —
+  verifying threshold signatures, structural Merkle consistency, cross-anchors,
+  and reporting external-anchor presence and an assurance `level`. Failing
+  verification exits 1. Supports fully offline verification from files and an
+  explicit online configuration-fetch mode.

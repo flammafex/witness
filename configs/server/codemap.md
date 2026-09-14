@@ -49,7 +49,10 @@ TLS: port 80 redirects to HTTPS; port 443 uses TLS 1.2/1.3 with a restrained ECD
 | `/witness-{a1,b3,c2}/v1/info` | **public** | public key discovery |
 | `/witness-{a1,b3,c2}/v1/sign` | `127.0.0.1`, `{{PEER_GATEWAY_1}}`, `{{PEER_GATEWAY_2}}` only | threshold-signing call — **gateway peers only** |
 
-All proxied routes forward `Host` and `X-Real-IP`; restricted gateway routes additionally forward `X-Forwarded-For`/`X-Forwarded-Proto`.
+Gateway routes forward `Host`, `X-Real-IP`, and a replacement `X-Forwarded-For`
+value based on nginx's resolved peer; they do not append an untrusted client
+XFF chain. The gateway separately requires nginx's CIDR in
+`WITNESS_TRUSTED_PROXIES`/`--trusted-proxy` before using the header.
 
 ### Security posture
 
@@ -61,5 +64,4 @@ All proxied routes forward `Host` and `X-Real-IP`; restricted gateway routes add
 
 - Reverse-proxies `crates/witness-gateway` (the `gateway_backend` upstream) and `crates/witness-node` (three witness upstreams).
 - Route paths must match handlers in `crates/witness-gateway/src/server/routes.rs`; the nginx allowlist model is the compensating control for the `CorsLayer::permissive()` default in that server.
-- `/ws/events` supports the live event ticker consumed by `landing/index.html` (`wss://gateway.metacan.org/ws/events`).
 - Consumed as a deployment template by operators (substitute placeholders, point Let's Encrypt paths at the real domain); it is the bare-metal/VM counterpart to the Docker networking in `docker-compose.yaml`.

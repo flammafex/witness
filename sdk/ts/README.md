@@ -49,7 +49,7 @@ if (count < verifier.networkConfig().threshold) throw new Error('sub-threshold')
 
 // 4. Fetch a self-contained proof bundle and verify it offline.
 const bundle = await client.getBundle(hash);
-const result = verifier.verifyBundle(bundle); // level: none/basic/batched/federated
+const result = verifier.verifyBundle(bundle); // level: None/Basic/MerkleConsistent/Federated
 ```
 
 `WitnessVerifier.create(network, peers?)` constructs a verifier from a pinned
@@ -117,9 +117,6 @@ decimal JSON numbers, rejects unsafe JavaScript numbers, and exact query APIs
 such as `sthAtSize`, `consistency`, and `logProof` accept either representation.
 Hashes in request paths and echoed wire fields are canonical lowercase hex.
 
-`FreebirdTokenInput = string | { tokenB64: string }` — a bare string is sugar
-for `{ tokenB64 }`; the SDK always serializes the wire shape `{ "token_b64": ... }`.
-
 ## WitnessVerifier — local verification (WASM, single trust root)
 
 `WitnessVerifier` pins a caller-supplied `NetworkVerificationConfig` (and optional peer
@@ -129,7 +126,7 @@ configs) and delegates every cryptographic check to the WASM-compiled
 | Method | Verifies | Returns |
 |---|---|---|
 | `verifyAttestation(signed)` | threshold-signed attestation | number of valid signatures |
-| `verifyBundle(bundle)` | self-contained proof bundle (home network + batch + cross-anchors) | `ProofBundleVerification` (level: none/basic/batched/federated) |
+| `verifyBundle(bundle)` | self-contained proof bundle (home network + batch + cross-anchors) | `ProofBundleVerification` (level: None/Basic/MerkleConsistent/Federated) |
 | `verifySth(sth)` | signed tree head | number of valid signatures |
 | `verifyConsistency(proof)` | RFC 9162 consistency between two STHs | `void` |
 | `verifyLogInclusion(proof, leafHex)` | RFC 9162 inclusion proof against the STH in the response | `void` |
@@ -143,9 +140,9 @@ Failures throw `VerificationError` with a machine-readable `reason`
 `index-size-mismatch`, `ambiguous-signature-encoding`).
 
 The barrel also exports the explicit `decodeAttestationSignatures`
-discriminating decoder (spec §3.5) and `decodeHex`. The signature union is
-strictly key-discriminated: `signatures` means multi-sig, while `signature`
-plus `signers` means aggregated BLS; partial, missing, or ambiguous shapes are
+discriminating decoder (spec §3.5) and `decodeHex`. Only the Ed25519
+multi-signature shape (`signatures`) is accepted; legacy aggregate
+(`signature`/`signers`), partial, missing, or ambiguous shapes are
 `DecodeError`s rather than implicit JSON-schema union coercions.
 
 ## The `./verify` subpath
@@ -244,7 +241,7 @@ npm run typecheck   # tsc --noEmit
 
 ## Security notes
 
-- Never log Freebird tokens or WS auth tokens.
+- Never log WebSocket auth tokens.
 - Verification against a config fetched from the same gateway is
   trust-on-first-use; pin `network.json`-derived configs for a stronger anchor.
 - The SDK accepts a caller-supplied gateway URL and performs no URL filtering.

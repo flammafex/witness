@@ -4,6 +4,9 @@
 
 set -e
 
+# Apply the same required signing window to all federated gateways.
+export WITNESS_JOB_SIGNING_WINDOW_SECS="${WITNESS_JOB_SIGNING_WINDOW_SECS:-300}"
+
 echo "Starting 3 federated Witness networks..."
 echo
 
@@ -82,7 +85,7 @@ echo "  (Batches close every minute and cross-anchor to peers)"
 echo
 echo "Try it:"
 echo "  # Timestamp on Network A"
-echo "  cargo run -p witness-cli -- --gateway http://localhost:9001 timestamp --file README.md"
+echo "  cargo run -p witness-cli -- --gateway http://localhost:9001 attest --file README.md"
 echo
 echo "  # After 60 seconds, batches will cross-anchor automatically"
 echo "  # Check logs to see federation in action:"

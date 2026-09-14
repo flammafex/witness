@@ -19,7 +19,7 @@ Useful reports include:
 - reproduction steps
 - expected and actual behavior
 - whether the issue affects gateway, witness node, CLI, auditor, federation,
-  external anchors, Freebird verification, admin routes, or deployment assets
+  external anchors, admin routes, or deployment assets
 
 ## Supported Versions
 
@@ -50,8 +50,9 @@ transport metadata, logs, or application-specific identifiers.
   attestations from configured witnesses.
 - Gateway compromise is mitigated by independent witnesses, federation, external
   anchors, and client verification, but it is not eliminated.
-- Public gateways should require Freebird or an equivalent abuse-control layer.
-  Built-in IP rate limits are not sufficient for internet-scale abuse.
+- Public gateways need an operator-controlled admission and abuse-control layer.
+  Built-in IP/global limits are defense in depth and are not sufficient for
+  internet-scale abuse.
 - Witness signing endpoints require bearer tokens, but witness nodes still
   should be reachable only from trusted gateways or private networks.
 - Admin routes require an API key when enabled, but public deployments should
@@ -71,14 +72,13 @@ transport metadata, logs, or application-specific identifiers.
 For an internet-exposed gateway:
 
 - terminate TLS at a reverse proxy or load balancer
-- run the gateway behind that proxy with `WITNESS_BEHIND_PROXY=true`
+- configure `WITNESS_TRUSTED_PROXIES` with only the reverse-proxy CIDRs; do not
+  trust forwarded headers based on a boolean switch
 - keep the gateway bound to loopback or a container-internal interface when
   possible
 - set high-entropy witness `auth_token` values in `network.json`
-- enable Freebird with `FREEBIRD_REQUIRED=true`
-- use Freebird consuming mode (`FREEBIRD_CONSUME_TOKENS=true`) for timestamp
-  requests unless a specific proof-of-possession flow requires `/v1/check`
-- leave `FREEBIRD_ALLOW_INSECURE_LOCAL` unset or false
+- set the required `WITNESS_JOB_SIGNING_WINDOW_SECS` above the 30-second worker lease
+- size `WITNESS_ATTESTATION_WORKERS` and `WITNESS_MAX_ACTIVE_JOBS` for the host
 - set `WITNESS_ADMIN_API_KEY` before enabling `--admin-ui`
 - set `WITNESS_METRICS_TOKEN` or block `/metrics`
 - set `WITNESS_WS_AUTH_TOKEN` or keep `/ws/events` intentionally public
@@ -89,6 +89,5 @@ For an internet-exposed gateway:
 See also:
 
 - [Threat Model](docs/threat-model.md)
-- [Production Deployment](PRODUCTION.md)
+- [Operator documentation](docs/operators/index.md)
 - [Release Packaging](docs/release.md)
-- [Freebird Integration](docs/freebird-integration.md)

@@ -6,10 +6,9 @@ FROM rust:1.91 as builder
 WORKDIR /app
 
 # Install build dependencies
-# clang/llvm might be required for 'blst' (BLS signatures) depending on the crate version
+# Build dependencies for the workspace
 RUN apt-get update && apt-get install -y \
     pkg-config \
-    clang \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy the entire workspace

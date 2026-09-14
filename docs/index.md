@@ -1,19 +1,15 @@
-# Witness
+# 🙌 Witness
 
 Witness is a content-private, accountless quorum timestamping protocol.
 
-It lets a client prove that a hash existed at or before a certain time without revealing the underlying content and without relying on a single timestamping authority. A federation of independent witnesses co-signs timestamp attestations, and clients can later verify the resulting proof offline.
-
-> **Current status:** Witness is pre-1.0, unaudited, and not
-> Byzantine-fault-tolerant. This documentation describes the current project;
-> it is not a security audit or a promise of API stability.
+It lets a client prove that a hash existed at or before a certain time without revealing the underlying content and without relying on a single timestamping authority. A federation of independent Witnesses co-signs timestamp attestations, and clients can later verify the resulting proof offline.
 
 ## Why quorum timestamping
 
 A single timestamping service creates one place to trust, compromise, or lose.
-Quorum timestamping distributes that responsibility across independent witness
+Quorum timestamping distributes that responsibility across independent Witness
 operators. A result is accepted only when the configured threshold signs the
-same attestation, making collusion or failure by fewer witnesses visible in the
+same attestation, making collusion or failure by fewer Witnesses visible in the
 trust model.
 
 Witness is designed for evidence that should remain verifiable without handing
@@ -30,7 +26,8 @@ not a document, message, or file.
 
 The gateway can group attestations into Merkle batches. Optional proof bundles,
 federation cross-anchors, and external anchors provide additional evidence.
-Optional anonymous rate-limiting is available with [Freebird](https://git.carpocratian.org/sibyl/freebird).
+Operators can combine the gateway's bounded admission controls with their own
+reverse-proxy or network-level abuse controls.
 
 ## What Witness proves
 

@@ -20,13 +20,12 @@ use std::path::PathBuf;
 use witness_core::types::{AttestationJobResponse, AttestationJobStatus, CreateAttestationRequest};
 use witness_core::{
     Attestation, AttestationBatch, AttestationEvent, AttestationSignatures, BatchInclusion,
-    CrossAnchor, ExternalAnchorProof, FederationVerificationConfig, FreebirdToken,
-    LogConsistencyProof, LogInclusionProofResponse, MerkleProof, MerkleProofResponse,
-    NetworkConfig, NetworkConfigPublic, NetworkVerificationConfig, PeerNetworkVerificationInfo,
-    ProofBundle, ProofBundleVerification, ProofVerificationConfig, SignatureScheme,
-    SignedAttestation, SignedTreeHead, TimestampRequest, TimestampResponse, TreeHead,
-    VerificationLevel, VerificationWitnessInfo, VerifyRequest, VerifyResponse, WitnessInfo,
-    WitnessSignature,
+    CrossAnchor, ExternalAnchorProof, FederationVerificationConfig, LogConsistencyProof,
+    LogInclusionProofResponse, MerkleProof, MerkleProofResponse, NetworkConfig,
+    NetworkConfigPublic, NetworkVerificationConfig, PeerNetworkVerificationInfo, ProofBundle,
+    ProofBundleVerification, ProofVerificationConfig, SignatureScheme, SignedAttestation,
+    SignedTreeHead, TimestampRequest, TimestampResponse, TreeHead, VerificationLevel,
+    VerificationWitnessInfo, VerifyRequest, VerifyResponse, WitnessInfo, WitnessSignature,
 };
 
 /// Register a wire type as a named definition in the combined schema.
@@ -79,44 +78,31 @@ fn mark_u64_ts_types(value: &mut serde_json::Value) {
     }
 }
 
-/// Schemars cannot express the discriminator-key exclusion for an untagged
-/// enum while retaining forward-compatible unknown fields. Add an impossible
-/// schema to each forbidden discriminator property instead: an absent field
-/// remains valid, but its presence cannot validate either union arm.
+/// Schemars derives the fields of the strict multisig object, but it cannot
+/// describe the custom deserializer's rejection of the retired aggregate
+/// discriminator keys. Mark those properties as impossible so both JSON
+/// Schema validation and json-schema-to-typescript reject their presence,
+/// including null values and mixed payloads. Unknown non-discriminator keys
+/// remain allowed for forward compatibility.
 fn harden_attestation_signatures_schema(value: &mut serde_json::Value) {
-    let Some(definitions) = value
+    let Some(properties) = value
         .get_mut("definitions")
+        .and_then(serde_json::Value::as_object_mut)
+        .and_then(|definitions| definitions.get_mut("AttestationSignatures"))
+        .and_then(|schema| schema.get_mut("properties"))
         .and_then(serde_json::Value::as_object_mut)
     else {
         return;
     };
-    let Some(any_of) = definitions
-        .get_mut("AttestationSignatures")
-        .and_then(|schema| schema.get_mut("anyOf"))
-        .and_then(serde_json::Value::as_array_mut)
-    else {
-        return;
-    };
 
-    for arm in any_of {
-        let Some(properties) = arm
-            .get_mut("properties")
-            .and_then(serde_json::Value::as_object_mut)
-        else {
-            continue;
-        };
-        let forbidden = if properties.contains_key("signatures") {
-            ["signature", "signers"].as_slice()
-        } else if properties.contains_key("signature") && properties.contains_key("signers") {
-            ["signatures"].as_slice()
-        } else {
-            continue;
-        };
-        for property in forbidden {
-            properties
-                .entry((*property).to_string())
-                .or_insert_with(|| serde_json::json!({ "not": {}, "tsType": "never" }));
-        }
+    if !properties.contains_key("signatures") {
+        return;
+    }
+
+    for property in ["signature", "signers"] {
+        properties
+            .entry(property.to_string())
+            .or_insert_with(|| serde_json::json!({ "not": {}, "tsType": "never" }));
     }
 }
 
@@ -146,7 +132,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     add::<PeerNetworkVerificationInfo>(&mut root, "PeerNetworkVerificationInfo");
     add::<AttestationJobResponse>(&mut root, "AttestationJobResponse");
     add::<AttestationJobStatus>(&mut root, "AttestationJobStatus");
-    add::<FreebirdToken>(&mut root, "FreebirdToken");
     add::<VerifyResponse>(&mut root, "VerifyResponse");
     add::<VerifyRequest>(&mut root, "VerifyRequest");
     add::<CreateAttestationRequest>(&mut root, "CreateAttestationRequest");
@@ -255,27 +240,25 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn signature_schema_rejects_mixed_discriminator_keys_without_closing_objects() {
+    fn strict_multisig_schema_forbids_aggregate_keys_including_null() {
         let mut schema = json!({
             "definitions": {
                 "AttestationSignatures": {
-                    "anyOf": [
-                        { "properties": { "signatures": {} } },
-                        { "properties": { "signature": {}, "signers": {} } }
-                    ]
+                    "properties": { "signatures": { "type": "array" } },
+                    "required": ["signatures"],
+                    "type": "object"
                 }
             }
         });
 
         harden_attestation_signatures_schema(&mut schema);
 
-        let arms = schema["definitions"]["AttestationSignatures"]["anyOf"]
-            .as_array()
+        let properties = schema["definitions"]["AttestationSignatures"]["properties"]
+            .as_object()
             .unwrap();
-        assert_eq!(arms[0]["properties"]["signature"]["not"], json!({}));
-        assert_eq!(arms[0]["properties"]["signers"]["not"], json!({}));
-        assert_eq!(arms[1]["properties"]["signatures"]["not"], json!({}));
-        assert!(arms[0].get("additionalProperties").is_none());
-        assert!(arms[1].get("additionalProperties").is_none());
+        for property in ["signature", "signers"] {
+            assert_eq!(properties[property]["not"], json!({}));
+            assert_eq!(properties[property]["tsType"], "never");
+        }
     }
 }

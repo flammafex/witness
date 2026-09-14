@@ -1,6 +1,8 @@
 use anyhow::Result;
 use tracing::{info, warn};
-use witness_core::{verify_log_consistency, verify_signed_tree_head, SignedTreeHead};
+use witness_core::{
+    verify_log_consistency, verify_signed_tree_head, NetworkVerificationConfig, SignedTreeHead,
+};
 
 use crate::client::GatewayClient;
 use crate::storage::{FailureType, Storage};
@@ -21,15 +23,21 @@ pub struct Auditor {
     gateway_url: String,
     client: GatewayClient,
     storage: Storage,
+    pinned_config: NetworkVerificationConfig,
 }
 
 impl Auditor {
-    pub fn new(gateway_url: &str, storage: Storage) -> Self {
+    pub fn new(
+        gateway_url: &str,
+        storage: Storage,
+        pinned_config: NetworkVerificationConfig,
+    ) -> Self {
         let client = GatewayClient::new(gateway_url);
         Self {
             gateway_url: gateway_url.to_string(),
             client,
             storage,
+            pinned_config,
         }
     }
 
@@ -46,6 +54,20 @@ impl Auditor {
                 return Ok(TickResult::Failed);
             }
         };
+
+        if let Err(e) = verify_signed_tree_head(&latest, &self.pinned_config) {
+            let detail = format!("STH signature verification failed: {}", e);
+            warn!("{}", detail);
+            self.storage
+                .record_failure(
+                    &self.gateway_url,
+                    FailureType::SthSignature,
+                    Some(latest.tree_head.tree_size),
+                    &detail,
+                )
+                .await?;
+            return Ok(TickResult::Failed);
+        }
 
         let previous = self.storage.latest_sth(&self.gateway_url).await?;
 
@@ -105,34 +127,7 @@ impl Auditor {
             return Ok(TickResult::NoChange);
         }
 
-        // 3. New larger tree — verify STH signature and consistency proof
-        let config = match self.client.get_network_config().await {
-            Ok(cfg) => cfg,
-            Err(e) => {
-                let detail = format!("Failed to fetch network config: {}", e);
-                warn!("{}", detail);
-                self.storage
-                    .record_failure(&self.gateway_url, FailureType::Fetch, None, &detail)
-                    .await?;
-                return Ok(TickResult::Failed);
-            }
-        };
-
-        if let Err(e) = verify_signed_tree_head(latest, &config) {
-            let detail = format!("STH signature verification failed: {}", e);
-            warn!("{}", detail);
-            self.storage
-                .record_failure(
-                    &self.gateway_url,
-                    FailureType::SthSignature,
-                    Some(latest.tree_head.tree_size),
-                    &detail,
-                )
-                .await?;
-            return Ok(TickResult::Failed);
-        }
-
-        // 4. Fetch and verify consistency proof
+        // 3. Fetch and verify consistency proof
         let proof = match self
             .client
             .get_consistency_proof(prev.tree_head.tree_size, latest.tree_head.tree_size)
@@ -157,7 +152,28 @@ impl Auditor {
             }
         };
 
-        if let Err(e) = verify_log_consistency(&proof, &config) {
+        if proof.old_sth.tree_head != prev.tree_head || proof.new_sth.tree_head != latest.tree_head
+        {
+            let detail = format!(
+                "Consistency proof heads do not match observed chain: expected {}→{}, got {}→{}",
+                prev.tree_head.tree_size,
+                latest.tree_head.tree_size,
+                proof.old_sth.tree_head.tree_size,
+                proof.new_sth.tree_head.tree_size
+            );
+            warn!("{}", detail);
+            self.storage
+                .record_failure(
+                    &self.gateway_url,
+                    FailureType::Consistency,
+                    Some(latest.tree_head.tree_size),
+                    &detail,
+                )
+                .await?;
+            return Ok(TickResult::Failed);
+        }
+
+        if let Err(e) = verify_log_consistency(&proof, &self.pinned_config) {
             let detail = format!(
                 "Consistency proof {}→{} failed: {}",
                 prev.tree_head.tree_size, latest.tree_head.tree_size, e
@@ -190,32 +206,6 @@ impl Auditor {
     }
 
     async fn accept_first_sth(&self, latest: &SignedTreeHead) -> Result<TickResult> {
-        let config = match self.client.get_network_config().await {
-            Ok(cfg) => cfg,
-            Err(e) => {
-                let detail = format!("Failed to fetch network config: {}", e);
-                warn!("{}", detail);
-                self.storage
-                    .record_failure(&self.gateway_url, FailureType::Fetch, None, &detail)
-                    .await?;
-                return Ok(TickResult::Failed);
-            }
-        };
-
-        if let Err(e) = verify_signed_tree_head(latest, &config) {
-            let detail = format!("STH signature verification failed: {}", e);
-            warn!("{}", detail);
-            self.storage
-                .record_failure(
-                    &self.gateway_url,
-                    FailureType::SthSignature,
-                    Some(latest.tree_head.tree_size),
-                    &detail,
-                )
-                .await?;
-            return Ok(TickResult::Failed);
-        }
-
         self.storage.record_sth(&self.gateway_url, latest).await?;
         info!(
             "Recorded first STH at tree size {} for {}",

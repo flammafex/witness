@@ -21,8 +21,9 @@ The gateway speaks plain HTTP and does not terminate TLS. The repository's
 nginx template terminates TLS and applies per-route IP allowlists. In
 particular, witness `/v1/sign` and gateway `/v1/federation/anchor` should be
 restricted to gateway or peer sources, in addition to bearer authentication.
-When a proxy is trusted, run the gateway with `--behind-proxy` (or
-`WITNESS_BEHIND_PROXY=true`) so client-IP handling uses the forwarded address.
+When a proxy is trusted, pass its CIDR with `--trusted-proxy` or
+`WITNESS_TRUSTED_PROXIES`. Forwarded addresses are used only when the immediate
+peer matches one of those CIDRs; otherwise the gateway uses the socket peer.
 
 The gateway database must be on persistent local disk, not a network
 filesystem. Keep configuration, bearer tokens, private witness files, and any
@@ -66,13 +67,12 @@ The shell examples follow a setup, start, demo, stop lifecycle:
 
 - the standard example runs three Ed25519 witnesses with threshold two,
   witnesses on ports 3001-3003, and a gateway on 8080;
-- the `examples/bls/` variant runs BLS aggregation;
 - the `examples/federation/` variant runs three independent networks and
   cross-anchors batches between their gateways; and
 - the gateway variants run multiple independent networks for local exercises.
 
 These examples are useful for threshold failure, witness failure, duplicate
-hash, BLS, and federation demonstrations. They use local HTTP and generated
+hash, and federation demonstrations. They use local HTTP and generated
 secrets and are not production defaults.
 
 ## Auditor placement

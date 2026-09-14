@@ -1,5 +1,7 @@
 use anyhow::Result;
 use clap::Parser;
+use ipnet::IpNet;
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -9,7 +11,7 @@ use witness_gateway::{
     anchor_manager::AnchorManager,
     batch_manager::BatchManager,
     federation_client::FederationClient,
-    freebird::FreebirdClient,
+    job_policy::AttestationJobPolicy,
     metrics,
     node_client::NodeClient,
     reconciler::{AttestationWorker, Reconciler},
@@ -71,9 +73,21 @@ struct Args {
     #[arg(long, env = "WITNESS_METRICS_TOKEN")]
     metrics_token: Option<String>,
 
-    /// Trust X-Forwarded-For header for real client IP (set when behind a reverse proxy)
-    #[arg(long, env = "WITNESS_BEHIND_PROXY", default_value = "false")]
-    behind_proxy: bool,
+    /// Trusted reverse-proxy CIDR; may be repeated (or comma-separated in the environment).
+    #[arg(
+        long = "trusted-proxy",
+        env = "WITNESS_TRUSTED_PROXIES",
+        value_delimiter = ','
+    )]
+    trusted_proxies: Vec<IpNet>,
+
+    /// Global attestation admission limit per minute.
+    #[arg(
+        long,
+        env = "WITNESS_GLOBAL_RATE_LIMIT_PER_MINUTE",
+        default_value = "600"
+    )]
+    global_rate_limit_per_minute: NonZeroU32,
 }
 
 #[tokio::main]
@@ -91,6 +105,7 @@ async fn main() -> Result<()> {
     tracing::info!("Prometheus metrics initialized");
 
     let args = Args::parse();
+    let job_policy = AttestationJobPolicy::from_env()?;
 
     // Load network configuration
     let config_content = std::fs::read_to_string(&args.config)?;
@@ -146,7 +161,7 @@ async fn main() -> Result<()> {
     // For sqlx-sqlite: sqlite:path?mode=rwc (read-write-create)
     // The ?mode=rwc tells SQLite to create the database file if it doesn't exist
     let db_url = format!("sqlite:{}?mode=rwc", args.database.display());
-    let storage = Storage::new(&db_url).await?;
+    let storage = Storage::new_with_policy(&db_url, job_policy).await?;
     storage.migrate().await?;
 
     tracing::info!("Database initialized: {:?}", args.database);
@@ -204,38 +219,7 @@ async fn main() -> Result<()> {
         .as_ref()
         .map(|_| AdminState::new(network_config.clone(), storage.clone()));
 
-    // Initialize Freebird client from environment variables
-    let freebird_client = FreebirdClient::from_env().map(Arc::new);
-    if let Some(ref client) = freebird_client {
-        let config = client.config();
-        let mode = if config.consume_tokens {
-            "/v1/verify (consuming)"
-        } else {
-            "/v1/check (non-consuming)"
-        };
-        tracing::info!(
-            "Freebird enabled: verifier={}, required={}, mode={}",
-            config.verifier_url.as_deref().unwrap_or("none"),
-            config.required,
-            mode
-        );
-        if !config.consume_tokens {
-            tracing::warn!(
-                "Freebird non-consuming mode is enabled (FREEBIRD_CONSUME_TOKENS=false). \
-                 Tokens can be reused until expiry; use only for explicit proof-of-possession flows."
-            );
-        }
-    } else {
-        tracing::info!("Freebird disabled (no FREEBIRD_VERIFIER_URL set)");
-    }
-
     // Security startup warnings
-    if freebird_client.is_none() {
-        tracing::warn!(
-            "SECURITY: Freebird is disabled (no FREEBIRD_VERIFIER_URL). \
-             Attestation endpoint has no proof-of-work/humanity protection."
-        );
-    }
     if network_config.federation.enabled && network_config.federation.inbound_auth_token.is_none() {
         tracing::warn!(
             "SECURITY: Federation is enabled but inbound_auth_token is not set. \
@@ -272,24 +256,25 @@ async fn main() -> Result<()> {
 
     let cancel = tokio_util::sync::CancellationToken::new();
     let cancel_clone = cancel.clone();
-    let reconciler_cancel = cancel.clone();
-    let worker = AttestationWorker::new(
-        network_config.clone(),
-        storage.clone(),
-        witness_client.clone(),
-    );
-    let reconciler = Reconciler::new(worker, reconciler_cancel);
-    let reconciler_handle = tokio::spawn(reconciler.run());
+    let mut reconciler_handles = Vec::with_capacity(job_policy.workers);
+    for _ in 0..job_policy.workers {
+        let worker = AttestationWorker::new(
+            network_config.clone(),
+            storage.clone(),
+            witness_client.clone(),
+        );
+        reconciler_handles.push(tokio::spawn(Reconciler::new(worker, cancel.clone()).run()));
+    }
 
     // Start server
-    let server = GatewayServer::new(
+    let server = GatewayServer::new_with_global_limit(
         network_config,
         storage,
-        freebird_client,
         metrics_handle,
         args.ws_auth_token,
         args.metrics_token,
-        args.behind_proxy,
+        args.trusted_proxies.clone(),
+        args.global_rate_limit_per_minute.get(),
     );
 
     tokio::spawn(async move {
@@ -323,10 +308,10 @@ async fn main() -> Result<()> {
             "Gateway listening on non-loopback address {}. Traffic is unencrypted HTTP - ensure a TLS terminator (nginx, traefik, cloud load balancer) is in front.",
             args.host
         );
-        if !args.behind_proxy {
+        if args.trusted_proxies.is_empty() {
             tracing::warn!(
-                "SECURITY: Gateway is not behind a proxy (--behind-proxy=false) and listening on non-loopback address {}. \
-                 X-Forwarded-For headers will not be trusted - clients may appear as 127.0.0.1.",
+                "SECURITY: no trusted proxy CIDR is configured while listening on non-loopback address {}. \
+                 X-Forwarded-For headers will not be trusted.",
                 args.host
             );
         }
@@ -342,8 +327,10 @@ async fn main() -> Result<()> {
         )
         .await;
     cancel.cancel();
-    if let Err(error) = reconciler_handle.await {
-        tracing::warn!("Attestation worker task ended unexpectedly: {error}");
+    for handle in reconciler_handles {
+        if let Err(error) = handle.await {
+            tracing::warn!("Attestation worker task ended unexpectedly: {error}");
+        }
     }
     server_result?;
 

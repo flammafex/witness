@@ -55,7 +55,8 @@ Creates:
 cargo run --release -p witness-node -- --config examples/witness1.json
 cargo run --release -p witness-node -- --config examples/witness2.json
 cargo run --release -p witness-node -- --config examples/witness3.json
-cargo run --release -p witness-gateway -- --config examples/network.json --port 8080
+WITNESS_JOB_SIGNING_WINDOW_SECS=300 \
+  cargo run --release -p witness-gateway -- --config examples/network.json --port 8080
 ```
 
 ### 4. Test Health Endpoints
@@ -79,8 +80,11 @@ cargo run -p witness-cli -- attest --file /tmp/test.txt --save /tmp/attestation-
 HASH=$(sha256sum /tmp/test.txt | awk '{print $1}')
 cargo run -p witness-cli -- status $HASH
 
-# Once confirmed, save the latest snapshot and extract the signed result
+# Once confirmed, save the latest snapshot; verify accepts the confirmed snapshot
 curl http://localhost:8080/v1/attestations/$HASH > /tmp/attestation-job.json
+cargo run -p witness-cli -- verify /tmp/attestation-job.json
+
+# A standalone signed object remains accepted
 jq '.signed_attestation' /tmp/attestation-job.json > /tmp/attestation.json
 cargo run -p witness-cli -- verify /tmp/attestation.json
 ```
@@ -100,7 +104,7 @@ curl -X POST http://localhost:8080/v1/attestations \
 curl http://localhost:8080/v1/attestations/$HASH | jq
 
 # Get merkle proof (after batch closes)
-curl http://localhost:8080/v1/proof/$HASH | jq
+curl http://localhost:8080/v1/proof/$HASH | jq '{hash, index, tree_size, merkle_root, batch_id}'
 
 # Verify via API
 curl -X POST http://localhost:8080/v1/verify \
@@ -139,10 +143,66 @@ cargo test --workspace
 2. Restart the gateway using the same SQLite database
 3. Restore quorum and verify the same tuple reaches `confirmed`
 
+### Signing-window expiry
+
+1. Start the gateway with `WITNESS_JOB_SIGNING_WINDOW_SECS=31` (the minimum
+   accepted value; production deployments should use a larger window).
+2. Keep the job below threshold until the window expires.
+3. Confirm polling returns terminal `failed` with
+   `last_error: "signing_deadline_exceeded"`; the timestamp must not change.
+4. Submit the same hash again and confirm that the same failed job is returned;
+   no new tuple is created.
+
+### Admission capacity and worker bounds
+
+Set `WITNESS_ATTESTATION_WORKERS` and `WITNESS_MAX_ACTIVE_JOBS` to small values
+in a test environment. New jobs beyond active capacity return `503` with
+`Active job capacity exhausted`, while duplicate hashes still return their
+existing job. Verify that active signing attempts are cancelled on shutdown
+and that their leases can be reclaimed after expiry.
+
+### Trusted proxy identity
+
+Start behind nginx or another known proxy with
+`WITNESS_TRUSTED_PROXIES=<proxy-cidr>`. Verify that the proxy replaces, rather
+than appends to, `X-Forwarded-For`, and that direct clients cannot spoof a
+forwarded address. Without a matching proxy CIDR, the gateway must use the
+socket peer address.
+
 ### Breaking API Regression
 
 `POST /v1/timestamp` and `GET /v1/timestamp/:hash` must return `404`. Pending
 jobs must not return successful `/v1/proof/:hash` or `/v1/bundle/:hash` results.
+
+### Verification regressions
+
+1. Verify a confirmed saved job snapshot and a direct signed-attestation file;
+   both must succeed.
+2. Verify pending, retryable, failed, and malformed snapshots; each must be
+   rejected.
+3. Tamper with a proof bundle fetched using `verify-proof --hash`; the command
+   must reject a bundle whose embedded attestation hash differs from the
+   requested hash.
+4. Make a valid signature or proof fail and run with both text and JSON output;
+   each invocation must exit non-zero (JSON must also report `"valid": false`).
+
+### Independent auditor
+
+With a separately obtained verification config, run one audit cycle and then a
+watch loop:
+
+```bash
+cargo run -p witness-auditor -- --gateway http://localhost:8080 \
+  --network-config /path/to/pinned-network-verification.json check
+cargo run -p witness-auditor -- --gateway http://localhost:8080 \
+  --network-config /path/to/pinned-network-verification.json watch --interval 1
+```
+
+`check` and `watch` must reject a missing or invalid `--network-config`; they
+must not fetch the target gateway's `/v1/network`. Tamper with an STH or its
+consistency response and confirm that the auditor records a failure and that
+`check` exits non-zero. `status` and `history` inspect the auditor database
+without requiring a network config.
 
 ## Test Checklist
 

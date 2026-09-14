@@ -37,8 +37,8 @@ it is not a promise that any one component is independently secure.
 This is a pure library with no private-key custody, HTTP server, or outbound
 network operation. It defines `Attestation`, `SignedAttestation`, network
 configuration projections, Merkle and log proof types, cross-anchor types, and
-external-anchor proof types. It implements the Ed25519 and BLS12-381 operations
-and the corresponding verification paths.
+external-anchor proof types. It implements Ed25519 multisignature operations and
+the corresponding verification paths.
 
 The canonical attestation signing message is the hash, timestamp, a
 length-prefixed network ID, and sequence number. Changes to this serialization

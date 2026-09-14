@@ -5,6 +5,44 @@
 
 set -e
 
+# The gateway requires an explicit immutable-job signing window.
+export WITNESS_JOB_SIGNING_WINDOW_SECS="${WITNESS_JOB_SIGNING_WINDOW_SECS:-300}"
+
+wait_for_health() {
+    local name="$1"
+    local url="$2"
+    local pid="$3"
+    local log_file="$4"
+    local max_attempts=30
+
+    echo "Waiting for $name to become ready..."
+    for ((attempt = 1; attempt <= max_attempts; attempt++)); do
+        if curl --fail --silent "$url" > /dev/null 2>&1; then
+            echo "  $name is ready."
+            return 0
+        fi
+
+        if ! kill -0 "$pid" 2>/dev/null; then
+            echo "❌ $name exited before becoming ready. Log output:"
+            if [ -f "$log_file" ]; then
+                cat "$log_file"
+            else
+                echo "  Log file not found: $log_file"
+            fi
+            return 1
+        fi
+        sleep 1
+    done
+
+    echo "❌ Timed out waiting for $name at $url. Log output:"
+    if [ -f "$log_file" ]; then
+        cat "$log_file"
+    else
+        echo "  Log file not found: $log_file"
+    fi
+    return 1
+}
+
 echo "Starting Witness network..."
 echo
 
@@ -27,7 +65,7 @@ PROJECT_ROOT="$(pwd)"
 # Start witness nodes in background
 for i in 1 2 3; do
     echo "Starting witness-$i on port $((3000 + i))..."
-    cargo run --release -p witness-node -- \
+    "$PROJECT_ROOT/target/release/witness-node" \
         --config "$PROJECT_ROOT/examples/witness$i.json" \
         > "examples/witness$i.log" 2>&1 &
 
@@ -38,8 +76,13 @@ done
 
 # Wait for witnesses to start
 echo
-echo "Waiting for witnesses to start..."
-sleep 2
+for i in 1 2 3; do
+    wait_for_health \
+        "witness-$i" \
+        "http://127.0.0.1:$((3000 + i))/health" \
+        "$(cat "examples/witness$i.pid")" \
+        "examples/witness$i.log"
+done
 
 # Start gateway
 echo
@@ -48,7 +91,7 @@ echo "Starting gateway on port 8080..."
 # Create database file if it doesn't exist
 touch "$PROJECT_ROOT/examples/gateway.db"
 
-cargo run --release -p witness-gateway -- \
+"$PROJECT_ROOT/target/release/witness-gateway" \
     --config "$PROJECT_ROOT/examples/network.json" \
     --port 8080 \
     --database "$PROJECT_ROOT/examples/gateway.db" \
@@ -59,7 +102,11 @@ echo $GATEWAY_PID > "examples/gateway.pid"
 echo "  PID: $GATEWAY_PID"
 
 # Wait for gateway to start
-sleep 2
+wait_for_health \
+    "gateway" \
+    "http://127.0.0.1:8080/health" \
+    "$GATEWAY_PID" \
+    "examples/gateway.log"
 
 echo
 echo "✓ Witness network is running!"
@@ -76,6 +123,6 @@ echo "  examples/witness3.log"
 echo "  examples/gateway.log"
 echo
 echo "Try it out:"
-echo "  cargo run -p witness-cli -- timestamp --file README.md"
+echo "  cargo run -p witness-cli -- attest --file README.md"
 echo
 echo "Stop with: ./examples/stop.sh"

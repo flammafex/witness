@@ -38,7 +38,7 @@ const confirmedJob = (): AttestationJobResponse =>
   });
 
 describe('WitnessClient', () => {
-  it('createAttestation posts hex hash + freebird_token wire shape', async () => {
+  it('createAttestation posts only the hex hash', async () => {
     let captured: { url: string; body: unknown } | undefined;
     const fetchImpl = mockFetch({
       '/v1/attestations': async (req) => {
@@ -48,14 +48,14 @@ describe('WitnessClient', () => {
     });
     const client = new WitnessClient({ gatewayUrl: 'http://gw', fetch: fetchImpl });
 
-    const job = await client.createAttestation(HASH_32, { freebirdToken: 'tok' });
+    const job = await client.createAttestation(HASH_32);
 
     expect(job.status).toBe('confirmed');
     expect(captured?.url).toBe('http://gw/v1/attestations');
-    expect(captured?.body).toEqual({ hash: HASH_HEX, freebird_token: { token_b64: 'tok' } });
+    expect(captured?.body).toEqual({ hash: HASH_HEX });
   });
 
-  it('createAttestation omits freebird_token when not provided', async () => {
+  it('createAttestation never sends legacy request fields', async () => {
     let body: unknown;
     const fetchImpl = mockFetch({
       '/v1/attestations': async (req) => {

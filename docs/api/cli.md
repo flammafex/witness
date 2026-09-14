@@ -16,6 +16,7 @@ witness attest --file document.pdf
 witness attest --hash <64-hex-sha256> --output json --save job.json
 witness status <64-hex-sha256> --output json
 witness verify signed-attestation.json
+witness verify confirmed-job.json
 witness config
 witness anchors <64-hex-sha256> --output json
 witness log sth --verify
@@ -25,15 +26,21 @@ witness verify-proof --hash <64-hex-sha256> --online
 
 `attest --file` hashes locally. `attest --hash` requires a 64-character hex
 SHA-256 value. Submission returns a job snapshot and does not itself poll to
-confirmation; use `status`. A saved job is an `AttestationJobResponse`, while
-`verify` requires the nested `SignedAttestation` object.
+confirmation; use `status`. `verify` accepts either a standalone
+`SignedAttestation` or a saved `AttestationJobResponse` whose status is
+`confirmed`; malformed, pending, retryable, and failed snapshots are rejected.
+Verification failures are rendered as `INVALID` (or JSON with `"valid": false`)
+and exit non-zero in both output modes.
 
 ## Local and remote verification
 
 `verify` fetches `/v1/network` and performs local threshold verification. It
-does not accept a local config path. `verify-proof` supports a saved bundle and
-`--network-config` for offline verification, or `--online` to fetch the home
-and missing peer configs. `--peer-config` is repeatable.
+does not accept a local config path, so the fetched configuration is a
+trust-on-first-use choice. `verify-proof` is a separate command: it supports a
+saved bundle and `--network-config` for offline verification, or explicit
+`--online` to fetch the home and missing peer configs. With `--hash`, it checks
+that the fetched bundle contains the requested hash before loading trust
+configuration. `--peer-config` is repeatable.
 
 `config` calls `/v1/config`, which has no witness public keys and is not a
 verification trust anchor. `anchors` maps a gateway 404 to an empty display,

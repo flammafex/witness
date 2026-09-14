@@ -47,7 +47,7 @@ Two concrete deletion targets define success:
 
 1. The four apps' duplicated Witness HTTP adapters → replaced by `@witness/sdk`.
 2. The four apps' duplicated verification logic
-   (`normalizeSignatureSet` / `verifyBLSAggregatedSignature` / `verifyProof` copies) →
+   (`normalizeSignatureSet` / `verifyProof` copies) →
    replaced by the SDK's local verification module, whose correctness is mechanically
    pinned to `witness-core` (§4).
 
@@ -92,7 +92,7 @@ network_id     variable, UTF-8 bytes
 sequence       8 bytes, u64 little-endian
 ```
 
-All Ed25519 and BLS signing/verification operates on exactly this byte string. The
+All Ed25519 signing/verification operates on exactly this byte string. The
 length prefix prevents byte-collisions between networks with confusable names; the TS
 port must reproduce it, including for empty, multibyte, and boundary-length
 `network_id`s.
@@ -105,23 +105,11 @@ per signer. Verification enforces: threshold count, **unique** signers, witness-
 config, per-signature validity. Rejected-case vectors must cover duplicate signer,
 unknown witness, wrong key, and sub-threshold sets.
 
-### 3.3 BLS12-381 aggregated signatures
+### 3.3 Legacy BLS compatibility
 
-Source of truth: `crates/witness-core/src/bls.rs`.
-
-- Library/orientation: `blst::min_sig` — **48-byte compressed G1 signatures and
-  96-byte compressed G2 public keys.**
-- **DST (verbatim, byte-exact):** `WITNESS_BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_`
-- Hash-to-curve suite implied by the DST: SHA-256 XMD, SSWU, random oracle.
-- Verification enables subgroup checks on the signature and public key
-  (`signature.verify(true, msg, DST, &[], pk, true)`).
-- Aggregation is blst `AggregateSignature` aggregation of individual min_sig signatures;
-  the aggregate is verified once against the aggregate of the signers' public keys, and
-  the signer list is carried in `AttestationSignatures::Aggregated.signers`.
-- **Documentation rule:** all public documentation and codemaps must match the
-  implementation: `blst::min_sig` uses 48-byte G1 signatures and 96-byte G2
-  public keys. The TS port and examples must not describe the opposite
-  orientation.
+Witness supports Ed25519 multisignatures only. Legacy BLS configurations and BLS
+aggregate receipts are unsupported and rejected rather than being reinterpreted
+as Ed25519 data.
 
 ### 3.4 Hashing and hex wire encoding
 
@@ -132,18 +120,16 @@ Source of truth: `crates/witness-core/src/bls.rs`.
   (matching `hex::decode`); all emitters produce lowercase. The verification-path hex
   (e.g. `WitnessVerifier` inputs) inherits this from `witness-core` via WASM.
 
-### 3.5 `AttestationSignatures` — untagged union
+### 3.5 `AttestationSignatures` — strict multisignature container
 
 Source of truth: `crates/witness-core/src/signature_scheme.rs`
 (explicit discriminating decoder).
 
 - Ed25519 multi-sig serializes as `{ "signatures": [ { "witness_id": string, "signature": hex } ] }`.
-- BLS aggregated serializes as `{ "signature": hex, "signers": [string] }`.
-- **Discrimination rule (normative):** presence of a `signatures` array ⇒ multi-sig;
-  presence of both `signature` and `signers` ⇒ aggregated; anything else (including
-  payloads with *both* shapes' keys) is a `DecodeError`. The TS SDK must implement this
-  as an explicit decoder — never rely on implicit JSON-schema union coercion — and the
-  golden vectors must include malformed/ambiguous payloads.
+- Legacy BLS aggregate receipts use `{ "signature": hex, "signers": [string] }`
+  and are rejected. Partial, mixed, null, or ambiguous payloads are also a
+  `DecodeError`. The TS SDK must implement this as an explicit decoder — never
+  rely on implicit JSON-schema union coercion.
 
 ### 3.6 RFC 9162 Merkle tree
 
@@ -171,9 +157,8 @@ Source of truth: `crates/witness-core/src/log.rs`.
 
 | Item | Rule | Source |
 |---|---|---|
-| `SignatureScheme` | serde lowercase: `"ed25519"` (default), `"bls"` | `signature_scheme.rs` |
+| `SignatureScheme` | serde lowercase: `"ed25519"` (default and only value) | `signature_scheme.rs` |
 | `AttestationJobStatus` | serde snake_case: `pending`, `retryable`, `confirmed`, `failed` | `types.rs` |
-| `FreebirdToken` | `{ "token_b64": string }` | `types.rs` |
 | `AttestationJobResponse` | `signed_attestation` present **only** when `confirmed`; `next_attempt_at` / `last_error` omitted when null | `types.rs` |
 | `AttestationEvent` | `{ "type": string, "hash": hex, "timestamp": u64 }` | `server/mod.rs` (moved to core per §5.1) |
 | WS auth envelope | server may first send `{ "type": "auth_required" }`; client replies `{ "token": string }` within 5 s; failure closes with code 4001 | `server/ws.rs` |
@@ -215,13 +200,12 @@ Add `crates/witness-core/tests/golden_vectors.rs` (plus a small generator bin or
    length-prefix-boundary `network_id`s.
 2. Ed25519 — sign/verify per §3.2 with accepted + rejected (wrong key, tampered
    message, duplicate signer, unknown witness, below-threshold) cases.
-3. BLS — keygen (fixed IKM), sign, aggregate, aggregated verify; rejected: DST mismatch,
-   tampered aggregate, wrong signer set, invalid subgroup encodings.
+3. Legacy BLS configuration and aggregate-receipt inputs — rejected.
 4. Merkle — roots/inclusion/consistency for tree sizes 0..=17; tampered root, wrong
    index, wrong tree size, truncated path.
-5. STH — digest construction vectors + threshold-signed STHs per scheme.
-6. Wire encodings — both `AttestationSignatures` variants (§3.5), hex adapters (§3.4),
-   all enums (§3.8), ambiguous/malformed union payloads.
+5. STH — digest construction vectors + Ed25519 threshold-signed STHs.
+6. Wire encodings — Ed25519 `AttestationSignatures` (§3.5), hex adapters (§3.4),
+   all enums (§3.8), legacy BLS and malformed payloads rejected.
 
 ### 4.2 TS conformance gate
 
@@ -235,11 +219,10 @@ Before writing the TS crypto module, prototype **both** paths and record the dec
 `docs/release` + the TS package README:
 
 - **Path A (preferred): WASM.** Compile `witness-core`'s verification functions
-  (`verify_signed_attestation`, BLS verify/aggregate-verify, Merkle inclusion/consistency,
+  (`verify_signed_attestation`, Merkle inclusion/consistency,
   STH verification, `verify_proof_bundle` cores) to `wasm32-unknown-unknown` and wrap in
   `@witness/sdk`. Keeps a single trust root — strongly preferred for a pre-1.0, unaudited
-  codebase. Risks to validate: `blst` wasm build (requires the portable/no-asm
-  configuration), bundle size, browser + Node compatibility.
+  codebase. Risks to validate: bundle size, browser + Node compatibility.
 - **Path B: hand port** on `@noble/curves` (which all four consumers already depend on).
   Permitted only if Path A is infeasible (build failure, or package > 350 KB compressed
   after pruning, or unacceptable consumer toolchain impact). Path B doubles the crypto
@@ -263,7 +246,7 @@ missing, and re-import in the gateway:
 |---|---|---|
 | `NetworkConfigPublic { id, threshold, signature_scheme, witness_count }` | `witness-gateway/src/server/mod.rs`, `Serialize`-only | Move to core, derive `Serialize + Deserialize` |
 | `AttestationEvent { event_type, hash, timestamp }` | `server/mod.rs`, `&'static str` | Move to core as **owned** struct (`String` fields, `#[serde(rename = "type")]`), shared by gateway broadcaster and both SDKs |
-| `ProofResponse { hash, proof, index, merkle_root, batch_id }` (`GET /v1/proof/:hash`) | `server/routes.rs`, `Serialize`-only | Move to core as `MerkleProofResponse`, derive `Deserialize` |
+| `ProofResponse { hash, proof, index, tree_size, merkle_root, batch_id }` (`GET /v1/proof/:hash`) | `server/routes.rs`, `Serialize`-only | Move to core as `MerkleProofResponse`, derive `Deserialize` |
 | `LogInclusionProofResponse { leaf_index, tree_size, audit_path, sth }` (`GET /v1/log/proof`) | `server/routes.rs`, `Serialize`-only | Move to core, derive `Deserialize` |
 
 **Security-sensitive:** `/v1/network` and `/v1/config` must keep stripping secrets
@@ -332,8 +315,8 @@ impl WitnessClient {
     pub fn builder(gateway_url: &str) -> WitnessClientBuilder; // timeout, user-agent, etc.
 
     // Write path. Idempotent: duplicate hashes return the canonical existing job.
-    pub async fn create_attestation(&self, hash: [u8; 32],
-        freebird_token: Option<FreebirdToken>) -> Result<AttestationJobResponse>;
+    pub async fn create_attestation(&self, hash: [u8; 32])
+         -> Result<AttestationJobResponse>;
 
     // Read path
     pub async fn get_attestation(&self, hash: [u8; 32]) -> Result<AttestationJobResponse>;
@@ -458,8 +441,7 @@ constitute an audit or imply Byzantine-fault tolerance.
 export class WitnessClient {
   constructor(config: { gatewayUrl: string; fetch?: typeof fetch; timeoutMs?: number })
 
-  createAttestation(hash: Uint8Array /* exactly 32 bytes */,
-    opts?: { freebirdToken?: FreebirdTokenInput }): Promise<AttestationJob>
+  createAttestation(hash: Uint8Array /* exactly 32 bytes */): Promise<AttestationJob>
   getAttestation(hash: Uint8Array): Promise<AttestationJob>
   waitForConfirmation(hash: Uint8Array, poll?: PollConfig): Promise<SignedAttestation>
   getBundle(hash: Uint8Array): Promise<ProofBundle>
@@ -490,10 +472,7 @@ export type PollConfig = { intervalMs?: number; timeoutMs?: number; signal?: Abo
 `lossless-json` codec must be used for every protocol response/body, WebSocket
 event, and WASM JSON input; native `JSON.parse` must not be used to preserve u64.
 Wire types are generated (§6.6) and keep serde's snake_case field names; only
-SDK-constructed inputs use camelCase normalization. **Freebird token harmonization:**
-`FreebirdTokenInput = string | { tokenB64: string }` — a bare string is sugar for
-`{ tokenB64 }`; the SDK always serializes the wire shape `{ "token_b64": ... }`
-(matching Rust's `FreebirdToken`).
+SDK-constructed inputs use camelCase normalization.
 
 ### 6.3 Local verification — the default path
 
@@ -505,7 +484,7 @@ export class WitnessVerifier {
   static async fetch(client: WitnessClient): Promise<WitnessVerifier>
 
   verifyAttestation(signed: SignedAttestation): number   // verified sig count
-  verifyBundle(bundle: ProofBundle): ProofBundleVerification // level: none/basic/batched/federated
+  verifyBundle(bundle: ProofBundle): ProofBundleVerification // level: none/basic/merkleConsistent/federated
   verifySth(sth: SignedTreeHead): number
   verifyConsistency(proof: LogConsistencyProof): void
   verifyLogInclusion(proof: LogInclusionProofResponse, leafHex: string): void
@@ -519,9 +498,9 @@ hash they asked the log to prove.
 Failures throw `VerificationError` with a machine-readable `reason` (sub-threshold,
 duplicate signer, unknown witness, bad signature, index/size mismatch, ambiguous
 signature encoding). Implementation per the §4.3 decision (WASM or noble + vector
-gate). Barrel also exports the explicit `decodeAttestationSignatures` discriminating
-decoder (§3.5): `signatures` alone is multi-sig; `signature` plus `signers` is
-aggregated; partial or ambiguous union payloads are rejected as `DecodeError`.
+gate). Barrel also exports the explicit `decodeAttestationSignatures` decoder
+(§3.5): only the Ed25519 `signatures` array is accepted; legacy BLS aggregate,
+partial, or ambiguous payloads are rejected as `DecodeError`.
 
 ### 6.4 WebSocket events
 
@@ -581,7 +560,7 @@ export type WitnessErrorCode = "transport" | "http" | "not_found" | "job_failed"
 - The SDK accepts a caller-supplied gateway URL and performs **no** URL filtering —
   the gateway-side SSRF hardening protects server-initiated traffic, not client
   endpoint choice. Documented, not "fixed".
-- Never log Freebird tokens or WS auth tokens.
+- Never log bearer tokens or other secret-bearing configuration.
 - Document that verification against a config fetched from the same gateway is
   trust-on-first-use; recommend pinning `network.json`-derived configs.
 

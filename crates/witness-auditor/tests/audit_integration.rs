@@ -7,8 +7,8 @@ use tokio::sync::Mutex;
 use witness_core::log::LogConsistencyProof;
 use witness_core::{
     merkle::{consistency_path, merkle_tree_hash},
-    AttestationSignatures, NetworkConfig, SignatureScheme, SignedAttestation, SignedTreeHead,
-    TreeHead, WitnessInfo, WitnessSignature,
+    AttestationSignatures, NetworkConfig, NetworkVerificationConfig, SignatureScheme,
+    SignedAttestation, SignedTreeHead, TreeHead, WitnessInfo, WitnessSignature,
 };
 
 use witness_auditor::audit::{Auditor, TickResult};
@@ -34,6 +34,10 @@ fn test_network() -> (NetworkConfig, SigningKey) {
     (cfg, signing_key)
 }
 
+fn pinned_config(network: &NetworkConfig) -> NetworkVerificationConfig {
+    network.verification_config().unwrap()
+}
+
 fn make_head(network: &NetworkConfig, leaves: &[[u8; 32]], timestamp: u64) -> TreeHead {
     TreeHead {
         network_id: network.id.clone(),
@@ -48,7 +52,7 @@ fn sign_sth(network: &NetworkConfig, key: &SigningKey, head: TreeHead) -> Signed
     let signature = key.sign(&attestation.to_bytes()).to_bytes().to_vec();
     let signed_attestation = SignedAttestation {
         attestation,
-        signatures: AttestationSignatures::MultiSig {
+        signatures: AttestationSignatures {
             signatures: vec![WitnessSignature {
                 witness_id: network.witnesses[0].id.clone(),
                 signature,
@@ -130,10 +134,31 @@ async fn test_first_sth_accepted() {
     };
     let url = start_server(state).await;
     let storage = in_mem_storage().await;
-    let auditor = Auditor::new(&url, storage);
+    let auditor = Auditor::new(&url, storage, pinned_config(&network));
 
     let result = auditor.tick().await.unwrap();
     assert!(matches!(result, TickResult::NewSth(_)), "expected NewSth");
+}
+
+#[tokio::test]
+async fn malicious_network_endpoint_cannot_change_pinned_verdict() {
+    let (network, key) = test_network();
+    let (malicious_network, _) = test_network();
+    let leaves: Vec<[u8; 32]> = (0u8..3).map(|i| [i; 32]).collect();
+    let sth = sign_sth(&network, &key, make_head(&network, &leaves, 1000));
+
+    let state = ServerState {
+        network: malicious_network,
+        latest_sth: Arc::new(Mutex::new(sth)),
+        consistency_proof: Arc::new(Mutex::new(None)),
+    };
+    let url = start_server(state).await;
+    let auditor = Auditor::new(&url, in_mem_storage().await, pinned_config(&network));
+
+    assert!(matches!(
+        auditor.tick().await.unwrap(),
+        TickResult::NewSth(_)
+    ));
 }
 
 #[tokio::test]
@@ -150,12 +175,42 @@ async fn test_no_change() {
     };
     let url = start_server(state).await;
     let storage = in_mem_storage().await;
-    let auditor = Auditor::new(&url, storage.clone());
+    let auditor = Auditor::new(&url, storage.clone(), pinned_config(&network));
 
     auditor.tick().await.unwrap();
 
     let result = auditor.tick().await.unwrap();
     assert!(matches!(result, TickResult::NoChange), "expected NoChange");
+}
+
+#[tokio::test]
+async fn no_change_with_wrong_pin_fails_signature_verification() {
+    let (network, key) = test_network();
+    let (wrong_network, _) = test_network();
+    let leaves: Vec<[u8; 32]> = (0u8..3).map(|i| [i; 32]).collect();
+    let sth = sign_sth(&network, &key, make_head(&network, &leaves, 1000));
+
+    let state = ServerState {
+        network: network.clone(),
+        latest_sth: Arc::new(Mutex::new(sth)),
+        consistency_proof: Arc::new(Mutex::new(None)),
+    };
+    let url = start_server(state).await;
+    let storage = in_mem_storage().await;
+    Auditor::new(&url, storage.clone(), pinned_config(&network))
+        .tick()
+        .await
+        .unwrap();
+
+    let result = Auditor::new(&url, storage.clone(), pinned_config(&wrong_network))
+        .tick()
+        .await
+        .unwrap();
+    assert!(matches!(result, TickResult::Failed), "expected Failed");
+
+    let failures = storage.recent_failures(10).await.unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].failure_type, "sth_signature");
 }
 
 #[tokio::test]
@@ -179,7 +234,7 @@ async fn test_new_sth_verified() {
     };
     let url = start_server(state.clone()).await;
     let storage = in_mem_storage().await;
-    let auditor = Auditor::new(&url, storage);
+    let auditor = Auditor::new(&url, storage, pinned_config(&network));
 
     auditor.tick().await.unwrap();
 
@@ -210,7 +265,7 @@ async fn test_tree_size_regression() {
     };
     let url = start_server(state.clone()).await;
     let storage = in_mem_storage().await;
-    let auditor = Auditor::new(&url, storage.clone());
+    let auditor = Auditor::new(&url, storage.clone(), pinned_config(&network));
 
     auditor.tick().await.unwrap();
 
@@ -238,7 +293,7 @@ async fn test_root_mismatch() {
     };
     let url = start_server(state.clone()).await;
     let storage = in_mem_storage().await;
-    let auditor = Auditor::new(&url, storage.clone());
+    let auditor = Auditor::new(&url, storage.clone(), pinned_config(&network));
 
     auditor.tick().await.unwrap();
 
@@ -273,7 +328,7 @@ async fn test_signature_failure() {
     };
     let url = start_server(state).await;
     let storage = in_mem_storage().await;
-    let auditor = Auditor::new(&url, storage.clone());
+    let auditor = Auditor::new(&url, storage.clone(), pinned_config(&network));
 
     let result = auditor.tick().await.unwrap();
     assert!(matches!(result, TickResult::Failed), "expected Failed");
@@ -306,7 +361,7 @@ async fn test_consistency_failure() {
     };
     let url = start_server(state.clone()).await;
     let storage = in_mem_storage().await;
-    let auditor = Auditor::new(&url, storage.clone());
+    let auditor = Auditor::new(&url, storage.clone(), pinned_config(&network));
 
     auditor.tick().await.unwrap();
 
@@ -318,4 +373,47 @@ async fn test_consistency_failure() {
     let failures = storage.recent_failures(10).await.unwrap();
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0].failure_type, "consistency");
+}
+
+#[tokio::test]
+async fn unrelated_valid_consistency_proof_heads_are_rejected() {
+    let (network, key) = test_network();
+    let observed_leaves: Vec<[u8; 32]> = (0u8..7).map(|i| [i; 32]).collect();
+    let unrelated_leaves: Vec<[u8; 32]> = (10u8..17).map(|i| [i; 32]).collect();
+
+    let old_sth = sign_sth(
+        &network,
+        &key,
+        make_head(&network, &observed_leaves[..3], 1000),
+    );
+    let new_sth = sign_sth(&network, &key, make_head(&network, &observed_leaves, 2000));
+    let unrelated_old = sign_sth(
+        &network,
+        &key,
+        make_head(&network, &unrelated_leaves[..3], 3000),
+    );
+    let unrelated_new = sign_sth(&network, &key, make_head(&network, &unrelated_leaves, 4000));
+
+    let state = ServerState {
+        network: network.clone(),
+        latest_sth: Arc::new(Mutex::new(old_sth)),
+        consistency_proof: Arc::new(Mutex::new(Some(LogConsistencyProof {
+            old_sth: unrelated_old,
+            new_sth: unrelated_new,
+            hashes: consistency_path(3, &unrelated_leaves).unwrap(),
+        }))),
+    };
+    let url = start_server(state.clone()).await;
+    let storage = in_mem_storage().await;
+    let auditor = Auditor::new(&url, storage.clone(), pinned_config(&network));
+
+    auditor.tick().await.unwrap();
+    *state.latest_sth.lock().await = new_sth;
+
+    let result = auditor.tick().await.unwrap();
+    assert!(matches!(result, TickResult::Failed), "expected Failed");
+    let failures = storage.recent_failures(10).await.unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].failure_type, "consistency");
+    assert!(failures[0].detail.contains("do not match observed chain"));
 }

@@ -25,9 +25,9 @@ clients only. Workspace dependencies are centralized in the root `Cargo.toml`
 
 | Crate | Role | Consumes | Detailed Map |
 |-------|------|----------|--------------|
-| `witness-core` | Trust root: types, Ed25519 + BLS12-381, Merkle/log/proofs | — (no deps on other crates) | [View Map](witness-core/codemap.md) |
+| `witness-core` | Trust root: types, Ed25519 multisignatures, Merkle/log/proofs | — (no deps on other crates) | [View Map](witness-core/codemap.md) |
 | `witness-node` | Signing service (holds private key) | `witness-core` | [View Map](witness-node/codemap.md) |
-| `witness-gateway` | Main binary: API, aggregation, storage, anchoring | `witness-core` | [View Map](witness-gateway/codemap.md) |
+| `witness-gateway` | Main binary: API, threshold signing, storage, anchoring | `witness-core` | [View Map](witness-gateway/codemap.md) |
 | `witness-cli` | Client binary with local verification | `witness-core` | [View Map](witness-cli/codemap.md) |
 | `witness-auditor` | Independent STH-chain auditor | `witness-core` | [View Map](witness-auditor/codemap.md) |
 

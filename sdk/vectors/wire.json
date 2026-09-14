@@ -1,5 +1,4 @@
 {
-  "aggregated_json": "{\"signature\":\"deadbeef\",\"signers\":[\"w1\",\"w2\",\"w3\"]}",
   "enums": {
     "attestation_job_status": {
       "confirmed": "confirmed",
@@ -8,7 +7,6 @@
       "retryable": "retryable"
     },
     "signature_scheme": {
-      "bls": "bls",
       "ed25519": "ed25519"
     }
   },
@@ -54,6 +52,11 @@
     },
     {
       "expect": "reject",
+      "json": "{\"signature\":\"deadbeef\",\"signers\":[\"w1\"]}",
+      "name": "aggregate_only"
+    },
+    {
+      "expect": "reject",
       "json": "{\"signature\":\"deadbeef\"}",
       "name": "partial_aggregated"
     },
@@ -79,15 +82,15 @@
     },
     {
       "expect": "reject",
-      "json": "{\"signatures\":[{\"signature\":\"ZZ\",\"witness_id\":\"w1\"}]}",
-      "name": "bad_hex"
+      "json": "{\"signature\":null,\"signers\":null}",
+      "name": "null_aggregate"
     },
     {
       "expect": "reject",
-      "json": "{\"signature\":\"deadbeef\",\"signatures\":[{\"signature\":\"0102\",\"witness_id\":\"w1\"}],\"signers\":[\"w1\"]}",
-      "name": "ambiguous_both_shapes"
+      "json": "{\"signatures\":[{\"signature\":\"ZZ\",\"witness_id\":\"w1\"}]}",
+      "name": "bad_hex"
     }
   ],
   "multisig_json": "{\"signatures\":[{\"signature\":\"0102030405\",\"witness_id\":\"w1\"},{\"signature\":\"aabbcc\",\"witness_id\":\"w2\"}]}",
-  "version": 2
+  "version": 3
 }

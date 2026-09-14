@@ -26,7 +26,7 @@ done
 readonly GENERATED_PATHS=(
   "sdk/ts/schema/schema.json"
   "sdk/ts/src/types.generated.ts"
-  "sdk/vectors/bls.json"
+  "sdk/ts/src/wasm/witness_core_wasm.wasm"
   "sdk/vectors/ed25519.json"
   "sdk/vectors/merkle.json"
   "sdk/vectors/sth.json"
@@ -54,6 +54,10 @@ echo "==> generating golden vectors"
 cargo run --quiet -p witness-core --bin gen_vectors -- sdk/vectors
 echo "==> generating OpenAPI"
 cargo run --quiet -p witness-gateway --bin gen_openapi --features openapi
+echo "==> building WASM verifier"
+cargo build --quiet --release -p witness-core-wasm --target wasm32-unknown-unknown
+cp target/wasm32-unknown-unknown/release/witness_core_wasm.wasm \
+  sdk/ts/src/wasm/witness_core_wasm.wasm
 
 if ! git diff --quiet HEAD -- "${GENERATED_PATHS[@]}"; then
   echo "error: generated artifacts differ from HEAD:" >&2

@@ -15,7 +15,11 @@ witness --gateway http://localhost:8080 verify-proof \
 
 `--online` fetches the home network's secret-free verification configuration
 and fetches missing peer configurations referenced by the home federation
-policy. Use `--output json` for the machine-readable result.
+policy. This is an explicit online trust choice: the fetched home configuration
+comes from the selected gateway and peer configurations come from their
+gateways. Use `--output json` for the machine-readable result. For an
+independent trust anchor, use the saved-bundle form with local configuration
+files instead.
 
 ## Verify a saved bundle
 
@@ -29,7 +33,9 @@ witness verify-proof --bundle proof-bundle.json \
 `--bundle` and `--hash` are mutually exclusive. The home configuration is
 required for an offline run. Peer files are required for cross-anchor checks
 that are to be performed locally; a missing peer is reported as unverified,
-not assumed valid.
+not assumed valid. When `--hash` is used, the CLI also compares the embedded
+attestation hash in the fetched bundle with the requested hash before verifying
+the bundle.
 
 ## Interpret the result
 
@@ -39,11 +45,13 @@ external-anchor count, and a level. JSON reports `valid`,
 `verified_signatures`, `required_signatures`, `batch_inclusion_verified`,
 `cross_anchors_verified`, `external_anchors_present`, and `level`.
 
-`Basic` means the home threshold signature verified. `Batched` additionally
-means the home Merkle inclusion verified. `Federated` additionally requires
-the configured number of distinct peer networks to verify their cross-anchor
-signatures and minimums. External anchors are counted as present only; this
-command does not validate provider-specific evidence.
+`Basic` means the home threshold signature verified. `MerkleConsistent` means
+the supplied home Merkle inclusion data is internally self-consistent as well;
+it is not authenticated batching or proof of publication in a signed log.
+`Federated` additionally requires that structural inclusion and the configured
+number of distinct peer networks verify their cross-anchor signatures and
+minimums. External anchors are counted as present only; this command does not
+validate provider-specific evidence.
 
 This is evidence about signed digests and commitments. It does not prove the
 source content, its ownership, a globally agreed time, or future availability.

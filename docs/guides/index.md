@@ -14,7 +14,6 @@ before relying on an attestation for a high-stakes use case.
 - [Research priority](research-priority.md)
 - [Human-rights records](human-rights-records.md)
 - [Software distribution](software-distribution.md)
-- [Freebird rate limiting](freebird-rate-limiting.md)
 
 The [documentation home](../index.md), [quick start](../quick-start.md), and
 [operator documentation](../operators/index.md) provide the broader feature

@@ -2,7 +2,7 @@
 //!
 //! Reads the checked-in JSON vector files under `sdk/vectors/` (produced by
 //! `crates/witness-core/src/bin/gen_vectors.rs`) and verifies each one:
-//! recomputes `to_bytes`, verifies Ed25519/BLS signatures, verifies Merkle
+//! recomputes `to_bytes`, verifies Ed25519 signatures, verifies Merkle
 //! inclusion/consistency proofs, verifies STH digests and threshold-signed
 //! STHs, and checks wire encodings round-trip.
 //!
@@ -49,7 +49,7 @@ fn assert_expect<T: std::fmt::Debug>(name: &str, expect: &str, result: witness_c
 #[test]
 fn to_bytes_vectors() {
     let v = load("to_bytes.json");
-    assert_eq!(v["version"], 2);
+    assert_eq!(v["version"], 3);
     for vec in v["vectors"].as_array().unwrap() {
         let a: Attestation = serde_json::from_value(vec["attestation"].clone()).unwrap();
         let expected = vec["to_bytes_hex"].as_str().unwrap();
@@ -79,64 +79,12 @@ fn ed25519_vectors() {
             serde_json::from_value(case["signatures"].clone()).unwrap();
         let signed = SignedAttestation {
             attestation,
-            signatures: AttestationSignatures::MultiSig { signatures },
+            signatures: AttestationSignatures { signatures },
         };
         let expect = case["expect"].as_str().unwrap();
         let verification_config = config.verification_config().unwrap();
         let result = witness_core::verify_signed_attestation(&signed, &verification_config);
         assert_expect(case["name"].as_str().unwrap(), expect, result);
-    }
-}
-
-/// §4.1.3 — BLS keygen/sign/aggregate/verify, accepted + rejected.
-#[test]
-fn bls_vectors() {
-    let v = load("bls.json");
-
-    // Keygen vectors: recompute from fixed IKM and compare.
-    for k in v["ikms"].as_array().unwrap() {
-        let ikm = hex::decode(k["ikm_hex"].as_str().unwrap()).unwrap();
-        let sk = blst::min_sig::SecretKey::key_gen(&ikm, &[]).unwrap();
-        assert_eq!(
-            hex::encode(sk.to_bytes()),
-            k["secret_key_hex"].as_str().unwrap(),
-            "secret key {}",
-            k["name"]
-        );
-        assert_eq!(
-            hex::encode(sk.sk_to_pk().to_bytes()),
-            k["public_key_hex"].as_str().unwrap(),
-            "public key {}",
-            k["name"]
-        );
-    }
-
-    for case in v["cases"].as_array().unwrap() {
-        let attestation: Attestation = serde_json::from_value(case["attestation"].clone()).unwrap();
-        let expect = case["expect"].as_str().unwrap();
-        let name = case["name"].as_str().unwrap();
-
-        let result = if case.get("aggregate_signature").is_some() {
-            let agg = hex::decode(case["aggregate_signature"].as_str().unwrap()).unwrap();
-            let pks: Vec<blst::min_sig::PublicKey> = case["public_keys"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|p| {
-                    blst::min_sig::PublicKey::from_bytes(&hex::decode(p.as_str().unwrap()).unwrap())
-                        .unwrap()
-                })
-                .collect();
-            witness_core::verify_aggregated_signature_bls(&attestation, &agg, &pks)
-        } else {
-            let sig = hex::decode(case["signature"].as_str().unwrap()).unwrap();
-            let pk = blst::min_sig::PublicKey::from_bytes(
-                &hex::decode(case["public_key"].as_str().unwrap()).unwrap(),
-            )
-            .unwrap();
-            witness_core::verify_signature_bls(&attestation, &sig, &pk)
-        };
-        assert_expect(name, expect, result);
     }
 }
 
@@ -209,7 +157,7 @@ fn merkle_vectors() {
     }
 }
 
-/// §4.1.5 — STH digest construction + threshold-signed STHs per scheme.
+/// §4.1.4 — STH digest construction + threshold-signed Ed25519 STHs.
 #[test]
 fn sth_vectors() {
     let v = load("sth.json");
@@ -224,31 +172,26 @@ fn sth_vectors() {
         );
     }
 
-    for (key, scheme) in [
-        ("ed25519", SignatureScheme::Ed25519),
-        ("bls", SignatureScheme::BLS),
-    ] {
-        let sec = &v[key];
-        let threshold = sec["threshold"].as_u64().unwrap() as usize;
-        let witnesses: Vec<WitnessInfo> = serde_json::from_value(sec["witnesses"].clone()).unwrap();
-        let sth: SignedTreeHead = serde_json::from_value(sec["sth"].clone()).unwrap();
-        let config = NetworkConfig {
-            id: sth.tree_head.network_id.clone(),
-            witnesses,
-            threshold,
-            signature_scheme: scheme,
-            federation: Default::default(),
-            external_anchors: Default::default(),
-            federation_peers: vec![],
-        };
-        let verification_config = config.verification_config().unwrap();
-        let result = witness_core::verify_signed_tree_head(&sth, &verification_config);
-        assert!(result.is_ok(), "{key} sth should verify: {result:?}");
-    }
+    let sec = &v["ed25519"];
+    let threshold = sec["threshold"].as_u64().unwrap() as usize;
+    let witnesses: Vec<WitnessInfo> = serde_json::from_value(sec["witnesses"].clone()).unwrap();
+    let sth: SignedTreeHead = serde_json::from_value(sec["sth"].clone()).unwrap();
+    let config = NetworkConfig {
+        id: sth.tree_head.network_id.clone(),
+        witnesses,
+        threshold,
+        signature_scheme: SignatureScheme::Ed25519,
+        federation: Default::default(),
+        external_anchors: Default::default(),
+        federation_peers: vec![],
+    };
+    let verification_config = config.verification_config().unwrap();
+    let result = witness_core::verify_signed_tree_head(&sth, &verification_config);
+    assert!(result.is_ok(), "ed25519 sth should verify: {result:?}");
 }
 
-/// §4.1.6 — Wire encodings: both `AttestationSignatures` variants, hex
-/// adapters, all enums, ambiguous/malformed union payloads.
+/// §4.1.5 — Wire encodings: strict multisig, hex adapters, enums, and
+/// malformed legacy aggregate payloads.
 #[test]
 fn wire_vectors() {
     let v = load("wire.json");
@@ -256,38 +199,36 @@ fn wire_vectors() {
     // MultiSig round-trip.
     let ms: AttestationSignatures =
         serde_json::from_str(v["multisig_json"].as_str().unwrap()).expect("multisig parses");
-    assert!(matches!(ms, AttestationSignatures::MultiSig { .. }));
+    assert_eq!(ms.signatures.len(), 2);
     assert_eq!(
         serde_json::to_value(&ms).unwrap(),
         serde_json::from_str::<Value>(v["multisig_json"].as_str().unwrap()).unwrap()
     );
 
-    // Aggregated round-trip.
-    let agg: AttestationSignatures =
-        serde_json::from_str(v["aggregated_json"].as_str().unwrap()).expect("aggregated parses");
-    assert!(matches!(agg, AttestationSignatures::Aggregated { .. }));
-    assert_eq!(
-        serde_json::to_value(&agg).unwrap(),
-        serde_json::from_str::<Value>(v["aggregated_json"].as_str().unwrap()).unwrap()
-    );
-
-    // Malformed payloads rejected, including the ambiguous both-shapes payload
-    // (spec §3.5: ambiguous → DecodeError).
+    // Malformed legacy aggregate payloads are rejected, including aggregate-
+    // only, mixed, partial, and null aggregate forms.
     for m in v["malformed"].as_array().unwrap() {
         let res: Result<AttestationSignatures, _> =
             serde_json::from_str(m["json"].as_str().unwrap());
         assert!(res.is_err(), "malformed case {} should reject", m["name"]);
     }
+    for legacy in [
+        r#"{"signature":"deadbeef","signers":["w1"]}"#,
+        r#"{"signatures":[],"signature":"deadbeef","signers":["w1"]}"#,
+        r#"{"signature":"deadbeef"}"#,
+        r#"{"signers":["w1"]}"#,
+        r#"{"signature":null,"signers":["w1"]}"#,
+        r#"{"signature":"deadbeef","signers":null}"#,
+        r#"{"signature":null,"signers":null}"#,
+    ] {
+        assert!(serde_json::from_str::<AttestationSignatures>(legacy).is_err());
+    }
 
-    // Enums: SignatureScheme (lowercase).
+    // Enums: SignatureScheme (lowercase, Ed25519 only).
     let schemes = &v["enums"]["signature_scheme"];
     assert_eq!(
         serde_json::to_string(&SignatureScheme::Ed25519).unwrap(),
         format!("\"{}\"", schemes["ed25519"].as_str().unwrap())
-    );
-    assert_eq!(
-        serde_json::to_string(&SignatureScheme::BLS).unwrap(),
-        format!("\"{}\"", schemes["bls"].as_str().unwrap())
     );
     assert_eq!(
         serde_json::from_str::<SignatureScheme>(&format!(
@@ -297,14 +238,7 @@ fn wire_vectors() {
         .unwrap(),
         SignatureScheme::Ed25519
     );
-    assert_eq!(
-        serde_json::from_str::<SignatureScheme>(&format!(
-            "\"{}\"",
-            schemes["bls"].as_str().unwrap()
-        ))
-        .unwrap(),
-        SignatureScheme::BLS
-    );
+    assert!(serde_json::from_str::<SignatureScheme>("\"bls\"").is_err());
 
     // Enums: AttestationJobStatus (snake_case).
     let statuses = &v["enums"]["attestation_job_status"];

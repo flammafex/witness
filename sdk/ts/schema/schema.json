@@ -46,9 +46,6 @@
       "$ref": "#/definitions/FederationVerificationConfig"
     },
     {
-      "$ref": "#/definitions/FreebirdToken"
-    },
-    {
       "$ref": "#/definitions/LogConsistencyProof"
     },
     {
@@ -359,58 +356,28 @@
       "type": "string"
     },
     "AttestationSignatures": {
-      "anyOf": [
-        {
-          "description": "Ed25519 multi-signature (one signature per witness)",
-          "properties": {
-            "signature": {
-              "not": {},
-              "tsType": "never"
-            },
-            "signatures": {
-              "items": {
-                "$ref": "#/definitions/WitnessSignature"
-              },
-              "type": "array"
-            },
-            "signers": {
-              "not": {},
-              "tsType": "never"
-            }
-          },
-          "required": [
-            "signatures"
-          ],
-          "type": "object"
+      "description": "Ed25519 multi-signatures, one signature per witness.\n\nThis is intentionally a strict multisig-only type. Its serde shape is `{ \"signatures\": [...] }`, so a `SignedAttestation` retains the existing nested wire shape `{ \"signatures\": { \"signatures\": [...] } }`.",
+      "properties": {
+        "signature": {
+          "not": {},
+          "tsType": "never"
         },
-        {
-          "description": "BLS aggregated signature (single signature from multiple witnesses)",
-          "properties": {
-            "signature": {
-              "description": "Aggregated BLS signature (48 bytes / 96 lowercase hex characters).",
-              "type": "string"
-            },
-            "signatures": {
-              "not": {},
-              "tsType": "never"
-            },
-            "signers": {
-              "description": "List of witness IDs that participated",
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            }
+        "signatures": {
+          "items": {
+            "$ref": "#/definitions/WitnessSignature"
           },
-          "required": [
-            "signature",
-            "signers"
-          ],
-          "type": "object"
+          "type": "array"
+        },
+        "signers": {
+          "not": {},
+          "tsType": "never"
         }
+      },
+      "required": [
+        "signatures"
       ],
-      "description": "Signatures on an attestation (multi-sig or aggregated)",
-      "title": "AttestationSignatures"
+      "title": "AttestationSignatures",
+      "type": "object"
     },
     "BatchInclusion": {
       "description": "Inclusion of an attestation in a batch's merkle tree.",
@@ -430,20 +397,9 @@
       "type": "object"
     },
     "CreateAttestationRequest": {
+      "additionalProperties": false,
       "description": "Request to create or retrieve the canonical attestation job for a hash.",
       "properties": {
-        "freebird_token": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/FreebirdToken"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Optional Freebird token for Sybil resistance."
-        },
         "hash": {
           "description": "SHA-256 hash to attest (hex encoded).",
           "type": "string"
@@ -632,20 +588,6 @@
       "title": "FederationVerificationConfig",
       "type": "object"
     },
-    "FreebirdToken": {
-      "description": "Freebird token for anonymous authorization",
-      "properties": {
-        "token_b64": {
-          "description": "Base64url-encoded Freebird redemption token.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "token_b64"
-      ],
-      "title": "FreebirdToken",
-      "type": "object"
-    },
     "LogConsistencyProof": {
       "description": "Consistency proof linking two signed tree heads of the same log.",
       "properties": {
@@ -773,6 +715,13 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "tree_size": {
+          "description": "Number of leaves in the batch used to construct this proof.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "tsType": "U64",
+          "type": "integer"
         }
       },
       "required": [
@@ -780,7 +729,8 @@
         "hash",
         "index",
         "merkle_root",
-        "proof"
+        "proof",
+        "tree_size"
       ],
       "title": "MerkleProofResponse",
       "type": "object"
@@ -834,7 +784,7 @@
             }
           ],
           "default": "ed25519",
-          "description": "Signature scheme (ed25519 or bls)"
+          "description": "Signature scheme (currently only `ed25519`)."
         },
         "threshold": {
           "description": "Minimum number of signatures required",
@@ -990,7 +940,7 @@
       "type": "object"
     },
     "ProofBundle": {
-      "description": "Self-contained bundle proving the full chain of trust for a hash.\n\nAll four layers are independently verifiable, so a client can confirm: - **Threshold signature** — the home network's witnesses signed the attestation. - **Batch inclusion** — the attestation was committed to a merkle root. - **Cross-anchors** — peer networks signed that root. - **External anchors** — the root was committed to external systems (Internet Archive, Trillian, DNS, blockchain).",
+      "description": "Self-contained bundle carrying the independently verifiable evidence for a hash.\n\nThe available layers are independently verifiable, so a client can confirm: - **Threshold signature** — the home network's witnesses signed the attestation. - **Merkle consistency** — the supplied inclusion data is structurally consistent with a merkle root and batch size. This is unauthenticated structural evidence, not proof that the batch was published or committed to a log. - **Cross-anchors** — peer networks signed that root. - **External anchors** — the root was committed to external systems (Internet Archive, Trillian, DNS, blockchain).\n\nThis bundle intentionally has no signed tree head. An inclusion proof by itself, including a fabricated singleton batch, cannot represent an authenticated batching or transparency-log commitment.",
       "properties": {
         "batch_inclusion": {
           "anyOf": [
@@ -1001,7 +951,7 @@
               "type": "null"
             }
           ],
-          "description": "Merkle inclusion proof, present once the attestation has been batched"
+          "description": "Merkle inclusion data, present once the attestation has been batched. Verification only establishes internal Merkle consistency; it does not authenticate publication of the batch root."
         },
         "cross_anchors": {
           "default": [],
@@ -1038,7 +988,7 @@
       "description": "Result of verifying a [`ProofBundle`].",
       "properties": {
         "batch_inclusion_verified": {
-          "description": "Whether the merkle inclusion proof verified, if present",
+          "description": "Whether the supplied merkle inclusion data is internally consistent, if present. `Some(true)` is structural evidence only; it is not a published/log commitment because [`ProofBundle`] carries no STH.",
           "type": [
             "boolean",
             "null"
@@ -1073,7 +1023,7 @@
               "$ref": "#/definitions/VerificationLevel"
             }
           ],
-          "description": "Highest level of verification achieved"
+          "description": "Highest level of verification achieved. A structurally valid batch inclusion reports [`VerificationLevel::MerkleConsistent`], not an authenticated batching level."
         },
         "required_signatures": {
           "description": "Threshold required by the home network",
@@ -1125,24 +1075,12 @@
       "type": "object"
     },
     "SignatureScheme": {
-      "description": "Signature scheme used by the network",
-      "oneOf": [
-        {
-          "description": "Ed25519 signatures (Phase 1, multi-sig)",
-          "enum": [
-            "ed25519"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "BLS signatures (Phase 4, aggregated)",
-          "enum": [
-            "bls"
-          ],
-          "type": "string"
-        }
+      "description": "Signature scheme used by the network.\n\nThe field is retained in network configuration for wire compatibility, but Ed25519 is the only accepted scheme.",
+      "enum": [
+        "ed25519"
       ],
-      "title": "SignatureScheme"
+      "title": "SignatureScheme",
+      "type": "string"
     },
     "SignedAttestation": {
       "description": "Complete signed attestation with all witness signatures",
@@ -1156,7 +1094,7 @@
               "$ref": "#/definitions/AttestationSignatures"
             }
           ],
-          "description": "Signatures (multi-sig or aggregated)"
+          "description": "Ed25519 multi-signatures."
         }
       },
       "required": [
@@ -1184,20 +1122,9 @@
       "type": "object"
     },
     "TimestampRequest": {
-      "description": "Request to timestamp a hash",
+      "additionalProperties": false,
+      "description": "Request to timestamp a hash.",
       "properties": {
-        "freebird_token": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/FreebirdToken"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Optional Freebird token for Sybil resistance"
-        },
         "hash": {
           "description": "SHA-256 hash to timestamp (hex encoded)",
           "type": "string"
@@ -1268,7 +1195,7 @@
       "type": "integer"
     },
     "VerificationLevel": {
-      "description": "Level of verification achieved",
+      "description": "Level of verification achieved.\n\n`MerkleConsistent` is deliberately limited to structural evidence: it says that the supplied leaf, path, tree size, and root are internally consistent. A proof bundle does not contain a signed tree head, so this level does not establish that the batch was published or committed to a transparency log.",
       "oneOf": [
         {
           "description": "No attestation found",
@@ -1285,9 +1212,9 @@
           "type": "string"
         },
         {
-          "description": "Batched: Included in merkle tree batch",
+          "description": "MerkleConsistent: Inclusion data is internally consistent, but is not a published or authenticated log commitment.",
           "enum": [
-            "Batched"
+            "MerkleConsistent"
           ],
           "type": "string"
         },
@@ -1325,7 +1252,7 @@
           "type": "string"
         },
         "pubkey": {
-          "description": "Public key (Ed25519 32 bytes or BLS 96 bytes / 192 lowercase hex characters, hex encoded).",
+          "description": "Ed25519 public key (32 bytes, hex encoded).",
           "type": "string"
         }
       },
@@ -1390,7 +1317,7 @@
           "type": "string"
         },
         "pubkey": {
-          "description": "Public key (Ed25519 32 bytes or BLS 96 bytes / 192 lowercase hex characters, hex encoded).",
+          "description": "Ed25519 public key (32 bytes, hex encoded).",
           "type": "string"
         }
       },
@@ -1406,7 +1333,7 @@
       "description": "A single witness's signature on an attestation",
       "properties": {
         "signature": {
-          "description": "Signature bytes (Ed25519 64 bytes or BLS 48 bytes / 96 lowercase hex characters, depending on network configuration).",
+          "description": "Ed25519 signature bytes.",
           "type": "string"
         },
         "witness_id": {

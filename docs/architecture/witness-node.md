@@ -15,12 +15,10 @@ gateway                              witness-node
 
 ## Keys and schemes
 
-The node supports the scheme selected in its configuration:
+The node uses the Ed25519 scheme selected in its configuration:
 
 - **Ed25519:** signs the canonical `Attestation::to_bytes()` message and
   returns a 64-byte signature.
-- **BLS12-381:** signs the same attestation message using a BLS secret key
-  share. The gateway later aggregates valid BLS responses.
 
 The node does not perform threshold aggregation or consensus. It signs as one
 configured witness. The gateway's threshold policy determines whether enough
@@ -58,7 +56,7 @@ for liveness and public-key discovery where that is appropriate.
 ## Failure behavior
 
 A node can be unavailable, reject a request, exceed its rate limit, or return a
-scheme-specific signing error. The gateway treats unavailable or invalid
+signing error. The gateway treats unavailable or invalid
 responses as non-contributing and retries the durable job when the threshold
 is not met. A single node's response is not a confirmed attestation.
 

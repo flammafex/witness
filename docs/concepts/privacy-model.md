@@ -8,11 +8,9 @@ nodes sign those fields. The normal API therefore does not require the
 document, file bytes, or a user account. Public verification configurations
 omit witness endpoints and bearer tokens.
 
-Optional Freebird integration can require an anonymous admission token for new
-attestation jobs. Consuming mode calls Freebird `/v1/verify` and rejects token
-reuse; non-consuming mode calls `/v1/check` and must be paired with another
-replay or rate-control boundary. Freebird controls admission, not transport
-metadata.
+Admission controls are deployment policy, not a privacy guarantee. The gateway
+applies bounded per-IP/global limits, while operators may add reverse-proxy or
+network controls. None of these controls hide transport metadata.
 
 By default, `/ws/events` is unauthenticated. The gateway immediately broadcasts
 the lowercase digest and reserved timestamp for each new reservation, before
@@ -36,9 +34,7 @@ Witness does not hide:
 - reverse-proxy, load-balancer, gateway, and operational logs; or
 - the fact that a particular hash was submitted or later published in a batch.
 
-An operator or infrastructure provider may correlate these signals. Freebird
-may make issuance eligibility unlinkable from verification under its own
-protocol, but it does not hide the transport connection to Witness.
+An operator or infrastructure provider may correlate these signals.
 
 ## Non-goals
 

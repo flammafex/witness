@@ -1,7 +1,7 @@
 # Run a witness
 
 `witness-node` is the signing service for one witness. It holds one Ed25519
-private key or BLS12-381 secret key and answers gateway signing requests. It is
+private key and answers gateway signing requests. It is
 pre-1.0 and unaudited; run it only on a host and network path you control.
 
 ## Build and generate a key
@@ -16,12 +16,6 @@ Generate an Ed25519 keypair with the repository's key generator:
 
 ```bash
 target/release/witness-node --generate-key
-```
-
-For a BLS keypair:
-
-```bash
-target/release/witness-node --generate-key --bls
 ```
 
 Keep the private key secret. Give the public key and witness ID to the network
@@ -46,8 +40,8 @@ these operational fields:
 }
 ```
 
-`private_key` is a 32-byte Ed25519 seed or BLS secret key, according to the
-declared scheme. `signing_auth_token` is required and must be non-empty.
+`private_key` is a 32-byte Ed25519 seed. `signing_auth_token` is required and
+must be non-empty. Legacy BLS configurations are unsupported and rejected.
 `max_clock_skew` defaults to 300 seconds. A
 `previous_signing_auth_token` may be present during the implementation's
 token-rotation transition; this is credential overlap, not a general revoke

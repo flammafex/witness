@@ -4,7 +4,7 @@
 
 All source of the `witness-gateway` binary and library: the public HTTP API,
 durable attestation-job storage, threshold aggregation of witness signatures,
-batch/STH management, federation + external anchoring, Freebird admission,
+batch/STH management, federation + external anchoring, bounded admission,
 metrics, and the security hardening (SSRF, rate limiting, constant-time auth).
 
 ## Design
@@ -22,15 +22,15 @@ over the same `Arc<Storage>` and `Arc<NetworkConfig>`. All auth comparisons use
   storage and every manager, start background tasks, run `GatewayServer`, and
   coordinate graceful shutdown via a `CancellationToken` (SIGINT/SIGTERM).
 - **Key items**: `Args` (config/port/host/database, `--admin-ui`,
-  `--admin-api-key`, `--ws-auth-token`, `--metrics-token`, `--behind-proxy`,
+  `--admin-api-key`, `--ws-auth-token`, `--metrics-token`, `--trusted-proxy`,
   all with env fallbacks); startup validation that every witness has a
   non-empty `auth_token`; `is_non_loopback_host` warning logic.
 - **Consumers**: everything is created here — `Storage`, `AnchorManager`,
   `FederationClient`, `BatchManager`, `Reconciler`/`AttestationWorker`,
-  `FreebirdClient` (env-driven), `AdminState`, `GatewayServer`.
+  `AttestationJobPolicy`, `AdminState`, `GatewayServer`.
 - **Security**: startup abort on missing witness tokens; SECURITY warnings when
-  Freebird is disabled, federation lacks `inbound_auth_token`, or the gateway
-  binds non-loopback without a proxy.
+  federation lacks `inbound_auth_token`, or the gateway binds non-loopback
+  without a trusted proxy CIDR.
 
 ### lib.rs — module facade
 - **Responsibility**: Declare the 16 public modules. No logic.
@@ -62,6 +62,8 @@ over the same `Arc<Storage>` and `Arc<NetworkConfig>`. All auth comparisons use
   `federation_anchor_handler` (inbound cross-anchor, bearer auth + 10/min
   rate limit, polls the durable worker until the signed response is ready),
   `verify_handler` (re-verifies via `witness_core::verify_signed_attestation`),
+  `get_proof_handler` (Merkle proof response with the generated batch
+  `tree_size` for position-aware verification),
   `get_proof_bundle_handler` (self-contained `ProofBundle`),
   `get_consistency_handler`/`get_log_proof_handler` (RFC 9162 §4.10/§4.11),
   `ws_events_handler` (broadcast channel, first-message token challenge),
@@ -103,8 +105,8 @@ over the same `Arc<Storage>` and `Arc<NetworkConfig>`. All auth comparisons use
   `get_log_leaves`/`get_log_index`, `store_anchor_proof`, admin counters.
 - **Consumers**: every other module — server/, batch_manager.rs,
   anchor_manager.rs, federation_client.rs, reconciler.rs, admin.rs.
-- **Notes**: `migrate_bls_legacy_rows` is a runtime data migration; `u64↔i64`
-  range checks reject out-of-range values; `sanitize_job_error` strips control
+- **Notes**: `u64↔i64` range checks reject out-of-range values;
+  `sanitize_job_error` strips control
   chars and caps at 512 chars; heavy test coverage of lease races, rollback
   atomicity, and migration behavior.
 
@@ -117,8 +119,8 @@ over the same `Arc<Storage>` and `Arc<NetworkConfig>`. All auth comparisons use
   `close_batch` (re-verifies every candidate via
   `verify_signed_attestation` and skips invalid ones), `sign_and_store_sth`
   (global Merkle Tree Hash over all log leaves → `TreeHead` → threshold
-  signatures via `collect_signatures_until_threshold` → Ed25519 multisig or BLS
-  aggregate → re-verify before persisting).
+  Ed25519 multisignature via `collect_signatures_until_threshold` → re-verify
+  before persisting).
 - **Consumers**: main.rs; drives `AnchorManager::anchor_batch_async` and
   `FederationClient::cross_anchor_batch` (both fire-and-forget).
 - **Design note**: STH failure is loud but non-fatal — the batch stands and the
@@ -175,27 +177,15 @@ over the same `Arc<Storage>` and `Arc<NetworkConfig>`. All auth comparisons use
 - **Key functions**: `run_once` (claim_job → `validate_claim` → `collect_verified_result` →
   threshold re-verification → `complete_verified_job`), `collect_verified_result`
   (parallel fan-out with per-witness signature verification, witness-id match
-  check, dedup, attempt deadline `min(request_timeout, lease-1ms)`, BLS
-  aggregation), `validate_claim` (config valid + unique witness ids/keys +
+  check, dedup, attempt deadline `min(request_timeout, lease-1ms)`),
+  `validate_claim` (config valid + unique witness ids/keys +
   tokens present; failures are terminal).
 - **Consumers**: main.rs spawns `Reconciler::run`; storage.rs provides the job
   primitives; `WitnessClientTrait` (traits.rs) makes the worker testable with
-  mocks (extensive Ed25519/BLS/cancellation/lease test suite).
+  mocks (extensive Ed25519/cancellation/lease test suite).
 - **Security**: this is the only place ordinary attestation signatures are
   collected and verified before persistence; every individual signature is
   checked, and the final result is re-verified with the client-facing verifier.
-
-### freebird.rs — Freebird anonymous rate limiting
-- **Responsibility**: Verify Freebird proof-of-work/humanity tokens against an
-  external verifier as an admission gate for attestation requests.
-- **Key items**: `FreebirdClient` (env-configured: `FREEBIRD_VERIFIER_URL`,
-  `FREEBIRD_REQUIRED`, `FREEBIRD_CONSUME_TOKENS`, `FREEBIRD_ALLOW_INSECURE_LOCAL`),
-  `FreebirdError`; `verify` posts `{ "token_b64": "..." }` to `/v1/verify`
-  (consuming, default) or `/v1/check` (non-consuming).
-- **Consumers**: server/routes.rs `create_attestation_handler`.
-- **Security**: URL validated via `validate_local_dev_url` (plaintext loopback
-  only, dev) or `validate_outbound_url` (SSRF filter); required vs permissive
-  mode determines 401 behavior; non-consuming mode warns about token reuse.
 
 ### dns_resolver.rs — SSRF-safe DNS resolver
 - **Responsibility**: `reqwest::dns::Resolve` impl that blocks loopback,
@@ -212,9 +202,8 @@ over the same `Arc<Storage>` and `Arc<NetworkConfig>`. All auth comparisons use
   validation helpers.
 - **Key items**: `build_client(allow_http)`, `validate_outbound_url` (rejects
   loopback/private/link-local via DNS or literal), `validate_local_dev_url`
-  (plaintext loopback only, for dev Freebird), `check_ip_allowed`.
-- **Consumers**: node_client.rs, federation_client.rs, freebird.rs,
-  anchor_providers.rs.
+  `check_ip_allowed`.
+- **Consumers**: node_client.rs, federation_client.rs, anchor_providers.rs.
 - **Security**: the SSRF filter for all outbound network calls; keep enabled.
 
 ### metrics.rs — Prometheus metrics
@@ -228,11 +217,11 @@ over the same `Arc<Storage>` and `Arc<NetworkConfig>`. All auth comparisons use
 
 ### real_ip.rs — trusted client IP extraction
 - **Responsibility**: Resolve the effective client IP for rate limiting.
-- **Key items**: `real_ip(headers, socket_addr, behind_proxy)` — when
-  `behind_proxy`, uses the leftmost `X-Forwarded-For` entry (set by a trusted
-  reverse proxy); otherwise the TCP socket address.
+- **Key items**: `real_ip(headers, socket_addr, trusted_proxies)` — trusts a
+  forwarded chain only when the immediate peer is in an explicit CIDR, then
+  walks the chain right-to-left to find the first untrusted address.
 - **Consumers**: server/ (attestation, federation, admin middleware),
-  main.rs (via `--behind-proxy`).
+  main.rs (via `--trusted-proxy` / `WITNESS_TRUSTED_PROXIES`).
 - **Security**: never trust the header in direct-connect mode, or any client can
   spoof its IP to bypass rate limits.
 
@@ -250,8 +239,8 @@ over the same `Arc<Storage>` and `Arc<NetworkConfig>`. All auth comparisons use
 - **Responsibility**: `AppError` enum + `IntoResponse` mapping every failure to
   an HTTP status with a JSON `{ "error": ... }` body.
 - **Key items**: variants (InvalidHash, NotFound, NotBatched, InvalidSignature,
-  InsufficientSignatures, Unauthorized, RateLimited, DatabaseError, Freebird*),
-  `From` impls for `sqlx::Error`, `anyhow::Error`, `FreebirdError`.
+  InsufficientSignatures, Unauthorized, RateLimited, ActiveJobCapacity,
+  DatabaseError), with `From` impls for `sqlx::Error` and `anyhow::Error`.
 - **Consumers**: every handler in server/routes.rs returns `Result<_, AppError>`.
 
 ### epoch.rs — wall-clock helper
@@ -262,8 +251,8 @@ over the same `Arc<Storage>` and `Arc<NetworkConfig>`. All auth comparisons use
 
 ## Flow (request lifecycle + background workers)
 
-**Public timestamp request** → `server/routes.rs::create_attestation_handler`
-(admission: dedupe, per-hash lock, rate limit, Freebird) →
+**Public attestation request** → `server/routes.rs::create_attestation_handler`
+(admission: rate limits, trusted client IP, active-job capacity) →
 `storage.reserve_job` (canonical pending tuple) → broadcast `AttestationEvent`
 → **Reconciler loop** (`reconciler.rs`) `claim_job` → `collect_verified_result`
 (witness fan-out via `NodeClient`, per-signature verify) → threshold check →
@@ -291,9 +280,8 @@ inclusion for offline verification by clients and the auditor.
   our endpoints include `witness-cli` and `witness-auditor`.
 - **Peers**: outbound `FederationClient` ↔ inbound `federation_anchor_handler`
   (both Bearer-authenticated).
-- **External**: Internet Archive / Trillian / DNS API / Ethereum RPC (SSRF-safe);
-  Freebird verifier (SSRF-safe, loopback-only in dev).
+- **External**: Internet Archive / Trillian / DNS API / Ethereum RPC (SSRF-safe).
 - **Security-sensitive modules**: server/ (all auth + CORS),
-  http_client.rs + dns_resolver.rs (SSRF), freebird.rs (verification logic),
+  http_client.rs + dns_resolver.rs (SSRF),
   main.rs (startup token validation), real_ip.rs (spoofing resistance),
   storage.rs (lease correctness underpins every confirmed result).

@@ -3,7 +3,7 @@
 The repository's contribution policy is maintained in the root
 `CONTRIBUTING.md` file. Read that file before opening a change;
 it contains the crate boundaries, required Rust checks, security-sensitive areas,
-Freebird compatibility guidance, and documentation expectations.
+gateway admission, deployment guidance, and documentation expectations.
 
 ## Documentation changes
 

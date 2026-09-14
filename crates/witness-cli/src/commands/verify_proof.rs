@@ -14,17 +14,31 @@ pub async fn run(
     online: bool,
     output_format: &str,
 ) -> Result<()> {
+    validate_output_format(output_format)?;
+
+    // Decode before fetching anything and retain the requested bytes for the
+    // bundle-identity check below.  The requested hash is part of the command's
+    // integrity input, not merely a URL path parameter.
+    let requested_hash = hash.as_deref().map(decode_hash).transpose()?;
+
     // 1. Load the proof bundle: from file or by fetching from the gateway.
     let bundle: ProofBundle = if let Some(path) = bundle_path {
         let content = fs::read_to_string(&path)
             .with_context(|| format!("Failed to read bundle file: {}", path))?;
         serde_json::from_str(&content).context("Failed to parse bundle JSON")?
-    } else if let Some(hash) = hash {
+    } else if let Some(hash) = requested_hash {
         let client = WitnessClient::new(gateway_url)?;
-        client.get_bundle(decode_hash(&hash)?).await?
+        client.get_bundle(hash).await?
     } else {
         anyhow::bail!("Must provide either --bundle <path> or --hash <hex>");
     };
+
+    // Do this immediately after the bundle fetch, before loading or fetching
+    // any home or peer verification configuration.  A gateway must not be able
+    // to substitute a valid proof for a different requested hash.
+    if let Err(error) = ensure_requested_hash(&bundle, requested_hash) {
+        return verification_failure(output_format, &error.to_string());
+    }
 
     // 2. Resolve the home network's config: from file (offline) or fetched (online).
     let network: NetworkVerificationConfig = if let Some(path) = network_config_path {
@@ -105,12 +119,7 @@ pub async fn run(
                 println!("{}", serde_json::to_string_pretty(&response)?);
             }
             Err(e) => {
-                let response = serde_json::json!({
-                    "valid": false,
-                    "error": e.to_string(),
-                });
-                println!("{}", serde_json::to_string_pretty(&response)?);
-                std::process::exit(1);
+                return verification_failure(output_format, &e.to_string());
             }
         },
         "text" => match result {
@@ -151,16 +160,54 @@ pub async fn run(
                 println!("Level:        {}", verification.level);
             }
             Err(e) => {
-                println!("INVALID");
-                println!();
-                println!("{}", e);
-                std::process::exit(1);
+                return verification_failure(output_format, &e.to_string());
             }
         },
-        _ => anyhow::bail!("Invalid output format: {}", output_format),
+        _ => unreachable!("output format was validated above"),
     }
 
     Ok(())
+}
+
+fn validate_output_format(output_format: &str) -> Result<()> {
+    match output_format {
+        "json" | "text" => Ok(()),
+        _ => anyhow::bail!("Invalid output format: {}", output_format),
+    }
+}
+
+fn ensure_requested_hash(bundle: &ProofBundle, requested_hash: Option<[u8; 32]>) -> Result<()> {
+    if let Some(expected_hash) = requested_hash {
+        let actual_hash = bundle.signed_attestation.attestation.hash;
+        if actual_hash != expected_hash {
+            anyhow::bail!(
+                "Fetched proof bundle hash {} does not match requested hash {}",
+                hex::encode(actual_hash),
+                hex::encode(expected_hash)
+            );
+        }
+    }
+    Ok(())
+}
+
+fn verification_failure(output_format: &str, message: &str) -> Result<()> {
+    match output_format {
+        "json" => {
+            let response = serde_json::json!({
+                "valid": false,
+                "error": message,
+            });
+            println!("{}", serde_json::to_string_pretty(&response)?);
+        }
+        "text" => {
+            println!("INVALID");
+            println!();
+            println!("{}", message);
+        }
+        _ => anyhow::bail!("Invalid output format: {}", output_format),
+    }
+
+    anyhow::bail!("Proof bundle verification failed: {}", message)
 }
 
 fn load_network_config(path: &str) -> Result<NetworkVerificationConfig> {
@@ -177,4 +224,43 @@ fn decode_hash(hash_hex: &str) -> Result<[u8; 32]> {
         anyhow::anyhow!("Invalid hash length: must be 64 hex characters (32 bytes)")
     })?;
     Ok(arr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use witness_core::{Attestation, SignedAttestation};
+
+    fn bundle_with_hash(hash: [u8; 32]) -> ProofBundle {
+        ProofBundle {
+            signed_attestation: SignedAttestation::new(Attestation {
+                hash,
+                timestamp: 123,
+                network_id: "home".to_string(),
+                sequence: 1,
+            }),
+            batch_inclusion: None,
+            cross_anchors: Vec::new(),
+            external_anchors: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn requested_hash_is_retained_and_substitution_is_rejected() {
+        let requested = [1; 32];
+        let substituted = bundle_with_hash([2; 32]);
+        assert_eq!(decode_hash(&hex::encode(requested)).unwrap(), requested);
+        let error = ensure_requested_hash(&substituted, Some(requested))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&hex::encode(requested)));
+        assert!(error.contains(&hex::encode([2; 32])));
+        assert!(ensure_requested_hash(&substituted, None).is_ok());
+    }
+
+    #[test]
+    fn both_output_modes_return_errors_after_rendering_failure() {
+        assert!(verification_failure("text", "hash mismatch").is_err());
+        assert!(verification_failure("json", "hash mismatch").is_err());
+    }
 }

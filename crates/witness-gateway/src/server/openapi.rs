@@ -9,13 +9,12 @@
 //! are intentionally excluded — they are auth-gated peer/ops surfaces, not
 //! part of the client SDK surface (spec §7.2–7.3).
 
-use utoipa::openapi::{schema::Object, OpenApi as OpenApiDocument, RefOr, Schema};
 use utoipa::OpenApi;
 
 use witness_core::types::{AttestationJobResponse, AttestationJobStatus, CreateAttestationRequest};
 use witness_core::{
     Attestation, AttestationBatch, AttestationSignatures, BatchInclusion, CrossAnchor,
-    ExternalAnchorProof, FederationVerificationConfig, FreebirdToken, LogConsistencyProof,
+    ExternalAnchorProof, FederationVerificationConfig, LogConsistencyProof,
     LogInclusionProofResponse, MerkleProof, MerkleProofResponse, NetworkConfigPublic,
     NetworkVerificationConfig, PeerNetworkVerificationInfo, ProofBundle, SignatureScheme,
     SignedAttestation, SignedTreeHead, TreeHead, VerificationWitnessInfo, VerifyRequest,
@@ -31,8 +30,8 @@ use super::routes::HealthResponse;
         title = "Witness Gateway API",
         description = "Client-facing HTTP API for the Witness quorum timestamper.\n\n\
             All hashes and signatures are lowercase hex strings (no `0x` prefix). \
-            `AttestationSignatures` is an untagged union: a `signatures` array means \
-            Ed25519 multi-sig; both `signature` and `signers` means BLS aggregated. \
+            `AttestationSignatures` contains the ordinary Ed25519 signatures from \
+            each witness. \
             See docs/sdk-enhancement-spec.md §3.4–3.5 for the normative encoding rules.\n\n\
             Operator-facing routes (`/v1/federation/anchor`, `/metrics`, `/admin/*`) are \
             intentionally not documented here. The WebSocket event stream is documented in \
@@ -65,7 +64,6 @@ use super::routes::HealthResponse;
             FederationVerificationConfig,
             PeerNetworkVerificationInfo,
             CreateAttestationRequest,
-            FreebirdToken,
             AttestationJobResponse,
             AttestationJobStatus,
             Attestation,
@@ -100,59 +98,53 @@ use super::routes::HealthResponse;
 )]
 pub struct ApiDoc;
 
-/// Utoipa's schema model does not expose JSON Schema's `not` keyword. An empty
-/// enum is the equivalent always-failing property schema and lets the two
-/// untagged signature arms reject the other arm's discriminator keys while
-/// leaving unknown forward-compatible fields allowed.
-fn impossible_property_schema() -> RefOr<Schema> {
-    let mut object = Object::new();
-    object.enum_values = Some(Vec::new());
-    RefOr::T(Schema::Object(object))
-}
+/// Utoipa's schema model does not expose JSON Schema's `not` keyword. Inject
+/// the valid OpenAPI 3.1 always-failing schemas into the serialized document
+/// instead of using the invalid empty-enum workaround.
+fn harden_attestation_signatures_yaml(
+    mut yaml: String,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let name_start = yaml.find("AttestationSignatures:\n").ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "OpenAPI document has no AttestationSignatures schema",
+        )
+    })?;
+    let schema_start = yaml[..name_start]
+        .rfind('\n')
+        .map_or(0, |offset| offset + 1);
+    let properties_name_start = yaml[name_start..]
+        .find("properties:\n")
+        .map(|offset| name_start + offset)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "AttestationSignatures schema has no properties",
+            )
+        })?;
+    let properties_line_start = yaml[..properties_name_start]
+        .rfind('\n')
+        .map_or(0, |offset| offset + 1);
+    let properties_indent = properties_name_start - properties_line_start;
+    let child_indent = " ".repeat(properties_indent + 2);
+    let value_indent = " ".repeat(properties_indent + 4);
+    let properties_end = properties_name_start + "properties:\n".len();
 
-fn harden_attestation_signatures_schema(document: &mut OpenApiDocument) {
-    let Some(components) = document.components.as_mut() else {
-        return;
-    };
-    let Some(RefOr::T(schema)) = components.schemas.get_mut("AttestationSignatures") else {
-        return;
-    };
+    yaml.insert_str(
+        properties_end,
+        &format!(
+            "{child_indent}signature:\n{value_indent}not: {{}}\n{child_indent}signers:\n{value_indent}not: {{}}\n"
+        ),
+    );
 
-    let items = match schema {
-        Schema::AnyOf(any_of) => &mut any_of.items,
-        Schema::OneOf(one_of) => &mut one_of.items,
-        _ => return,
-    };
-
-    for arm in items {
-        let RefOr::T(Schema::Object(object)) = arm else {
-            continue;
-        };
-        if object.properties.contains_key("signatures") {
-            object
-                .properties
-                .entry("signature".to_string())
-                .or_insert_with(impossible_property_schema);
-            object
-                .properties
-                .entry("signers".to_string())
-                .or_insert_with(impossible_property_schema);
-        } else if object.properties.contains_key("signature")
-            && object.properties.contains_key("signers")
-        {
-            object
-                .properties
-                .entry("signatures".to_string())
-                .or_insert_with(impossible_property_schema);
-        }
-    }
+    debug_assert!(schema_start < properties_end);
+    Ok(yaml)
 }
 
 /// Serialize the OpenAPI document to YAML.
 pub fn to_yaml() -> Result<String, Box<dyn std::error::Error>> {
-    let mut document = ApiDoc::openapi();
-    harden_attestation_signatures_schema(&mut document);
-    Ok(document.to_yaml()?)
+    let yaml = ApiDoc::openapi().to_yaml()?;
+    harden_attestation_signatures_yaml(yaml)
 }
 
 #[cfg(all(test, feature = "openapi"))]
@@ -187,50 +179,22 @@ mod tests {
     }
 
     #[test]
-    fn signature_schema_rejects_mixed_discriminator_keys() {
-        let mut document = ApiDoc::openapi();
-        harden_attestation_signatures_schema(&mut document);
-        let schema = document
-            .components
-            .as_ref()
-            .unwrap()
-            .schemas
-            .get("AttestationSignatures")
+    fn signature_schema_is_strict_single_multisig_object() {
+        let yaml = to_yaml().expect("failed to serialize OpenAPI to YAML");
+        assert!(yaml.starts_with("openapi: 3.1.0\n"));
+
+        let start = yaml.find("AttestationSignatures:\n").unwrap();
+        let end = yaml[start..]
+            .find("BatchInclusion:\n")
+            .map(|offset| start + offset)
             .unwrap();
-        let RefOr::T(schema) = schema else {
-            panic!("expected inline AttestationSignatures schema");
-        };
-        let items = match schema {
-            Schema::AnyOf(any_of) => &any_of.items,
-            Schema::OneOf(one_of) => &one_of.items,
-            _ => panic!("expected AttestationSignatures union schema"),
-        };
-        let RefOr::T(Schema::Object(multisig)) = &items[0] else {
-            panic!("expected multisig object schema");
-        };
-        let RefOr::T(Schema::Object(aggregate)) = &items[1] else {
-            panic!("expected aggregate object schema");
-        };
-        assert!(matches!(
-            multisig.properties.get("signature"),
-            Some(RefOr::T(Schema::Object(Object {
-                enum_values: Some(values),
-                ..
-            }))) if values.is_empty()
-        ));
-        assert!(matches!(
-            multisig.properties.get("signers"),
-            Some(RefOr::T(Schema::Object(Object {
-                enum_values: Some(values),
-                ..
-            }))) if values.is_empty()
-        ));
-        assert!(matches!(
-            aggregate.properties.get("signatures"),
-            Some(RefOr::T(Schema::Object(Object {
-                enum_values: Some(values),
-                ..
-            }))) if values.is_empty()
-        ));
+        let schema = &yaml[start..end];
+
+        assert!(!schema.contains("oneOf:"));
+        assert!(schema.contains("signatures:\n"));
+        assert!(schema.contains("signature:\n"));
+        assert!(schema.contains("signers:\n"));
+        assert_eq!(schema.matches("not: {}\n").count(), 2);
+        assert!(!schema.contains("enum: []"));
     }
 }

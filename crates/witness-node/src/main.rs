@@ -27,10 +27,6 @@ struct Args {
     /// Generate a new keypair and exit
     #[arg(long)]
     generate_key: bool,
-
-    /// Use BLS signatures instead of Ed25519 (for --generate-key)
-    #[arg(long)]
-    bls: bool,
 }
 
 #[tokio::main]
@@ -47,36 +43,18 @@ async fn main() -> Result<()> {
 
     // Handle key generation
     if args.generate_key {
-        if args.bls {
-            let (secret_key, public_key) = witness_core::generate_bls_keypair();
+        let (signing_key, verifying_key) = witness_core::generate_keypair();
 
-            println!("Generated new BLS keypair:");
-            println!(
-                "Public key:  {}",
-                witness_core::encode_bls_public_key(&public_key)
-            );
-            println!(
-                "Private key: {}",
-                witness_core::encode_bls_secret_key(&secret_key)
-            );
-            println!("\nStore the private key securely in your witness configuration.");
-            println!("Share the public key with the network coordinator.");
-            println!("\nIn your witness config, set:");
-            println!("  \"signature_scheme\": \"bls\"");
-        } else {
-            let (signing_key, verifying_key) = witness_core::generate_keypair();
-
-            println!("Generated new Ed25519 keypair:");
-            println!(
-                "Public key:  {}",
-                witness_core::encode_public_key(&verifying_key)
-            );
-            println!("Private key: {}", hex::encode(signing_key.to_bytes()));
-            println!("\nStore the private key securely in your witness configuration.");
-            println!("Share the public key with the network coordinator.");
-            println!("\nIn your witness config, set:");
-            println!("  \"signature_scheme\": \"ed25519\"");
-        }
+        println!("Generated new Ed25519 keypair:");
+        println!(
+            "Public key:  {}",
+            witness_core::encode_public_key(&verifying_key)
+        );
+        println!("Private key: {}", hex::encode(signing_key.to_bytes()));
+        println!("\nStore the private key securely in your witness configuration.");
+        println!("Share the public key with the network coordinator.");
+        println!("\nIn your witness config, set:");
+        println!("  \"signature_scheme\": \"ed25519\"");
         return Ok(());
     }
 
@@ -94,4 +72,35 @@ async fn main() -> Result<()> {
     server.run(&host, port).await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bls_option_is_unknown() {
+        let error = Args::try_parse_from(["witness-node", "--bls"]).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+    }
+
+    #[test]
+    fn valid_cli_controls_are_accepted() {
+        let args = Args::try_parse_from([
+            "witness-node",
+            "--config",
+            "node.json",
+            "--port",
+            "4000",
+            "--host",
+            "127.0.0.1",
+            "--generate-key",
+        ])
+        .unwrap();
+
+        assert_eq!(args.config, PathBuf::from("node.json"));
+        assert_eq!(args.port, Some(4000));
+        assert_eq!(args.host.as_deref(), Some("127.0.0.1"));
+        assert!(args.generate_key);
+    }
 }

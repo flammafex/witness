@@ -253,80 +253,6 @@ pub extern "C" fn verify_proof_bundle(
 }
 
 // ---------------------------------------------------------------------------
-// BLS verification
-// ---------------------------------------------------------------------------
-
-/// `verify_signature_bls(attestation_json, sig_hex, pk_hex) -> {"ok": true}`
-#[no_mangle]
-pub extern "C" fn verify_signature_bls(
-    att_ptr: *const u8,
-    att_len: usize,
-    sig_ptr: *const u8,
-    sig_len: usize,
-    pk_ptr: *const u8,
-    pk_len: usize,
-) -> i32 {
-    let att_json = unsafe { read_str(att_ptr, att_len) };
-    let sig_hex = unsafe { read_str(sig_ptr, sig_len) };
-    let pk_hex = unsafe { read_str(pk_ptr, pk_len) };
-    let attestation: Attestation = match serde_json::from_str(&att_json) {
-        Ok(v) => v,
-        Err(e) => return set_err("bad-signature", &e.to_string()),
-    };
-    let sig = match hex::decode(&sig_hex) {
-        Ok(v) => v,
-        Err(e) => return set_err("bad-signature", &e.to_string()),
-    };
-    let pk = match witness_core::decode_bls_public_key(&pk_hex) {
-        Ok(v) => v,
-        Err(e) => return set_witness_err(&e),
-    };
-    match witness_core::verify_signature_bls(&attestation, &sig, &pk) {
-        Ok(()) => set_ok(&true),
-        Err(e) => set_witness_err(&e),
-    }
-}
-
-/// `verify_aggregated_signature_bls(attestation_json, agg_sig_hex, pks_json) -> {"ok": true}`
-/// where `pks_json` is a JSON array of hex public keys.
-#[no_mangle]
-pub extern "C" fn verify_aggregated_signature_bls(
-    att_ptr: *const u8,
-    att_len: usize,
-    sig_ptr: *const u8,
-    sig_len: usize,
-    pks_ptr: *const u8,
-    pks_len: usize,
-) -> i32 {
-    let att_json = unsafe { read_str(att_ptr, att_len) };
-    let sig_hex = unsafe { read_str(sig_ptr, sig_len) };
-    let pks_json = unsafe { read_str(pks_ptr, pks_len) };
-    let attestation: Attestation = match serde_json::from_str(&att_json) {
-        Ok(v) => v,
-        Err(e) => return set_err("bad-signature", &e.to_string()),
-    };
-    let sig = match hex::decode(&sig_hex) {
-        Ok(v) => v,
-        Err(e) => return set_err("bad-signature", &e.to_string()),
-    };
-    let pk_hexes: Vec<String> = match serde_json::from_str(&pks_json) {
-        Ok(v) => v,
-        Err(e) => return set_err("bad-signature", &e.to_string()),
-    };
-    let mut pks = Vec::with_capacity(pk_hexes.len());
-    for h in &pk_hexes {
-        match witness_core::decode_bls_public_key(h) {
-            Ok(pk) => pks.push(pk),
-            Err(e) => return set_witness_err(&e),
-        }
-    }
-    match witness_core::verify_aggregated_signature_bls(&attestation, &sig, &pks) {
-        Ok(()) => set_ok(&true),
-        Err(e) => set_witness_err(&e),
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Merkle verification
 // ---------------------------------------------------------------------------
 
@@ -435,8 +361,8 @@ pub extern "C" fn tree_head_digest(th_ptr: *const u8, th_len: usize) -> i32 {
 // ---------------------------------------------------------------------------/// `decode_attestation_signatures(json) -> {"ok": <decoded>}` or `{"err": ...}`.
 ///
 /// Uses `witness-core`'s strict `AttestationSignatures` decoder (spec §3.5):
-/// a `signatures` array ⇒ MultiSig; both `signature` + `signers` ⇒ Aggregated;
-/// anything else (including both shapes' keys) is a `DecodeError`.
+/// a `signatures` array ⇒ Ed25519 multi-signature; legacy aggregate keys or
+/// anything else is a `DecodeError`.
 #[no_mangle]
 pub extern "C" fn decode_attestation_signatures(json_ptr: *const u8, json_len: usize) -> i32 {
     let json = unsafe { read_str(json_ptr, json_len) };
