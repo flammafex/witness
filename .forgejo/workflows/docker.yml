@@ -5,10 +5,8 @@ on:
     branches: [main]
   workflow_dispatch:
 
-permissions:
-  contents: read
-  packages: write
-  id-token: write
+# Forgejo ignores GitHub-style `permissions` blocks; grant capabilities via
+# Authorized Integrations on the runner token instead.
 
 env:
   IMAGE_PREFIX: git.carpocratian.org/sibyl
