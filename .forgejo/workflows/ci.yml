@@ -16,6 +16,7 @@ jobs:
         uses: https://github.com/dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
 
       - name: Cache Cargo
         uses: https://github.com/Swatinem/rust-cache@v2
