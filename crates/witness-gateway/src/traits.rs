@@ -5,6 +5,8 @@ use async_trait::async_trait;
 use witness_core::{Attestation, SignResponse, WitnessInfo};
 
 /// Abstraction over witness signature collection, primarily for testing.
+// async_trait injects a message-less #[must_use]; the boxed future is already must_use.
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait WitnessClientTrait: Send + Sync {
     async fn request_signature(

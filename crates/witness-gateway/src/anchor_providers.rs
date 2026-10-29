@@ -6,6 +6,8 @@ use std::str::FromStr;
 use witness_core::{AnchorProviderType, AnchorRequest, AnchorResponse, ExternalAnchorProof};
 
 /// Trait for external anchor providers
+// async_trait injects a message-less #[must_use]; the boxed future is already must_use.
+#[allow(clippy::double_must_use)]
 #[async_trait::async_trait]
 pub trait AnchorProvider: Send + Sync {
     /// Submit a batch to be anchored

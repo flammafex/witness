@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.8.5"
+version = "0.8.6"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["The Carpocratian Church of Commonaltity and Equality, Inc."]
@@ -22,8 +22,8 @@ description = "A content-private, accountless quorum timestamper"
 
 [workspace.dependencies]
 # Core dependencies
-witness-core = { path = "crates/witness-core", version = "0.8.5" }
-witness-client = { path = "crates/witness-client", version = "0.8.5" }
+witness-core = { path = "crates/witness-core", version = "0.8.6" }
+witness-client = { path = "crates/witness-client", version = "0.8.6" }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
