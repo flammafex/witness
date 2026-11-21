@@ -1,65 +1,46 @@
-//! `witness-core` — shared types and cryptographic primitives for the Witness
-//! threshold-signing timestamping network.
-//!
-//! # Signature scheme
-//!
-//! Networks use Ed25519 multi-signatures, selected per-network via
-//! `SignatureScheme::Ed25519`. Each witness produces an independent signature
-//! stored in `AttestationSignatures`; verification checks that at least
-//! `threshold` individual signatures are valid.
+//! Protocol v2 types, canonical messages, and verification primitives for Witness.
 
 pub mod crypto;
 pub mod error;
-pub mod external_anchors;
-pub mod federation;
+pub mod keys;
 pub mod log;
 pub mod merkle;
+pub mod message;
+pub mod proof;
 pub mod serde_hex;
 pub mod signature_scheme;
 pub mod types;
 
-// types
-pub use types::{
-    Attestation, AttestationEvent, LogInclusionProofResponse, MerkleProofResponse, NetworkConfig,
-    NetworkConfigPublic, NetworkVerificationConfig, NetworkVerificationWitness, SignRequest,
-    SignResponse, SignedAttestation, TimestampRequest, TimestampResponse, VerificationWitnessInfo,
-    VerifyRequest, VerifyResponse, WitnessInfo, WitnessSignature,
-};
-
-// crypto
 #[cfg(feature = "keygen")]
 pub use crypto::generate_keypair;
 pub use crypto::{
-    constant_time_eq, decode_public_key, encode_public_key, hash_content, sign_attestation,
-    verify_signature, verify_signed_attestation,
+    constant_time_eq, decode_public_key, encode_public_key, hash_content, sign_checkpoint,
+    sign_key_transition, sign_receipt, verify_checkpoint_signature, verify_receipt_signature,
+    verify_signed_attestation, ReceiptVerification,
 };
-
-// error
 pub use error::{Result, WitnessError};
-
-// merkle
-pub use merkle::{MerkleProof, MerkleTree};
-
-// log (RFC 9162 STH / consistency proofs)
+pub use keys::{
+    key_set_digest, verify_receipt_with_history, KeyHistory, KeySet, KeyTransition,
+    KeyTransitionBody, LogCheckpointRef, Retirement, TransitionReason, VerifiedKeyHistory,
+};
 pub use log::{
-    verify_inclusion_against_sth, verify_log_consistency, verify_signed_tree_head,
-    LogConsistencyProof, SignedTreeHead, TreeHead,
+    verify_inclusion_path, verify_log_consistency, verify_log_consistency_with,
+    verify_log_inclusion, verify_signed_tree_head, LogConsistencyProof, LogInclusionProof,
+    SignedTreeHead, TreeHead,
 };
-
-// federation
-pub use federation::{
-    verify_cross_anchor, verify_proof_bundle, AttestationBatch, BatchInclusion, CrossAnchor,
-    CrossAnchorRequest, CrossAnchorResponse, FederatedAttestation, FederatedVerifyRequest,
-    FederatedVerifyResponse, FederationConfig, FederationVerificationConfig, PeerNetworkInfo,
-    PeerNetworkVerificationInfo, ProofBundle, ProofBundleVerification, ProofVerificationConfig,
-    VerificationFederationConfig, VerificationLevel, VerificationPeerNetworkInfo,
+pub use merkle::{MerkleProof, MerkleTree};
+pub use message::{
+    checkpoint_message, key_transition_message, receipt_leaf, receipt_message, CHECKPOINT_DOMAIN,
+    KEY_SET_DOMAIN, KEY_TRANSITION_DOMAIN, LEAF_DOMAIN, RECEIPT_DOMAIN,
 };
-
-// signature scheme
-pub use signature_scheme::{AttestationSignatures, SignatureScheme};
-
-// external anchors
-pub use external_anchors::{
-    AnchorProviderConfig, AnchorProviderType, AnchorRequest, AnchorResponse, AnchoredBatch,
-    ExternalAnchorProof, ExternalAnchorsConfig,
+pub use proof::{
+    verify_proof_bundle, verify_proof_bundle_with_config, ProofBundle, ProofBundleVerification,
+};
+pub use signature_scheme::SignatureScheme;
+pub use types::{
+    Attestation, AttestationBatch, AttestationEvent, AttestationJobResponse, AttestationJobStatus,
+    CheckpointSignRequest, CheckpointState, CreateAttestationRequest, NetworkConfig,
+    NetworkConfigPublic, NetworkVerificationConfig, SignRequest, SignResponse, SignedAttestation,
+    TimePolicy, VerificationWitnessInfo, VerifyRequest, VerifyResponse, WitnessInfo,
+    WitnessSignature,
 };

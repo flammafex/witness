@@ -12,7 +12,7 @@ tmp=$(mktemp /data/.network.XXXXXX)
 trap 'rm -f -- "$tmp"' EXIT
 
 {
-    printf '{\n  "id": "docker-net",\n  "threshold": 2,\n  "witnesses": [\n'
+    printf '{\n  "id": "docker-net",\n  "key_epoch": 1,\n  "time_policy": {"max_skew_secs": 300},\n  "threshold": 2,\n  "witnesses": [\n'
     for n in 1 2 3; do
         id=witness-$n
         unset credentials

@@ -26,6 +26,7 @@ fn pending_job() -> AttestationJobResponse {
             timestamp: 100,
             network_id: "network".to_string(),
             sequence: 1,
+            key_epoch: 1,
         },
         status: AttestationJobStatus::Pending,
         signed_attestation: None,
@@ -41,8 +42,9 @@ fn confirmed_job() -> AttestationJobResponse {
         timestamp: 100,
         network_id: "network".to_string(),
         sequence: 1,
+        key_epoch: 1,
     });
-    signed.add_signature("w1".to_string(), vec![1, 2, 3]);
+    signed.add_signature("w1".to_string(), 100, vec![1, 2, 3]);
     AttestationJobResponse {
         attestation: signed.attestation.clone(),
         status: AttestationJobStatus::Confirmed,
@@ -60,6 +62,7 @@ fn failed_job() -> AttestationJobResponse {
             timestamp: 100,
             network_id: "network".to_string(),
             sequence: 1,
+            key_epoch: 1,
         },
         status: AttestationJobStatus::Failed,
         signed_attestation: None,
@@ -76,6 +79,7 @@ fn malformed_confirmed_job() -> AttestationJobResponse {
             timestamp: 100,
             network_id: "network".to_string(),
             sequence: 1,
+            key_epoch: 1,
         },
         status: AttestationJobStatus::Confirmed,
         signed_attestation: None,
@@ -88,6 +92,7 @@ fn malformed_confirmed_job() -> AttestationJobResponse {
 fn sample_network() -> NetworkConfig {
     NetworkConfig {
         id: "net".to_string(),
+        key_epoch: 1,
         witnesses: vec![WitnessInfo {
             id: "w1".to_string(),
             pubkey: "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c".to_string(),
@@ -96,9 +101,7 @@ fn sample_network() -> NetworkConfig {
         }],
         threshold: 1,
         signature_scheme: Default::default(),
-        federation: Default::default(),
-        external_anchors: Default::default(),
-        federation_peers: vec![],
+        time_policy: Default::default(),
     }
 }
 
@@ -323,15 +326,15 @@ async fn wait_for_confirmation_confirmed_without_signatures_is_decode_error() {
 }
 
 #[tokio::test]
-async fn get_anchors_404_is_not_found_not_empty() {
+async fn bundle_404_is_not_found() {
     let app = Router::new().route(
-        "/v1/anchors/:hash",
+        "/v1/bundle/:hash",
         get(|| async { (StatusCode::NOT_FOUND, "not found").into_response() }),
     );
     let url = spawn_server(app).await;
     let client = WitnessClient::new(&url).unwrap();
 
-    let err = client.get_anchors(HASH).await.unwrap_err();
+    let err = client.bundle(HASH).await.unwrap_err();
     assert!(
         matches!(err, Error::NotFound(_)),
         "expected NotFound, got {err:?}"
@@ -339,20 +342,42 @@ async fn get_anchors_404_is_not_found_not_empty() {
 }
 
 #[tokio::test]
-async fn network_and_network_from_fetch() {
+async fn network_and_key_history_fetch() {
     let config = sample_network().verification_config().unwrap();
-    let app = Router::new().route(
-        "/v1/network",
-        get(move || async move { Json(config.clone()) }),
-    );
+    let history = witness_core::KeyHistory::single(config.clone());
+    let app = Router::new()
+        .route("/v1/network", get(move || async move { Json(config) }))
+        .route("/v1/key-history", get(move || async move { Json(history) }));
     let url = spawn_server(app).await;
     let client = WitnessClient::new(&url).unwrap();
 
     let fetched = client.network().await.unwrap();
     assert_eq!(fetched.id, "net");
 
-    let fetched_from = client.network_from(&url).await.unwrap();
-    assert_eq!(fetched_from.id, "net");
+    let history = client.key_history().await.unwrap();
+    assert_eq!(history.verify(&fetched).unwrap().current(), &fetched);
+}
+
+#[tokio::test]
+async fn bundle_response_is_bound_to_requested_hash() {
+    let mut signed = confirmed_job().signed_attestation.unwrap();
+    signed.attestation.hash = [0; 32];
+    let app = Router::new().route(
+        "/v1/bundle/:hash",
+        get(move || async move {
+            Json(witness_core::ProofBundle {
+                signed_attestation: signed,
+                log_inclusion: None,
+            })
+        }),
+    );
+    let url = spawn_server(app).await;
+    let client = WitnessClient::new(&url).unwrap();
+    assert!(matches!(
+        client.bundle(HASH).await,
+        Err(Error::HashMismatch { .. })
+    ));
+    assert!(client.bundle([0; 32]).await.is_ok());
 }
 
 #[tokio::test]
@@ -364,6 +389,7 @@ async fn verify_remote_posts_to_verify() {
                 valid: true,
                 verified_signatures: 1,
                 required_signatures: 1,
+                signed_at_latest: Some(100),
                 message: "ok".to_string(),
             })
         }),
@@ -376,6 +402,7 @@ async fn verify_remote_posts_to_verify() {
         timestamp: 100,
         network_id: "network".to_string(),
         sequence: 1,
+        key_epoch: 1,
     });
     let resp = client.verify_remote(&signed).await.unwrap();
     assert!(resp.valid);

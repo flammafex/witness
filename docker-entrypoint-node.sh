@@ -39,6 +39,8 @@ if [[ ! -e $config ]]; then
   "port": 3000,
   "host": "0.0.0.0",
   "network_id": "docker-net",
+  "key_epoch": 1,
+  "checkpoint_state_path": "/data/checkpoint.json",
   "max_clock_skew": 300,
   "signing_auth_token": "$token"
 }

@@ -46,13 +46,14 @@ await client.createAttestation(hash);
 const signed = await client.waitForConfirmation(hash);
 
 // 3. Bind the receipt to your digest, then verify the signature threshold locally.
-const count = verifier.verifyForHash(signed, hash);
+const { verified_signatures, signed_at_latest } = verifier.verifyForHash(signed, hash);
 ```
 
-`WitnessVerifier.create(network, peers?)` constructs a verifier from a pinned
-config (peers required for cross-anchor / Federated verification).
+`WitnessVerifier.create(pin, history?)` constructs a verifier from a pinned
+config and, optionally, authenticates a key history against that pin. A trusted
+pin can authenticate history obtained via `await client.keyHistory()`.
 `WitnessVerifier.fetch(client)` is an explicit **trust-the-gateway** choice:
-it fetches the home config from `/v1/network` (and any peer configs), then
+it fetches the current config from `/v1/network` and `/v1/key-history`, then
 loads the WASM module. The gateway supplies the keys you will trust, and the
 SDK does not persist this choice across calls. Both constructors are async so
 the WASM module is ready before you call the synchronous `verify*` methods.
@@ -61,22 +62,15 @@ the WASM module is ready before you call the synchronous `verify*` methods.
 scheme, threshold) and is **not** a trust anchor — it is insufficient for
 verification.
 
-### Network and federation configuration
+### Key epochs
 
-`network()` / `networkFrom(url)` fetch `/v1/network` as a secret-free
-`NetworkVerificationConfig`. The response contains the network ID, signature
-scheme, threshold, witness IDs/public keys, and public federation peer
-discovery; it does not expose witness endpoints, bearer tokens, or federation
-authentication tokens. Fetching it from the gateway being verified explicitly
-trusts the gateway to supply the right keys; it is not an independent trust
-anchor.
+`network()` fetches the secret-free v2 `NetworkVerificationConfig`, including
+the key epoch and time policy. It is not an independent pin.
 
-Federation adds independent cross-anchors: a proof can reach `Federated` only
-when the bundle has valid peer signatures and the verifier has the corresponding
-pinned peer `NetworkVerificationConfig`s. The configured peer and
-`cross_anchor_threshold` requirements must be met; unavailable or unconfigured
-peers remain unverified. Federation is an additional durability/independence
-layer, not Byzantine consensus or a guarantee against colluding operators.
+After a compromise, obtain and pin the new config out of band. Do not rely on
+history authenticated only by a compromised pin. A receipt from a compromised
+epoch needs log inclusion evidence at the final checkpoint authenticated by the
+transition.
 
 ## Client surface
 
@@ -86,26 +80,25 @@ not client endpoint choice.
 
 | Area | Method |
 |---|---|
-| Write | `createAttestation(hash, opts?)` — idempotent on duplicate hash |
-| Read | `getAttestation(hash)`, `waitForConfirmation(hash, poll?)`, `getBundle(hash)`, `getProof(hash)`, `getAnchors(hash)`, `health()` |
-| Config | `publicConfig()` (informational), `network()`, `networkFrom(url)` (trust-the-gateway fetch) |
+| Write | `createAttestation(hash)` — idempotent on duplicate hash |
+| Read | `getAttestation(hash)`, `waitForConfirmation(hash, poll?)`, `bundle(hash)`, `health()` |
+| Config | `publicConfig()` (informational), `network()` (explicit gateway trust), `keyHistory()` (unverified) |
 | Log | `sth()`, `sthAtSize(size)`, `consistency(first, second)`, `logProof(hash, size)` |
 | Push | `subscribeEvents(opts?)` |
 | Remote (non-authoritative) | `verifyRemote(signed)` — the gateway's opinion |
 
 `waitForConfirmation` polls until the job reaches a terminal state, honoring
 the server's `next_attempt_at` hint and clamped to the configured timeout.
-Both `getAttestation` and `waitForConfirmation` throw `ResponseMismatchError`
+`createAttestation`, `getAttestation`, and `waitForConfirmation` throw `ResponseMismatchError`
 if the job hash does not match the request or the signed attestation's hash,
-timestamp, network ID, or sequence differs from the job's attestation. These
+timestamp, network ID, sequence, or key epoch differs from the job's attestation. These
 are binding checks, not signature verification.
 `confirmed` without a `signed_attestation` is a protocol violation and throws
 `DecodeError`; `failed` throws `JobFailedError`; timeout throws
 `ConfirmationTimeoutError`; an `AbortSignal` stops polling.
 
-`getAnchors` distinguishes an *unknown attestation* (404 → `NotFoundError`) from
-a *known but unbatched* one (200 with `[]`); it does **not** normalize 404 to
-empty.
+`bundle` binds the returned receipt to the requested hash. It carries optional
+log inclusion evidence, not a per-batch proof or external anchors.
 
 All SDK protocol JSON goes through the exported lossless codec. Use
 `parseWitnessJson` for raw gateway/WASM JSON and `stringifyWitnessJson` for
@@ -121,18 +114,19 @@ Hashes in request paths and echoed wire fields are canonical lowercase hex.
 
 ## WitnessVerifier — local verification (WASM, single trust root)
 
-`WitnessVerifier` pins a caller-supplied `NetworkVerificationConfig` (and optional peer
-configs) and delegates every cryptographic check to the WASM-compiled
+`WitnessVerifier` takes a caller-supplied pin and optional key history and
+delegates every cryptographic check to the WASM-compiled
 `witness-core` module — the single trust root. No crypto is hand-ported to JS.
 
 | Method | Verifies | Returns |
 |---|---|---|
-| `verifyForHash(signed, expectedHash)` | expected digest, then attestation signature threshold | number of valid signatures |
-| `verifyAttestation(signed)` | attestation signature threshold only; does not bind to an expected digest | number of valid signatures |
-| `verifyBundle(bundle)` | self-contained proof bundle (home network + batch + cross-anchors) | `ProofBundleVerification` (level: None/Basic/MerkleConsistent/Federated) |
+| `verifyForHash(signed, expectedHash)` | expected digest, then attestation signature threshold | `ReceiptVerification` |
+| `verifyAttestation(signed)` | attestation signature threshold only; does not bind to an expected digest | `ReceiptVerification` |
+| `verifyBundle(bundle, history?)` | receipt and any log inclusion evidence | `ProofBundleVerification` |
+| `verifyKeyHistory(history)` | key history against the verifier's pin | verified epochs, retirements, and current config |
 | `verifySth(sth)` | signed tree head | number of valid signatures |
 | `verifyConsistency(proof)` | RFC 9162 consistency between two STHs | `void` |
-| `verifyLogInclusion(proof, leafHex)` | pinned-config authentication of the STH, matching tree sizes, and RFC 9162 inclusion of the caller's leaf | `void` |
+| `verifyLogInclusion(proof, attestation)` | STH authentication and RFC 9162 inclusion of the exact attestation (or signed receipt's attestation) | `void` |
 
 The standalone `verifyForHash(signed, expectedHash, config)` uses an explicit
 config and requires `await loadWitnessCore()` (or a `WitnessVerifier` already
@@ -141,22 +135,24 @@ or a 64-character hex string. Invalid expected digest inputs throw `TypeError`;
 a digest mismatch throws `VerificationError` with reason `hash-mismatch`
 before signature verification.
 
-`verifyLogInclusion` takes the queried hash (`leafHex`) because
-`LogInclusionProofResponse` deliberately omits the leaf — the caller supplies
-the hash they asked the log to prove. The low-level WASM adapter's
-`verifyInclusionPathOnly` (formerly `verifyInclusion`) only checks a Merkle
-path against a supplied root. It does not authenticate that root or verify an
-STH; do not use it instead of `verifyLogInclusion` on gateway responses.
+`verifyLogInclusion` recomputes the leaf from the complete receipt record;
+it does not verify receipt signatures. The low-level `verifyInclusionPathOnly`
+does not authenticate the supplied root or verify an STH.
+
+For a bundle, use `verifier.verifyBundle(bundle)` or the standalone
+`verifyProofBundle(bundle, history, pin)`. An invalid proof is an error, not a
+partial success. `existed_no_later_than` is the latest counted signer clock
+(assuming at least one is honest, subject to that signer's clock error), or
+the authenticated transition's effective time when `anchored_by_key_transition`
+is true.
 
 Failures throw `VerificationError` with a machine-readable `reason`
 (`sub-threshold`, `duplicate-signer`, `unknown-witness`, `bad-signature`,
-`hash-mismatch`, `index-size-mismatch`, `ambiguous-signature-encoding`, etc.).
+`hash-mismatch`, `wrong-epoch`, `invalid-key-history`, `epoch-compromised`, etc.).
 
-The barrel also exports the explicit `decodeAttestationSignatures`
-discriminating decoder (spec §3.5) and `decodeHex`. Only the Ed25519
-multi-signature shape (`signatures`) is accepted; legacy aggregate
-(`signature`/`signers`), partial, missing, or ambiguous shapes are
-`DecodeError`s rather than implicit JSON-schema union coercions.
+`decodeAttestationSignatures` decodes a flat array of v2 signatures into raw
+signature bytes and signer timestamps. Legacy aggregate and nested v1
+signature shapes are not supported.
 
 ## The `./verify` subpath
 
@@ -228,8 +224,8 @@ The TypeScript wire types are **generated**, never hand-written. The pipeline is
 
 The generated `src/types.generated.ts` is **checked in**. Field names keep
 serde's `snake_case` wire names. Hex-encoded byte fields (`[u8; 32]`, `Vec<u8>`)
-appear as `string` (they are lowercase hex strings on the wire). Auth/federation
-tokens are excluded from the schema entirely.
+appear as `string` (they are lowercase hex strings on the wire). Witness auth
+tokens are excluded from the schema.
 
 ## Drift CI gate
 

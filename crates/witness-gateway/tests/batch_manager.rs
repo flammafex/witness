@@ -5,15 +5,16 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use witness_core::{
-    encode_public_key, generate_keypair, merkle::merkle_tree_hash, sign_attestation,
-    verify_signed_tree_head, Attestation, NetworkConfig, SignResponse, SignedTreeHead, WitnessInfo,
+    encode_public_key, generate_keypair, merkle::merkle_tree_hash, receipt_leaf, sign_checkpoint,
+    sign_receipt, verify_signed_tree_head, Attestation, CheckpointSignRequest, NetworkConfig,
+    SignResponse, SignedTreeHead, WitnessInfo,
 };
 use witness_gateway::{
     batch_manager::BatchManager,
     epoch::epoch_secs,
     reconciler::{AttestationWorker, RunOutcome},
     storage::Storage,
-    traits::WitnessClientTrait,
+    traits::{CheckpointError, WitnessClientTrait},
 };
 
 const NETWORK: &str = "test-network";
@@ -47,7 +48,24 @@ impl WitnessClientTrait for MockWitnessClient {
             anyhow::bail!("mock witness unavailable");
         }
 
+        Ok(SignResponse {
+            witness_id: witness.id.clone(),
+            signed_at: attestation.timestamp,
+            signature: sign_receipt(attestation, attestation.timestamp, &self.keys[&witness.id]),
+        })
+    }
+
+    async fn request_checkpoint_signature(
+        &self,
+        witness: &WitnessInfo,
+        request: &CheckpointSignRequest,
+    ) -> Result<SignResponse, CheckpointError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.down.load(Ordering::SeqCst) {
+            return Err(anyhow::anyhow!("mock witness unavailable").into());
+        }
         let key = &self.keys[&witness.id];
+        let signed_at = request.tree_head.timestamp;
         let reply = self
             .replies
             .lock()
@@ -59,17 +77,25 @@ impl WitnessClientTrait for MockWitnessClient {
             Reply::Valid => {
                 // Let an immediate invalid response arrive first without timers.
                 tokio::task::yield_now().await;
-                (witness.id.as_str(), sign_attestation(attestation, key))
+                (
+                    witness.id.as_str(),
+                    sign_checkpoint(&request.tree_head, signed_at, key),
+                )
             }
             Reply::Invalid => (witness.id.as_str(), vec![0; 64]),
             Reply::WrongId(id) => (
                 id,
-                sign_attestation(attestation, self.keys.get(id).unwrap_or(key)),
+                sign_checkpoint(
+                    &request.tree_head,
+                    signed_at,
+                    self.keys.get(id).unwrap_or(key),
+                ),
             ),
-            Reply::Unavailable => anyhow::bail!("mock witness unavailable"),
+            Reply::Unavailable => return Err(anyhow::anyhow!("mock witness unavailable").into()),
         };
         Ok(SignResponse {
             witness_id: id.to_string(),
+            signed_at,
             signature,
         })
     }
@@ -96,9 +122,9 @@ impl TestLog {
             }));
             keys.insert(id, signing_key);
         }
-        // Deserialize like main, with no federation block at all.
         let config = serde_json::from_value(serde_json::json!({
             "id": NETWORK,
+            "key_epoch": 1,
             "witnesses": witnesses,
             "threshold": threshold
         }))
@@ -119,7 +145,7 @@ impl TestLog {
 
     async fn confirm_leaf(&self) {
         self.storage
-            .reserve_job(&LEAF, NETWORK, epoch_secs())
+            .reserve_job(&LEAF, NETWORK, 1, epoch_secs())
             .await
             .unwrap();
         let worker = AttestationWorker::new(
@@ -143,11 +169,24 @@ impl TestLog {
         self.storage.get_latest_sth(NETWORK).await.unwrap()
     }
 
+    async fn logged_leaf(&self) -> [u8; 32] {
+        receipt_leaf(
+            &self
+                .storage
+                .get_attestation(&LEAF)
+                .await
+                .unwrap()
+                .unwrap()
+                .attestation,
+        )
+    }
+
     async fn assert_checkpoint(&self) -> SignedTreeHead {
-        assert_eq!(self.storage.get_log_leaves(NETWORK).await.unwrap(), [LEAF]);
+        let leaf = self.logged_leaf().await;
+        assert_eq!(self.storage.get_log_leaves(NETWORK).await.unwrap(), [leaf]);
         let sth = self.latest_sth().await.expect("STH should be persisted");
         assert_eq!(sth.tree_head.tree_size, 1);
-        assert_eq!(sth.tree_head.root_hash, merkle_tree_hash(&[LEAF]));
+        assert_eq!(sth.tree_head.root_hash, merkle_tree_hash(&[leaf]));
         assert_eq!(
             verify_signed_tree_head(&sth, &self.config.verification_config().unwrap()).unwrap(),
             self.config.threshold
@@ -157,7 +196,7 @@ impl TestLog {
 }
 
 #[tokio::test]
-async fn tick_closes_batch_and_checkpoints_without_federation_config() {
+async fn tick_closes_batch_and_checkpoints() {
     let log = TestLog::new(2, 2).await;
     log.confirm_leaf().await;
     assert!(log
@@ -204,8 +243,6 @@ async fn invalid_signature_does_not_prevent_a_later_quorum() {
 
     let sth = log.assert_checkpoint().await;
     assert!(sth
-        .signed_attestation
-        .signatures
         .signatures
         .iter()
         .all(|signature| signature.witness_id != "w1"));
@@ -213,7 +250,7 @@ async fn invalid_signature_does_not_prevent_a_later_quorum() {
 
 #[tokio::test]
 async fn checkpoint_rejects_unknown_ids_and_real_signatures_from_the_wrong_witness() {
-    let log = TestLog::new(4, 2).await;
+    let log = TestLog::new(4, 3).await;
     log.confirm_leaf().await;
     log.client.replies.lock().unwrap().extend([
         ("w1", Reply::WrongId("w2")),
@@ -222,7 +259,10 @@ async fn checkpoint_rejects_unknown_ids_and_real_signatures_from_the_wrong_witne
     ]);
 
     assert!(log.manager(PERIOD).run_once().await.is_err());
-    assert_eq!(log.storage.get_log_leaves(NETWORK).await.unwrap(), [LEAF]);
+    assert_eq!(
+        log.storage.get_log_leaves(NETWORK).await.unwrap(),
+        [log.logged_leaf().await]
+    );
     assert!(log.latest_sth().await.is_none());
 }
 
@@ -234,7 +274,10 @@ async fn idle_tick_retries_failed_checkpoint_once_for_the_existing_tree() {
     log.client.down.store(true, Ordering::SeqCst);
 
     assert!(manager.run_once().await.is_err());
-    assert_eq!(log.storage.get_log_leaves(NETWORK).await.unwrap(), [LEAF]);
+    assert_eq!(
+        log.storage.get_log_leaves(NETWORK).await.unwrap(),
+        [log.logged_leaf().await]
+    );
     assert!(log.latest_sth().await.is_none());
 
     log.client.down.store(false, Ordering::SeqCst);
@@ -270,7 +313,10 @@ async fn first_tick_after_startup_repairs_a_log_missing_its_checkpoint() {
         let original = log.manager(PERIOD);
         assert!(original.run_once().await.is_err());
     }
-    assert_eq!(log.storage.get_log_leaves(NETWORK).await.unwrap(), [LEAF]);
+    assert_eq!(
+        log.storage.get_log_leaves(NETWORK).await.unwrap(),
+        [log.logged_leaf().await]
+    );
     assert!(log.latest_sth().await.is_none());
 
     // A new manager has no in-memory record of closing the batch. Its first

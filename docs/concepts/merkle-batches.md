@@ -1,58 +1,20 @@
 # Merkle batches
 
-## Batch construction
+The gateway groups confirmed receipts into batches and appends them to a
+single log for its network. Each leaf input is `receipt_leaf`, a digest of the
+full receipt record: hash, gateway timestamp, network ID, sequence, and key
+epoch. The log uses the Merkle tree rules in RFC 9162.
 
-The gateway periodically selects confirmed, unbatched attestations. Candidates
-are ordered deterministically by `(sequence, hash)` and the attestation hashes
-become the batch leaves. A batch records its ID, network ID, period, count, and
-32-byte Merkle root. A retried job that confirms late remains eligible for a
-later batch; reservation time does not create a permanent gap.
+A checkpoint (also called a signed tree head, or STH) gives the tree size,
+Merkle root, network ID, key epoch, and gateway timestamp. A majority of
+signers must sign it. Each signer checks that the new tree extends the one it
+last signed and saves the new state before signing an extension.
 
-The batch tree follows RFC 9162's Merkle Tree Hash rules:
+An **inclusion proof** shows that a specific receipt record is in a given
+checkpoint. A **consistency proof** shows that an older tree is a prefix of a
+newer one. Neither shows that the gateway logged every receipt or that it
+will keep publishing checkpoints.
 
-- a leaf is `SHA-256(0x00 || leaf)`;
-- an internal node is `SHA-256(0x01 || left || right)`;
-- left and right are positional, not sorted; and
-- an unbalanced tree splits at the largest power of two strictly below its
-  size.
-
-An inclusion proof carries the raw leaf, its zero-based index, tree size,
-siblings, and root. The position-aware verifier rejects index, size, path, and
-root mismatches.
-
-## RFC 9162 log
-
-The gateway also issues a Signed Tree Head (STH) over the append-only log. An
-STH commits to the network ID, tree size, timestamp, and root hash. Its digest
-is wrapped in a synthetic attestation and co-signed by the same signer set and
-required signer count (see
-[Co-signatures and the required signer count](threshold-signatures.md)). Clients
-and the independent auditor can verify STH signatures and RFC 9162 consistency
-proofs between old and new STHs. A valid consistency chain
-shows that the old tree is a prefix of the new tree.
-
-## Implemented behavior
-
-The gateway exposes current or size-specific STHs, consistency proofs, log
-proofs, and attestation inclusion data. The batch proof endpoint includes the
-exact batch `tree_size` needed for position-aware verification. Batch closure
-and STH issuance are background operations; an attestation can be confirmed
-before it is batched.
-
-## Assumptions
-
-Verifiers trust the network configuration and obtain a complete, ordered proof
-path. STH monitoring is most useful when an auditor or multiple clients retain
-earlier STHs and check consistency over time.
-
-## Non-goals
-
-An RFC 9162 tree proves commitment and append-only extension, not that the
-underlying content was supplied, authored, or private. It is not a consensus
-protocol and does not make an operator's log globally canonical.
-
-## TODO — maintainer review
-
-Confirm and document the exact persisted “log leaf” mapping used by
-`get_log_leaves` (batch roots versus another stored representation), and state
-the intended relationship between per-batch trees and the global STH log.
+Receipt confirmation does not wait for a checkpoint. Use
+[proof bundle verification](../verification/verify-a-proof.md) when you
+need to check that a receipt was logged.

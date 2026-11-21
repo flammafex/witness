@@ -5,34 +5,54 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use ed25519_dalek::SigningKey;
 use governor::{clock::DefaultClock, state::keyed::DashMapStateStore, Quota, RateLimiter};
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU32;
 use std::sync::Arc;
-use witness_core::{SignRequest, SignResponse};
+use tokio::sync::Mutex;
+use witness_core::{CheckpointSignRequest, CheckpointState, SignRequest, SignResponse};
 
+use crate::checkpoint::CheckpointStore;
+use crate::clock::Clock;
 use crate::config::WitnessNodeConfig;
 
 #[derive(Clone)]
 pub struct WitnessServer {
     config: Arc<WitnessNodeConfig>,
+    clock: Arc<Clock>,
+    checkpoint: Arc<Mutex<CheckpointStore>>,
     sign_rate_limiter: Arc<RateLimiter<IpAddr, DashMapStateStore<IpAddr>, DefaultClock>>,
 }
 
 impl WitnessServer {
-    pub fn new(config: WitnessNodeConfig) -> Self {
-        Self {
+    pub fn new(config: WitnessNodeConfig) -> anyhow::Result<Self> {
+        let clock = Clock::new(config.require_clock_sync, config.clock_recovery_secs);
+        Self::with_clock(config, clock)
+    }
+
+    fn with_clock(config: WitnessNodeConfig, clock: Clock) -> anyhow::Result<Self> {
+        let checkpoint =
+            CheckpointStore::load(config.checkpoint_state_path.clone(), &config.network_id)?;
+        Ok(Self {
             config: Arc::new(config),
+            clock: Arc::new(clock),
+            checkpoint: Arc::new(Mutex::new(checkpoint)),
             sign_rate_limiter: Arc::new(RateLimiter::dashmap(Quota::per_minute(
                 NonZeroU32::new(60).unwrap(),
             ))),
-        }
+        })
     }
 
     pub async fn run(self, host: &str, port: u16) -> anyhow::Result<()> {
+        tracing::info!("Starting witness node: {}", self.config.id);
+        tracing::info!("Public key: {}", self.config.public_key());
+
         let app = Router::new()
             .route("/health", get(health_handler))
             .route("/v1/sign", post(sign_handler))
+            .route("/v1/checkpoint", post(checkpoint_handler))
+            .route("/v1/checkpoint/state", get(checkpoint_state_handler))
             .route("/v1/info", get(info_handler))
             .with_state(self);
 
@@ -48,10 +68,127 @@ impl WitnessServer {
         .await?;
         Ok(())
     }
+
+    fn authenticate(&self, headers: &HeaderMap) -> Result<(), AppError> {
+        let provided_token = bearer_token(headers).ok_or(AppError::Unauthorized)?;
+        let current_matches =
+            witness_core::constant_time_eq(provided_token, &self.config.signing_auth_token);
+        let previous_matches = self
+            .config
+            .previous_signing_auth_token
+            .as_deref()
+            .is_some_and(|prev| witness_core::constant_time_eq(provided_token, prev));
+
+        if !current_matches && !previous_matches {
+            tracing::warn!("Rejected unauthorized signer request");
+            return Err(AppError::Unauthorized);
+        }
+        if previous_matches && !current_matches {
+            tracing::warn!("Signer request authenticated with previous token — rotate soon");
+        }
+        Ok(())
+    }
+
+    fn authorize_signing(&self, headers: &HeaderMap, ip: IpAddr) -> Result<(), AppError> {
+        // Authenticate first so unauthenticated callers can't exhaust rate limits.
+        self.authenticate(headers)?;
+        if self.sign_rate_limiter.check_key(&ip).is_err() {
+            tracing::warn!("Sign rate limit exceeded for IP: {}", ip);
+            return Err(AppError::RateLimited);
+        }
+        Ok(())
+    }
+
+    fn signing_time(&self, network_id: &str, epoch: u64, timestamp: u64) -> Result<u64, AppError> {
+        if network_id != self.config.network_id {
+            return Err(AppError::InvalidNetwork);
+        }
+        if epoch != self.config.key_epoch {
+            return Err(AppError::InvalidEpoch);
+        }
+        let now = self.clock.signing_time().ok_or(AppError::UnhealthyClock)?;
+        if timestamp.abs_diff(now) > self.config.max_clock_skew {
+            tracing::warn!(
+                "Timestamp too far from current time: {} vs {}",
+                timestamp,
+                now
+            );
+            return Err(AppError::InvalidTimestamp);
+        }
+        Ok(now)
+    }
+
+    fn signing_key(&self) -> Result<SigningKey, AppError> {
+        self.config.ed25519_signing_key().map_err(|e| {
+            tracing::error!("Failed to get Ed25519 signing key: {}", e);
+            AppError::InternalError
+        })
+    }
+
+    fn sign_checkpoint(
+        &self,
+        store: &mut CheckpointStore,
+        request: CheckpointSignRequest,
+    ) -> Result<SignResponse, AppError> {
+        let head = request.tree_head;
+        let mut signed_at = self.signing_time(&head.network_id, head.key_epoch, head.timestamp)?;
+        let stored = store.state().ok_or(AppError::InternalError)?;
+        if request.from_tree_size != stored.tree_size {
+            return Err(AppError::CheckpointConflict(stored.clone()));
+        }
+        if head.tree_size < stored.tree_size {
+            return Err(AppError::CheckpointRollback);
+        }
+        if head.tree_size == stored.tree_size && head.root_hash != stored.root_hash {
+            return Err(AppError::CheckpointFork);
+        }
+        let advances = head.tree_size > stored.tree_size;
+        if advances
+            && stored.tree_size != 0
+            && !witness_core::merkle::verify_consistency(
+                stored.tree_size,
+                head.tree_size,
+                &stored.root_hash,
+                &head.root_hash,
+                &request.consistency_proof,
+            )
+        {
+            return Err(AppError::InvalidConsistencyProof);
+        }
+        let key = self.signing_key()?;
+        if advances {
+            store
+                .commit(CheckpointState {
+                    network_id: head.network_id.clone(),
+                    tree_size: head.tree_size,
+                    root_hash: head.root_hash,
+                })
+                .map_err(|e| {
+                    tracing::error!("Failed to persist checkpoint state: {e:#}");
+                    AppError::InternalError
+                })?;
+            // A slow disk operation may outlast the skew bound or a clock
+            // step may occur during it. Recheck before actually signing.
+            signed_at = self.signing_time(&head.network_id, head.key_epoch, head.timestamp)?;
+        }
+        Ok(SignResponse {
+            witness_id: self.config.id.clone(),
+            signed_at,
+            signature: witness_core::sign_checkpoint(&head, signed_at, &key),
+        })
+    }
 }
 
-async fn health_handler() -> impl IntoResponse {
-    Json(serde_json::json!({ "status": "ok" }))
+async fn health_handler(State(server): State<WitnessServer>) -> impl IntoResponse {
+    let (status, health) = if server.clock.signing_time().is_some() {
+        (StatusCode::OK, "ok")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "unhealthy")
+    };
+    (
+        status,
+        Json(serde_json::json!({ "status": health, "clock": health })),
+    )
 }
 
 async fn info_handler(State(server): State<WitnessServer>) -> impl IntoResponse {
@@ -67,86 +204,71 @@ async fn sign_handler(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(request): Json<SignRequest>,
-) -> Result<impl IntoResponse, AppError> {
-    // Authenticate first so unauthenticated callers can't exhaust rate limits
-    let provided_token = bearer_token(&headers).ok_or(AppError::Unauthorized)?;
-    let current_matches =
-        witness_core::constant_time_eq(provided_token, &server.config.signing_auth_token);
-    let previous_matches = server
-        .config
-        .previous_signing_auth_token
-        .as_deref()
-        .is_some_and(|prev| witness_core::constant_time_eq(provided_token, prev));
-
-    if !current_matches && !previous_matches {
-        tracing::warn!("Rejected unauthorized sign request");
-        return Err(AppError::Unauthorized);
-    }
-    if previous_matches && !current_matches {
-        tracing::warn!("Sign request authenticated with previous token — rotate soon");
-    }
-
-    // Per-IP rate limiting (defense-in-depth, after auth)
-    if server.sign_rate_limiter.check_key(&addr.ip()).is_err() {
-        tracing::warn!("Sign rate limit exceeded for IP: {}", addr.ip());
-        return Err(AppError::RateLimited);
-    }
-
-    tracing::debug!("Received sign request: {}", request.attestation);
-
-    // Validate timestamp (basic sanity check)
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-
-    let time_diff = request.attestation.timestamp.abs_diff(now);
-
-    if time_diff > server.config.max_clock_skew {
-        tracing::warn!(
-            "Timestamp too far from current time: {} vs {}",
-            request.attestation.timestamp,
-            now
-        );
-        return Err(AppError::InvalidTimestamp);
-    }
-
-    // Validate network ID
-    if request.attestation.network_id != server.config.network_id {
-        tracing::warn!(
-            "Network ID mismatch: expected {}, got {}",
-            server.config.network_id,
-            request.attestation.network_id
-        );
-        return Err(AppError::InvalidNetwork);
-    }
-
-    let signing_key = server.config.ed25519_signing_key().map_err(|e| {
-        tracing::error!("Failed to get Ed25519 signing key: {}", e);
-        AppError::InternalError
-    })?;
-    let signature = witness_core::sign_attestation(&request.attestation, &signing_key);
+) -> Result<Json<SignResponse>, AppError> {
+    server.authorize_signing(&headers, addr.ip())?;
+    let attestation = request.attestation;
+    tracing::debug!("Received sign request: {}", attestation);
+    let key = server.signing_key()?;
+    let signed_at = server.signing_time(
+        &attestation.network_id,
+        attestation.key_epoch,
+        attestation.timestamp,
+    )?;
+    let signature = witness_core::sign_receipt(&attestation, signed_at, &key);
 
     tracing::info!(
         "Signed attestation {} for hash {} using {}",
-        request.attestation.sequence,
-        hex::encode(request.attestation.hash),
+        attestation.sequence,
+        hex::encode(attestation.hash),
         server.config.signature_scheme
     );
 
-    let response = SignResponse {
+    Ok(Json(SignResponse {
         witness_id: server.config.id.clone(),
+        signed_at,
         signature,
-    };
-
-    Ok(Json(response))
+    }))
 }
 
-// Error handling
+async fn checkpoint_handler(
+    State(server): State<WitnessServer>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(request): Json<CheckpointSignRequest>,
+) -> Result<Json<SignResponse>, AppError> {
+    server.authorize_signing(&headers, addr.ip())?;
+    let mut store = server.checkpoint.clone().lock_owned().await;
+    // The blocking job owns the lock through the write, in-memory state
+    // update, and signing, even if the caller disconnects mid-request.
+    tokio::task::spawn_blocking(move || server.sign_checkpoint(&mut store, request))
+        .await
+        .map_err(|e| {
+            tracing::error!("Checkpoint signing task failed: {}", e);
+            AppError::InternalError
+        })?
+        .map(Json)
+}
+
+async fn checkpoint_state_handler(
+    State(server): State<WitnessServer>,
+    headers: HeaderMap,
+) -> Result<Json<CheckpointState>, AppError> {
+    server.authenticate(&headers)?;
+    let store = server.checkpoint.lock().await;
+    Ok(Json(store.state().cloned().ok_or(AppError::InternalError)?))
+}
+
+#[derive(Debug)]
 enum AppError {
     Unauthorized,
     InvalidTimestamp,
     InvalidNetwork,
+    InvalidEpoch,
+    UnhealthyClock,
+    CheckpointConflict(CheckpointState),
+    CheckpointRollback,
+    CheckpointFork,
+    InvalidConsistencyProof,
     InternalError,
     RateLimited,
 }
@@ -157,6 +279,19 @@ impl IntoResponse for AppError {
             AppError::Unauthorized => (StatusCode::UNAUTHORIZED, "Unauthorized"),
             AppError::InvalidTimestamp => (StatusCode::BAD_REQUEST, "Invalid timestamp"),
             AppError::InvalidNetwork => (StatusCode::BAD_REQUEST, "Invalid network ID"),
+            AppError::InvalidEpoch => (StatusCode::BAD_REQUEST, "Invalid key epoch"),
+            AppError::UnhealthyClock => (StatusCode::SERVICE_UNAVAILABLE, "Clock is unhealthy"),
+            AppError::CheckpointConflict(state) => {
+                return (StatusCode::CONFLICT, Json(state)).into_response();
+            }
+            AppError::CheckpointRollback => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "Checkpoint rollback")
+            }
+            AppError::CheckpointFork => (StatusCode::UNPROCESSABLE_ENTITY, "Checkpoint fork"),
+            AppError::InvalidConsistencyProof => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Invalid consistency proof",
+            ),
             AppError::InternalError => (StatusCode::INTERNAL_SERVER_ERROR, "Internal error"),
             AppError::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "Too many requests"),
         };
@@ -174,289 +309,4 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::http::header::AUTHORIZATION;
-    use std::net::SocketAddr;
-    use witness_core::{
-        Attestation, NetworkConfig, SignatureScheme, SignedAttestation, WitnessInfo,
-    };
-
-    const NETWORK_ID: &str = "test-net";
-    const CURRENT_TOKEN: &str = "current-token";
-    const PREVIOUS_TOKEN: &str = "previous-token";
-
-    fn test_config(signature_scheme: SignatureScheme, private_key: String) -> WitnessNodeConfig {
-        WitnessNodeConfig {
-            id: "witness-1".to_string(),
-            signature_scheme,
-            private_key,
-            port: 3000,
-            host: "127.0.0.1".to_string(),
-            network_id: NETWORK_ID.to_string(),
-            signing_auth_token: CURRENT_TOKEN.to_string(),
-            previous_signing_auth_token: Some(PREVIOUS_TOKEN.to_string()),
-            max_clock_skew: 300,
-        }
-    }
-
-    fn ed25519_config() -> WitnessNodeConfig {
-        let (signing_key, _) = witness_core::generate_keypair();
-        test_config(
-            SignatureScheme::Ed25519,
-            hex::encode(signing_key.to_bytes()),
-        )
-    }
-
-    fn now() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-    }
-
-    fn sign_request(network_id: &str, timestamp: u64) -> SignRequest {
-        SignRequest {
-            attestation: Attestation {
-                hash: [7u8; 32],
-                timestamp,
-                network_id: network_id.to_string(),
-                sequence: 1,
-            },
-        }
-    }
-
-    fn auth_headers(token: Option<&str>) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        if let Some(token) = token {
-            headers.insert(AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
-        }
-        headers
-    }
-
-    /// Call `sign_handler` directly (no Router) and unwrap the success body
-    /// back into a concrete `SignResponse`.
-    async fn sign_success(
-        server: &WitnessServer,
-        addr: SocketAddr,
-        headers: HeaderMap,
-        request: SignRequest,
-    ) -> SignResponse {
-        let result = sign_handler(
-            State(server.clone()),
-            ConnectInfo(addr),
-            headers,
-            Json(request),
-        )
-        .await;
-
-        match result {
-            Ok(response) => {
-                let body = axum::body::to_bytes(response.into_response().into_body(), 1 << 20)
-                    .await
-                    .expect("failed to read sign response body");
-                serde_json::from_slice(&body).expect("failed to parse SignResponse")
-            }
-            Err(_) => panic!("expected sign_handler to succeed"),
-        }
-    }
-
-    /// Call `sign_handler` directly and return the exact `AppError` it produced.
-    async fn expect_error(
-        server: &WitnessServer,
-        addr: SocketAddr,
-        headers: HeaderMap,
-        request: SignRequest,
-    ) -> AppError {
-        let result = sign_handler(
-            State(server.clone()),
-            ConnectInfo(addr),
-            headers,
-            Json(request),
-        )
-        .await;
-
-        match result {
-            Err(e) => e,
-            Ok(_) => panic!("expected sign_handler to fail"),
-        }
-    }
-
-    #[tokio::test]
-    async fn missing_bearer_token_rejected() {
-        let server = WitnessServer::new(ed25519_config());
-        let addr: SocketAddr = "127.0.0.1:4001".parse().unwrap();
-
-        let err = expect_error(
-            &server,
-            addr,
-            auth_headers(None),
-            sign_request(NETWORK_ID, now()),
-        )
-        .await;
-        assert!(matches!(err, AppError::Unauthorized));
-    }
-
-    #[tokio::test]
-    async fn wrong_bearer_token_rejected() {
-        let server = WitnessServer::new(ed25519_config());
-        let addr: SocketAddr = "127.0.0.1:4002".parse().unwrap();
-
-        let err = expect_error(
-            &server,
-            addr,
-            auth_headers(Some("wrong-token")),
-            sign_request(NETWORK_ID, now()),
-        )
-        .await;
-        assert!(matches!(err, AppError::Unauthorized));
-    }
-
-    #[tokio::test]
-    async fn current_token_signs_attestation() {
-        let server = WitnessServer::new(ed25519_config());
-        let addr: SocketAddr = "127.0.0.1:4003".parse().unwrap();
-        let request = sign_request(NETWORK_ID, now());
-
-        let response = sign_success(
-            &server,
-            addr,
-            auth_headers(Some(CURRENT_TOKEN)),
-            request.clone(),
-        )
-        .await;
-
-        assert_eq!(response.witness_id, server.config.id);
-        let verifying_key = server.config.ed25519_verifying_key().unwrap();
-        witness_core::verify_signature(&request.attestation, &response.signature, &verifying_key)
-            .expect("signature should verify against the config's public key");
-    }
-
-    #[tokio::test]
-    async fn previous_token_grace_path_signs() {
-        let server = WitnessServer::new(ed25519_config());
-        let addr: SocketAddr = "127.0.0.1:4004".parse().unwrap();
-        let request = sign_request(NETWORK_ID, now());
-
-        // Only the previous token matches; this is the rotation grace path.
-        let response = sign_success(
-            &server,
-            addr,
-            auth_headers(Some(PREVIOUS_TOKEN)),
-            request.clone(),
-        )
-        .await;
-
-        assert_eq!(response.witness_id, server.config.id);
-        let verifying_key = server.config.ed25519_verifying_key().unwrap();
-        witness_core::verify_signature(&request.attestation, &response.signature, &verifying_key)
-            .expect("signature should verify against the config's public key");
-    }
-
-    #[tokio::test]
-    async fn unmatched_token_rejected() {
-        let server = WitnessServer::new(ed25519_config());
-        let addr: SocketAddr = "127.0.0.1:4005".parse().unwrap();
-
-        let err = expect_error(
-            &server,
-            addr,
-            auth_headers(Some("neither-current-nor-previous")),
-            sign_request(NETWORK_ID, now()),
-        )
-        .await;
-        assert!(matches!(err, AppError::Unauthorized));
-    }
-
-    #[tokio::test]
-    async fn timestamp_outside_skew_rejected() {
-        let server = WitnessServer::new(ed25519_config());
-        let addr: SocketAddr = "127.0.0.1:4006".parse().unwrap();
-
-        let future = now() + server.config.max_clock_skew + 60;
-        let err = expect_error(
-            &server,
-            addr,
-            auth_headers(Some(CURRENT_TOKEN)),
-            sign_request(NETWORK_ID, future),
-        )
-        .await;
-        assert!(matches!(err, AppError::InvalidTimestamp));
-    }
-
-    #[tokio::test]
-    async fn wrong_network_id_rejected() {
-        let server = WitnessServer::new(ed25519_config());
-        let addr: SocketAddr = "127.0.0.1:4007".parse().unwrap();
-
-        let err = expect_error(
-            &server,
-            addr,
-            auth_headers(Some(CURRENT_TOKEN)),
-            sign_request("wrong-net", now()),
-        )
-        .await;
-        assert!(matches!(err, AppError::InvalidNetwork));
-    }
-
-    #[tokio::test]
-    async fn ed25519_signature_verifies_via_signed_attestation() {
-        let server = WitnessServer::new(ed25519_config());
-        let addr: SocketAddr = "127.0.0.1:4008".parse().unwrap();
-        let request = sign_request(NETWORK_ID, now());
-
-        let response = sign_success(
-            &server,
-            addr,
-            auth_headers(Some(CURRENT_TOKEN)),
-            request.clone(),
-        )
-        .await;
-
-        // Build a NetworkConfig carrying this witness and verify through the
-        // full SignedAttestation (multi-sig threshold) path.
-        let network = NetworkConfig {
-            id: NETWORK_ID.to_string(),
-            witnesses: vec![WitnessInfo {
-                id: server.config.id.clone(),
-                pubkey: server.config.public_key(),
-                endpoint: "http://127.0.0.1:3000".to_string(),
-                auth_token: None,
-            }],
-            threshold: 1,
-            signature_scheme: SignatureScheme::Ed25519,
-            federation: Default::default(),
-            external_anchors: Default::default(),
-            federation_peers: vec![],
-        };
-
-        let mut signed = SignedAttestation::new(request.attestation);
-        signed.add_signature(response.witness_id, response.signature);
-        let verified = witness_core::verify_signed_attestation(
-            &signed,
-            &network.verification_config().unwrap(),
-        )
-        .unwrap();
-        assert_eq!(verified, 1);
-    }
-
-    #[tokio::test]
-    async fn corrupt_ed25519_key_returns_internal_error() {
-        // "deadbeef" is valid hex but only 4 bytes — too short to be an
-        // Ed25519 seed, so key derivation fails inside the sign handler.
-        let server = WitnessServer::new(test_config(
-            SignatureScheme::Ed25519,
-            "deadbeef".to_string(),
-        ));
-        let addr: SocketAddr = "127.0.0.1:4010".parse().unwrap();
-
-        let err = expect_error(
-            &server,
-            addr,
-            auth_headers(Some(CURRENT_TOKEN)),
-            sign_request(NETWORK_ID, now()),
-        )
-        .await;
-        assert!(matches!(err, AppError::InternalError));
-    }
-}
+mod tests;

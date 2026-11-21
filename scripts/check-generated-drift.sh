@@ -28,6 +28,7 @@ readonly GENERATED_PATHS=(
   "sdk/ts/src/types.generated.ts"
   "sdk/ts/src/wasm/witness_core_wasm.wasm"
   "sdk/vectors/ed25519.json"
+  "sdk/vectors/key_transition.json"
   "sdk/vectors/merkle.json"
   "sdk/vectors/sth.json"
   "sdk/vectors/to_bytes.json"

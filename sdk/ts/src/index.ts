@@ -2,7 +2,7 @@
 //
 // Re-exports the client surface, error hierarchy, WebSocket subscription, the
 // generated wire types, and the local verifier (`WitnessVerifier`) plus the
-// explicit `decodeAttestationSignatures` discriminating decoder (§3.5).
+// protocol v2 signature-list decoder.
 
 export { WitnessClient } from './client.js';
 export type { PollConfig } from './client.js';
@@ -35,8 +35,11 @@ export {
 export { subscribeEvents } from './ws.js';
 export type { SubscribeOptions, EventsSubscription } from './ws.js';
 
-export { WitnessVerifier, verifyForHash, decodeAttestationSignatures, decodeHex } from './verify/index.js';
-export type { DecodedAttestationSignatures } from './verify/index.js';
+export {
+  WitnessVerifier, verifyForHash, verifyKeyHistory, verifyProofBundle,
+  decodeAttestationSignatures, decodeHex,
+} from './verify/index.js';
+export type { DecodedAttestationSignatures, VerifiedKeyHistory } from './verify/index.js';
 
 export { loadWitnessCore } from './wasm/loader.js';
 export type { WitnessCoreModule, WasmResult } from './wasm/loader.js';

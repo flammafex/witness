@@ -31,6 +31,11 @@ describe('Witness JSON codec', () => {
     expect(() => parseWitnessJson('18446744073709551616')).toThrow(DecodeError);
     expect(() => parseWitnessJson('{"timestamp":-1}')).toThrow(DecodeError);
     expect(() => parseWitnessJson('{"tree_size":1.5}')).toThrow(DecodeError);
+    expect(() => parseWitnessJson('{"signed_at":-1}')).toThrow(DecodeError);
+    expect(() => parseWitnessJson('{"key_epoch":1.5}')).toThrow(DecodeError);
+    expect(parseWitnessJson('{"signed_at_latest":null,"log_leaf_index":null}')).toEqual({
+      signed_at_latest: null, log_leaf_index: null,
+    });
   });
 
   it('emits bigint as an unquoted decimal and rejects unsafe numbers', () => {
@@ -49,12 +54,12 @@ describe('Witness JSON codec', () => {
   it('keeps exact u64 tokens on the WASM JSON input path', async () => {
     const core = await loadWitnessCore();
     const result = core.attestationToBytes(
-      `{"hash":"${'00'.repeat(32)}","timestamp":18446744073709551615,"network_id":"net","sequence":9007199254740993}`,
+      `{"hash":"${'00'.repeat(32)}","timestamp":18446744073709551615,"network_id":"net","sequence":9007199254740993,"key_epoch":18446744073709551615}`,
     );
 
     expect(result).toHaveProperty('ok');
     expect((result as { ok: string }).ok).toBe(
-      `${'00'.repeat(32)}${'ff'.repeat(8)}030000006e65740100000000002000`,
+      `${'00'.repeat(32)}${'ff'.repeat(8)}030000006e65740100000000002000${'ff'.repeat(8)}`,
     );
   });
 });

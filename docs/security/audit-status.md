@@ -13,8 +13,8 @@ of Witness and does not make a gateway Byzantine-fault-tolerant.
 
 - external cryptographic and protocol audit;
 - signed release artifacts and image provenance;
-- public API schemas and versioned test vectors;
-- an operator-facing rule for choosing signer count and signer independence.
+- independent monitoring outside the gateway's failure domain;
+- checkpoint and proof serving that scales to large logs.
 
 Continuous integration runs formatting, clippy, workspace tests, and a release
 build on every change (`.forgejo/workflows/ci.yml`). That is a build-quality

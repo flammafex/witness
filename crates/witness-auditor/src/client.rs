@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use reqwest::Client;
 use std::time::Duration;
-use witness_core::{LogConsistencyProof, SignedTreeHead};
+use witness_core::{KeyHistory, LogConsistencyProof, SignedTreeHead};
 
 pub struct GatewayClient {
     client: Client,
@@ -11,6 +11,19 @@ pub struct GatewayClient {
 }
 
 impl GatewayClient {
+    /// Fetch history for local verification against the auditor's pin.
+    pub async fn key_history(&self) -> Result<KeyHistory> {
+        self.client
+            .get(format!("{}/v1/key-history", self.gateway_url))
+            .send()
+            .await
+            .context("Failed to fetch /v1/key-history")?
+            .error_for_status()?
+            .json()
+            .await
+            .context("Failed to parse key history response")
+    }
+
     pub fn new(gateway_url: &str) -> Self {
         let client = Client::builder()
             .timeout(Duration::from_secs(30))

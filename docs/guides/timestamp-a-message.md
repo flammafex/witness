@@ -24,20 +24,16 @@ witness attest --hash "$HASH" --save message-job.json
 witness status "$HASH"
 ```
 
-After the job is `confirmed`, extract and verify the signed result:
+After the job is `confirmed`, save a fresh snapshot and verify it:
 
 ```bash
-jq '.signed_attestation' message-job.json > message-attestation.json
-witness verify message-attestation.json \
+witness attest --hash "$HASH" --save message-confirmed.json
+witness verify message-confirmed.json \
   --network-config pinned-network.json --hash "$HASH"
 ```
 
-`pinned-network.json` is the operator's public signer-key file, obtained once
-through a channel you trust; `--trust-gateway` uses the gateway's current list
-instead.
-
-If the saved response was captured before confirmation, run `attest --hash
-"$HASH" --save ...` again after polling and use the confirmed response.
+Obtain `pinned-network.json` independently of the gateway. Use the reported
+"existed no later than" bound, not the gateway's timestamp.
 
 ## Caveats
 

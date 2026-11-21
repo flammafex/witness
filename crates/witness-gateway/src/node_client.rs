@@ -1,7 +1,9 @@
 use anyhow::{Context, Result};
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use std::time::Duration;
-use witness_core::{Attestation, SignRequest, SignResponse, WitnessInfo};
+use witness_core::{Attestation, CheckpointSignRequest, SignRequest, SignResponse, WitnessInfo};
+
+use crate::traits::CheckpointError;
 
 pub struct NodeClient {
     client: Client,
@@ -56,6 +58,39 @@ impl NodeClient {
             .with_context(|| format!("Failed to parse response from witness: {}", witness.id))?;
 
         Ok(sign_response)
+    }
+
+    pub async fn request_checkpoint_signature(
+        &self,
+        witness: &WitnessInfo,
+        request: &CheckpointSignRequest,
+    ) -> Result<SignResponse, CheckpointError> {
+        let auth_token = witness
+            .auth_token
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("Missing auth token for witness: {}", witness.id))?;
+        let url = format!("{}/v1/checkpoint", witness.endpoint);
+        let response = self
+            .client
+            .post(url)
+            .bearer_auth(auth_token)
+            .json(request)
+            .send()
+            .await
+            .with_context(|| format!("Failed to connect to witness: {}", witness.id))?;
+
+        match response.status() {
+            StatusCode::CONFLICT => {
+                let state = response.json().await.context("Invalid checkpoint state")?;
+                Err(CheckpointError::StateMismatch(state))
+            }
+            StatusCode::UNPROCESSABLE_ENTITY => Err(CheckpointError::Refused),
+            status if status.is_success() => Ok(response
+                .json()
+                .await
+                .context("Invalid checkpoint signature response")?),
+            status => Err(anyhow::anyhow!("Witness {} returned {}", witness.id, status).into()),
+        }
     }
 
     pub async fn health_check(&self, witness: &WitnessInfo) -> bool {

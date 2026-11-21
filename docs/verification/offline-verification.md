@@ -1,54 +1,31 @@
 # Offline verification
 
-Use `verify-proof` with a saved bundle and local trust configurations:
+Save the receipt or bundle, a public-key file you obtained independently,
+and the signed key history. Provide the saved history to avoid fetching it
+from the gateway:
 
 ```bash
-witness verify-proof --bundle proof-bundle.json \
-  --network-config network-verification.json
+witness verify receipt.json --network-config pinned-network.json \
+  --key-history history.json --data document.pdf
+
+witness verify-proof --bundle bundle.json \
+  --network-config pinned-network.json --key-history history.json \
+  --require-log-inclusion
 ```
 
-Add one `--peer-config` for each peer network whose cross-anchor should be
-checked:
+The second command stays offline when the saved bundle already contains
+the required proof. If inclusion is required but absent, the CLI may fetch
+a proof. Without `--key-history`, it tries to fetch history even when all
+epochs match the pin. If history is unavailable, only evidence matching
+the pin's epoch can be verified. The CLI warns in text mode and reports
+`key_history: "unchecked"` in JSON.
+A saved history cannot tell you about transitions published after you saved
+it. Run with networking disabled if making any request is unacceptable.
 
-```bash
-witness verify-proof --bundle proof-bundle.json \
-  --network-config network-verification.json \
-  --peer-config peer-a.json --peer-config peer-b.json \
-  --output json
-```
+When loading a saved bundle, compare the reported digest with the file or
+hash you intend to verify. After compromise, use a new pin obtained
+independently, the authenticated history, and a saved proof at the exact
+checkpoint named by the transition.
 
-Do not pass `--online` when the verification must make no gateway requests.
-`--network-config` is required unless `--online` is supplied. The bundle is
-read from `--bundle`; `--hash` always fetches the bundle from the selected
-gateway and is therefore not an offline input.
-
-## Configuration input
-
-The home file must deserialize as `NetworkVerificationConfig` and contain the
-home network ID, witness IDs and public keys, threshold, signature scheme, and
-public federation policy. Operator `network.json` files are accepted as a
-superset, but may contain witness endpoints and bearer tokens; use a
-secret-free file where possible and protect operational files.
-
-Each peer file must have a distinct ID from the home network and from other
-peer files. Peer IDs must correspond to the home federation policy for their
-cross-anchors to verify. The configuration is the trust anchor: a file copied
-from an untrusted gateway is only as trustworthy as that gateway; save and
-review it once, then reuse the saved file.
-
-## What is checked
-
-The verifier validates the supplied configurations and then checks the home
-threshold signature. If batch inclusion is present, it checks the home network
-and batch linkage, leaf, root, index and tree-size bounds, and the positional
-RFC 9162 Merkle path. It checks each cross-anchor against the matching peer
-configuration, peer policy, root, network ID, and minimum witness count.
-
-External-anchor objects are not cryptographically verified by this offline
-function. Their `proof` and optional `anchored_data` must be checked with the
-relevant provider independently.
-
-An invalid home configuration or home threshold signature returns an invalid
-result and the CLI exits non-zero. Optional invalid layers remain visible in
-the result and prevent higher verification levels; they do not turn into home
-signatures. A bundle with no batch inclusion can still be `Basic`.
+Do not use `--trust-gateway` for offline or independent verification. Never
+share a secret-bearing operator config instead of the public-key file.

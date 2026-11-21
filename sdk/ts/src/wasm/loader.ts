@@ -8,9 +8,16 @@
 // binary is checked in next to this file and copied to `dist/wasm/` on build.
 
 import { canonicalizeWitnessJson, parseWitnessJson, toBigIntU64 } from '../json.js';
-import type { U64 } from '../types.generated.js';
+import type {
+  NetworkVerificationConfig, ProofBundleVerification, ReceiptVerification,
+  Retirement, U64, WitnessSignature,
+} from '../types.generated.js';
 
 export type WasmResult<T> = { ok: T } | { err: { reason: string; message: string } };
+export type VerifiedKeyHistory = {
+  current: NetworkVerificationConfig;
+  epochs: { config: NetworkVerificationConfig; retirement: Retirement | null }[];
+};
 
 export interface WasmExports {
   memory: WebAssembly.Memory;
@@ -25,7 +32,10 @@ export interface WasmExports {
     bl: number,
   ): number;
   verify_signed_tree_head(a: number, al: number, b: number, bl: number): number;
-  verify_log_consistency(a: number, al: number, b: number, bl: number): number;
+  verify_key_history(a: number, al: number, b: number, bl: number): number;
+  verify_log_consistency(a: number, al: number, b: number, bl: number, c: number, cl: number): number;
+  verify_log_inclusion(a: number, al: number, b: number, bl: number, c: number, cl: number): number;
+  verify_receipt_with_history(a: number, al: number, b: number, bl: number, c: number, cl: number): number;
   verify_proof_bundle(
     a: number,
     al: number,
@@ -56,7 +66,10 @@ export interface WasmExports {
   ): number;
   attestation_to_bytes(a: number, al: number): number;
   merkle_tree_hash(a: number, al: number): number;
-  tree_head_digest(a: number, al: number): number;
+  checkpoint_encoding(a: number, al: number, t: bigint): number;
+  receipt_encoding(a: number, al: number, t: bigint): number;
+  key_transition_encoding(a: number, al: number, t: bigint): number;
+  key_set_digest(a: number, al: number): number;
   decode_attestation_signatures(a: number, al: number): number;
 }
 
@@ -144,14 +157,17 @@ export function invokeWasm(exports: WasmExports, fnName: string, args: WasmArg[]
  * pair rather than native `JSON.parse`.
  */
 export interface WitnessCoreModule {
-  verifySignedAttestation(signedJson: string, configJson: string): WasmResult<number>;
+  verifySignedAttestation(signedJson: string, configJson: string): WasmResult<ReceiptVerification>;
+  verifyReceiptWithHistory(signedJson: string, historyJson: string, pinJson: string): WasmResult<ReceiptVerification>;
   verifySignedTreeHead(sthJson: string, configJson: string): WasmResult<number>;
-  verifyLogConsistency(proofJson: string, configJson: string): WasmResult<true>;
+  verifyLogConsistency(proofJson: string, oldConfigJson: string, newConfigJson?: string): WasmResult<true>;
+  verifyLogInclusion(proofJson: string, attestationJson: string, configJson: string): WasmResult<number>;
+  verifyKeyHistory(historyJson: string, pinJson: string): WasmResult<VerifiedKeyHistory>;
   verifyProofBundle(
     bundleJson: string,
-    networkJson: string,
-    peersJson: string,
-  ): WasmResult<unknown>;
+    historyJson: string,
+    pinJson: string,
+  ): WasmResult<ProofBundleVerification>;
   /** Checks only the Merkle path against the supplied root; does not authenticate the root or STH. */
   verifyInclusionPathOnly(
     leafHex: string,
@@ -169,8 +185,11 @@ export interface WitnessCoreModule {
   ): WasmResult<boolean>;
   attestationToBytes(attestationJson: string): WasmResult<string>;
   merkleTreeHash(leavesJson: string): WasmResult<string>;
-  treeHeadDigest(treeHeadJson: string): WasmResult<string>;
-  decodeAttestationSignatures(json: string): WasmResult<unknown>;
+  checkpointEncoding(treeHeadJson: string, signedAt: U64): WasmResult<[string, string]>;
+  receiptEncoding(attestationJson: string, signedAt: U64): WasmResult<[string, string]>;
+  keyTransitionEncoding(bodyJson: string, signedAt: U64): WasmResult<[string, string]>;
+  keySetDigest(configJson: string): WasmResult<string>;
+  decodeAttestationSignatures(json: string): WasmResult<WitnessSignature[]>;
 }
 
 /**
@@ -189,7 +208,12 @@ export async function loadWitnessCore(): Promise<WitnessCoreModule> {
       return invokeWasm(exports, 'verify_signed_attestation', [
         jsonInput(signedJson),
         jsonInput(configJson),
-      ]) as WasmResult<number>;
+      ]) as WasmResult<ReceiptVerification>;
+    },
+    verifyReceiptWithHistory(signedJson, historyJson, pinJson) {
+      return invokeWasm(exports, 'verify_receipt_with_history', [
+        jsonInput(signedJson), jsonInput(historyJson), jsonInput(pinJson),
+      ]) as WasmResult<ReceiptVerification>;
     },
     verifySignedTreeHead(sthJson, configJson) {
       return invokeWasm(exports, 'verify_signed_tree_head', [
@@ -197,18 +221,29 @@ export async function loadWitnessCore(): Promise<WitnessCoreModule> {
         jsonInput(configJson),
       ]) as WasmResult<number>;
     },
-    verifyLogConsistency(proofJson, configJson) {
+    verifyLogConsistency(proofJson, oldConfigJson, newConfigJson = oldConfigJson) {
       return invokeWasm(exports, 'verify_log_consistency', [
         jsonInput(proofJson),
-        jsonInput(configJson),
+        jsonInput(oldConfigJson),
+        jsonInput(newConfigJson),
       ]) as WasmResult<true>;
     },
-    verifyProofBundle(bundleJson, networkJson, peersJson) {
+    verifyLogInclusion(proofJson, attestationJson, configJson) {
+      return invokeWasm(exports, 'verify_log_inclusion', [
+        jsonInput(proofJson), jsonInput(attestationJson), jsonInput(configJson),
+      ]) as WasmResult<number>;
+    },
+    verifyKeyHistory(historyJson, pinJson) {
+      return invokeWasm(exports, 'verify_key_history', [
+        jsonInput(historyJson), jsonInput(pinJson),
+      ]) as WasmResult<VerifiedKeyHistory>;
+    },
+    verifyProofBundle(bundleJson, historyJson, pinJson) {
       return invokeWasm(exports, 'verify_proof_bundle', [
         jsonInput(bundleJson),
-        jsonInput(networkJson),
-        jsonInput(peersJson),
-      ]) as WasmResult<unknown>;
+        jsonInput(historyJson),
+        jsonInput(pinJson),
+      ]) as WasmResult<ProofBundleVerification>;
     },
     verifyInclusionPathOnly(leafHex, leafIndex, treeSize, siblingsJson, rootHex) {
       return invokeWasm(exports, 'verify_inclusion', [
@@ -238,15 +273,30 @@ export async function loadWitnessCore(): Promise<WitnessCoreModule> {
         jsonInput(leavesJson),
       ]) as WasmResult<string>;
     },
-    treeHeadDigest(treeHeadJson) {
-      return invokeWasm(exports, 'tree_head_digest', [
-        jsonInput(treeHeadJson),
+    checkpointEncoding(treeHeadJson, signedAt) {
+      return invokeWasm(exports, 'checkpoint_encoding', [
+        jsonInput(treeHeadJson), u64(signedAt),
+      ]) as WasmResult<[string, string]>;
+    },
+    receiptEncoding(attestationJson, signedAt) {
+      return invokeWasm(exports, 'receipt_encoding', [
+        jsonInput(attestationJson), u64(signedAt),
+      ]) as WasmResult<[string, string]>;
+    },
+    keyTransitionEncoding(bodyJson, signedAt) {
+      return invokeWasm(exports, 'key_transition_encoding', [
+        jsonInput(bodyJson), u64(signedAt),
+      ]) as WasmResult<[string, string]>;
+    },
+    keySetDigest(configJson) {
+      return invokeWasm(exports, 'key_set_digest', [
+        jsonInput(configJson),
       ]) as WasmResult<string>;
     },
     decodeAttestationSignatures(json) {
       return invokeWasm(exports, 'decode_attestation_signatures', [
         jsonInput(json),
-      ]) as WasmResult<unknown>;
+      ]) as WasmResult<WitnessSignature[]>;
     },
   };
 

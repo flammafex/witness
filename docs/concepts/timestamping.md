@@ -1,63 +1,73 @@
 # Timestamping
 
-## Implemented behavior
+## What a receipt contains
 
-An attestation contains:
+A receipt record (`Attestation`) contains:
 
-- `hash`: a 32-byte SHA-256 digest supplied by the client;
-- `timestamp`: Unix seconds captured when the gateway creates the attestation;
-- `network_id`: the signing network identifier; and
-- `sequence`: a monotonic gateway sequence used for ordering.
+- `hash`: the 32-byte SHA-256 digest the client submitted;
+- `timestamp`: a time label the gateway assigns when it saves the job;
+- `network_id`: the network identifier;
+- `sequence`: the gateway's sequence number; and
+- `key_epoch`: which key set signed it (see [key changes](#key-changes)).
 
-The canonical signing message is:
+Each signer adds its own signature together with **its own clock reading at
+signing time**, `signed_at`. The exact signed bytes are defined in
+[Protocol v2](../architecture/protocol-v2.md).
 
-```text
-hash (32) || timestamp (8 LE) || network_id_len (4 LE) || network_id || sequence (8 LE)
-```
+## Three times, three meanings
 
-The length prefix makes the network identifier unambiguous. Signers sign this
-exact byte sequence; clients verify it through `witness-core`.
+| Time | Who sets it | Meaning |
+| --- | --- | --- |
+| `timestamp` | gateway | A label. Every counted signer checked it was within `max_skew_secs` (default 300 s) of its own clock. |
+| `signed_at` (per signer) | each signer | That signer's clock when it signed. |
+| `signed_at_latest` | verifier, from counted signatures | **The hash existed no later than this time**, if at least one counted signer is honest and its clock is right. |
 
-Creation is a durable job workflow. `POST /v1/attestations` validates a hash,
-deduplicates by hash, and atomically reserves the canonical tuple. A new or
-unconfirmed job is accepted for asynchronous processing. Lease-based workers
-retry signer calls with bounded backoff, and a confirmed response contains the
-co-signed attestation (see
-[Co-signatures and the required signer count](threshold-signatures.md)). A
-failed job is terminal. A duplicate confirmed job returns the existing
-attestation, and a duplicate expired job returns the same failed snapshot
-instead of creating a replacement tuple.
+Why `signed_at_latest` is the meaningful bound: an honest signer can only sign
+after the hash exists, so the latest counted signer time is at or after the
+honest signer's time. Dishonest signers can push this bound later (making it
+weaker) but cannot pull it earlier. Backdating a receipt therefore needs every
+counted signer to collude — at least the network's minimum signature count.
 
-The reservation timestamp is immutable; retries do not take a new timestamp.
-`WITNESS_JOB_SIGNING_WINDOW_SECS` defines the exclusive signing deadline. When
-it expires, the gateway records terminal `failed` with
-`last_error: "signing_deadline_exceeded"`; it never refreshes the timestamp or
-silently keeps retrying an expired tuple.
+A receipt says nothing about *how long before* that time the hash existed.
 
-Each signer rejects a request whose timestamp is outside its configured clock
-skew (300 seconds by default) or whose network ID is wrong. This is a sanity
-check, not a distributed clock protocol.
+## Signer clock checks
 
-As of v0.9, `/ws/events` requires an auth token by default and broadcasts only
-confirmed attestations; the pre-confirmation reservation broadcast is removed.
+Each signer refuses to sign when:
 
-## Assumptions
+- the gateway's proposed `timestamp` is more than its `max_clock_skew` from its
+  clock;
+- its wall clock jumped relative to its monotonic clock (a step of more than
+  1 s plus 0.1 % of elapsed time) — it then refuses for `clock_recovery_secs`
+  (default 60) before recalibrating; or
+- `require_clock_sync` is enabled (Linux) and the kernel reports the clock as
+  unsynchronized.
 
-The statement supported by the signed object is that the configured signers
-signed this hash, network, sequence, and timestamp. Clients must obtain and
-trust the correct verification configuration; `/v1/network` is the public,
-secret-free configuration endpoint, while `/v1/config` is informational and is
-not itself a trust anchor.
+These checks catch a stepped or unsynchronized clock. They cannot catch a clock
+that is consistently wrong because its time source is wrong; use independent
+time sources for different signers.
+
+## Job lifecycle
+
+`POST /v1/attestations` validates a hash, deduplicates by hash, and saves one
+job per hash. Workers retry signer calls with bounded backoff. The saved
+`timestamp` never changes on retry, so the job's signing window
+(`WITNESS_JOB_SIGNING_WINDOW_SECS`) must not exceed the network's
+`max_skew_secs`; the gateway refuses to start otherwise. When the window
+expires the job becomes terminal `failed` with
+`last_error: "signing_deadline_exceeded"`. Resubmitting the same hash returns
+the original job.
+
+## Key changes
+
+Receipts name their `key_epoch`. After a routine key change, old receipts stay
+valid with the old keys. After a key compromise, a receipt from the
+compromised epoch is accepted only if it is in the log at the checkpoint
+recorded in the key transition; its time bound is then the transition's
+`effective_at`, because the old keys' clock readings can no longer be trusted.
 
 ## Non-goals
 
-An attestation is not proof of the original content, authorship, ownership, or
-the exact physical time at which content was created. It does not prove that a
-gateway was honest beyond the signatures and data a verifier can check. A hash
-also does not hide a low-entropy or publicly guessable document.
-
-## TODO — maintainer review
-
-Document the intended precision and legal meaning of `timestamp`, and decide
-whether the API should expose the distinction between reservation time,
-confirmation time, and batch-commit time more prominently.
+A receipt is not proof of the original content, authorship, ownership, or the
+time content was created. It does not prove the gateway was honest beyond the
+signatures and proofs a verifier checks. A hash does not hide a low-entropy or
+publicly guessable document.

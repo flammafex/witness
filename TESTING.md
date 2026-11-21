@@ -41,9 +41,12 @@ Binaries will be in `target/release/`:
 ./examples/setup.sh
 ```
 
-Creates:
+Creates protocol v2 configs:
 - `examples/witness1.json`, `witness2.json`, `witness3.json`
 - `examples/network.json`
+
+The signer configs name separate checkpoint state files, written when
+signers first accept a checkpoint.
 
 ### 3. Start Network
 
@@ -65,6 +68,9 @@ WITNESS_JOB_SIGNING_WINDOW_SECS=300 \
 curl http://localhost:3001/health  # Witness 1
 curl http://localhost:8080/health  # Gateway
 ```
+
+Expect `clock: "ok"` on the signer. A clock that the signer marks
+unhealthy returns `503`.
 
 ### 5. Create and Poll an Attestation Job
 
@@ -91,7 +97,8 @@ jq '.signed_attestation' /tmp/attestation-job.json > /tmp/attestation.json
 cargo run -p witness-cli -- verify /tmp/attestation.json \
   --network-config /tmp/pinned-network.json --hash $HASH
 
-# After the batch period, require inclusion under a signed checkpoint
+# Expect "Existed no later than" from the latest counted signer time.
+# Once a covering checkpoint is published, require log inclusion.
 cargo run -p witness-cli -- verify-proof --hash $HASH \
   --network-config /tmp/pinned-network.json --require-log-inclusion
 ```
@@ -99,24 +106,28 @@ cargo run -p witness-cli -- verify-proof --hash $HASH \
 ## API Testing
 
 ```bash
-# Get network config
-curl http://localhost:8080/v1/config | jq
+# Get public verification settings and signed key history
+curl -fsS http://localhost:8080/v1/network | jq
+curl -fsS http://localhost:8080/v1/key-history | jq
 
 # Reserve an attestation job
-curl -X POST http://localhost:8080/v1/attestations \
+curl -fsS -X POST http://localhost:8080/v1/attestations \
   -H "Content-Type: application/json" \
-  -d '{"hash":"a591a6d40bf420404a011733cfb7b190d62c65bf0bcda32b57b277d9ad9f146e"}' | jq
+  -d "$(jq -nc --arg hash "$HASH" '{hash: $hash}')" | jq
 
 # Poll until status is confirmed
 curl http://localhost:8080/v1/attestations/$HASH | jq
 
-# Get merkle proof (after batch closes)
-curl http://localhost:8080/v1/proof/$HASH | jq '{hash, index, tree_size, merkle_root, batch_id}'
+# Get inclusion proof (once a covering checkpoint is published)
+SIZE=$(curl -fsS http://localhost:8080/v1/log/sth | jq -er '.tree_head.tree_size')
+curl -fsS "http://localhost:8080/v1/log/proof?hash=$HASH&tree_size=$SIZE" \
+  | jq '{leaf_index, tree_size, audit_path}'
 
 # Verify via API
-curl -X POST http://localhost:8080/v1/verify \
+jq '{attestation: .}' /tmp/attestation.json | \
+  curl -fsS -X POST http://localhost:8080/v1/verify \
   -H "Content-Type: application/json" \
-  -d @/tmp/attestation.json | jq
+  --data-binary @- | jq
 ```
 
 ## Unit Tests
@@ -136,19 +147,21 @@ cargo test --workspace
 
 1. Start all 3 witnesses; a submitted job reaches `confirmed`
 2. Stop 1 witness; jobs still confirm with 2 remaining
-3. Stop another witness; jobs remain `retryable` until quorum returns
+3. Stop another signer; jobs retry until enough signers return or the signing
+   window expires.
 
 ### Duplicate Handling
 
 1. Submit the same hash twice while pending
-2. Both responses must contain the exact same timestamp/network/sequence tuple
+2. Both responses must contain the same receipt record, including the epoch.
 3. After confirmation, another submission returns the same signed result
 
 ### Restart Recovery
 
 1. Submit a job while witnesses are unavailable and observe `retryable`
 2. Restart the gateway using the same SQLite database
-3. Restore quorum and verify the same tuple reaches `confirmed`
+3. Restore enough signers before the deadline and verify that the same record
+   reaches `confirmed`.
 
 ### Signing-window expiry
 
@@ -158,7 +171,7 @@ cargo test --workspace
 3. Confirm polling returns terminal `failed` with
    `last_error: "signing_deadline_exceeded"`; the timestamp must not change.
 4. Submit the same hash again and confirm that the same failed job is returned;
-   no new tuple is created.
+   no new receipt record is created.
 
 ### Admission capacity and worker bounds
 
@@ -178,8 +191,9 @@ socket peer address.
 
 ### Breaking API Regression
 
-`POST /v1/timestamp` and `GET /v1/timestamp/:hash` must return `404`. Pending
-jobs must not return successful `/v1/proof/:hash` or `/v1/bundle/:hash` results.
+`GET /v1/bundle/{hash}` must return `404` for a pending job. For a confirmed
+job that a signed checkpoint does not cover, the bundle must contain the
+receipt and omit `log_inclusion`.
 
 ### Verification regressions
 
@@ -191,7 +205,20 @@ jobs must not return successful `/v1/proof/:hash` or `/v1/bundle/:hash` results.
    must reject a bundle whose embedded attestation hash differs from the
    requested hash.
 4. Make a valid signature or proof fail and run with both text and JSON output;
-   each invocation must exit non-zero (JSON must also report `"valid": false`).
+    each invocation must exit non-zero (JSON must also report `"valid": false`).
+5. Check that a matching epoch and valid, in-skew signatures pass, while a
+   changed `signed_at`, unknown epoch, or too few in-skew signatures fails.
+6. Check that signers persist and accept a valid checkpoint extension, but
+   refuse rollback, a different root at the same size, or a bad consistency
+   proof. Restart a signer and confirm its `/v1/checkpoint/state` has not reset.
+7. Verify valid key history against an independent pin with `witness keys verify`.
+   Reject a non-matching pin, and check that a compromise-retired epoch needs a
+   proof at the transition's exact final checkpoint.
+8. Without `--key-history`, check that verification looks for a retirement
+   even for a receipt matching the pin's epoch. When history cannot be
+   reached, a same-epoch pin can still verify but must report
+   `key_history: "unchecked"` in JSON. A history that does not verify against
+   the pin must fail.
 
 ### Independent auditor
 
@@ -206,7 +233,8 @@ cargo run -p witness-auditor -- --gateway http://localhost:8080 \
 ```
 
 `check` and `watch` must reject a missing or invalid `--network-config`; they
-must not fetch the target gateway's `/v1/network`. Tamper with an STH or its
+must not fetch the target gateway's `/v1/network`. Verify a checkpoint
+under the correct epoch using authenticated history. Tamper with an STH or its
 consistency response and confirm that the auditor records a failure and that
 `check` exits non-zero. `status` and `history` inspect the auditor database
 without requiring a network config.
@@ -222,7 +250,8 @@ without requiring a network config.
 - [ ] Verification passes for valid attestations
 - [ ] Invalid attestations are rejected
 - [ ] Threshold enforcement works
-- [ ] Duplicates return the existing immutable tuple/result
+- [ ] Duplicates return the same saved record
+- [ ] Checkpoint extension, state persistence, and key-history validation work
 - [ ] Admin dashboard loads (`--admin-ui --admin-api-key <key>`)
 
 ## Troubleshooting

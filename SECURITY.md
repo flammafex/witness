@@ -25,20 +25,20 @@ Useful reports include:
 
 Until tagged stable releases exist, security fixes target the main development
 branch. Operators should pin a reviewed commit or release tag and update
-deliberately after reading the changelog or commit diff. v0.8.6 is the last tag
-before the v0.9 scope reduction; the
-[v0.9 migration note](docs/migration-0.9.md) lists what changes.
+deliberately after reading the changelog or commit diff. See the
+[v0.10 migration guide](docs/migration-0.10.md) for the protocol v2 break.
 
 ## Known Security Boundaries
 
 Witness separates four concerns:
 
-- signing servers hold signing keys and sign attestations for a configured
-  network only
-- gateways collect individual signatures, count them against the required
-  signer count, store attestations, and expose proofs
-- auditors monitor signed tree heads and consistency proofs
-- clients verify co-signatures and proof bundles against network configuration
+- signers hold private keys, sign records with their own clock readings,
+  and remember the last checkpoint they signed
+- gateways confirm receipts at the majority threshold and serve log proofs
+  and signed key history
+- auditors check that new checkpoints extend previously accepted checkpoints
+- clients verify receipts, log proofs, and key history against independently
+  pinned keys
 
 Witness timestamps hashes, not content. This protects content confidentiality
 only if clients hash locally and do not leak content through filenames,
@@ -47,9 +47,15 @@ transport metadata, logs, or application-specific identifiers.
 ## Known Limitations
 
 - The project has not had an external security audit.
-- The gateway is not a consensus system. It produces an m-of-N co-signed
-  attestation from the configured signing servers; it does not run agreement
-  among them.
+- Witness is not Byzantine-fault-tolerant and does not implement consensus.
+  The gateway can withhold receipts or stop publishing checkpoints. Check
+  inclusion explicitly when a receipt must be logged.
+- The "existed no later than" bound normally depends on at least one honest
+  counted signer and its clock accuracy. Clock checks do not detect a
+  consistently wrong shared time source.
+- After a signing-key compromise, re-pin the new keys independently. Receipts
+  from the compromised epoch require inclusion at the exact checkpoint in
+  the signed key transition.
 - Gateway compromise is mitigated by independent signers and client-side
   verification, but it is not eliminated.
 - Public gateways need an operator-controlled admission and abuse-control layer.
@@ -68,9 +74,6 @@ transport metadata, logs, or application-specific identifiers.
   submitted digests.
 - Audit logs and gateway databases are operational records, not automatically
   tamper-evident security logs.
-- External anchor providers and federation cross-anchoring were removed in
-  v0.9. Their config keys are inert, so a stale configuration will not warn
-  loudly that a feature it expects no longer runs.
 
 ## Production Baseline
 
@@ -82,14 +85,16 @@ For an internet-exposed gateway:
 - keep the gateway bound to loopback or a container-internal interface when
   possible
 - set high-entropy signing `auth_token` values in `network.json`
-- set the required `WITNESS_JOB_SIGNING_WINDOW_SECS` above the 30-second worker lease
+- set `WITNESS_JOB_SIGNING_WINDOW_SECS` above the 30-second worker lease and
+  no higher than `time_policy.max_skew_secs`
 - size `WITNESS_ATTESTATION_WORKERS` and `WITNESS_MAX_ACTIVE_JOBS` for the host
 - set `WITNESS_ADMIN_API_KEY` before enabling `--admin-ui`
 - set `WITNESS_METRICS_TOKEN` or block `/metrics`
 - set `WITNESS_WS_AUTH_TOKEN` (without it `/ws/events` is disabled with a 503)
   and give it only to intended subscribers
 - keep the SSRF filter enabled for outbound requests
-- back up the SQLite database and deployment configuration
+- back up SQLite, deployment configuration, signed key history, and each
+  signer's checkpoint state; do not roll state back to old snapshots
 - pin container images or release artifacts by version or digest
 
 See also:

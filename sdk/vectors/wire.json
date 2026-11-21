@@ -12,7 +12,7 @@
   },
   "hex_adapters": {
     "array32": {
-      "json": "{\"hash\":\"00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\",\"timestamp\":1700000000,\"network_id\":\"hex-net\",\"sequence\":1}"
+      "json": "{\"hash\":\"00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\",\"timestamp\":1700000000,\"network_id\":\"hex-net\",\"sequence\":1,\"key_epoch\":1}"
     },
     "decode": {
       "accept": [
@@ -41,14 +41,19 @@
       ]
     },
     "vec": {
-      "json": "{\"witness_id\":\"w1\",\"signature\":\"deadbeef\"}"
+      "json": "{\"witness_id\":\"w1\",\"signed_at\":1700000000,\"signature\":\"deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef\"}"
     }
   },
   "malformed": [
     {
       "expect": "reject",
-      "json": "{}",
-      "name": "empty"
+      "json": "\"not-an-array\"",
+      "name": "not_array"
+    },
+    {
+      "expect": "reject",
+      "json": "{\"signatures\":[{\"signature\":\"01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101\",\"signed_at\":1700000003,\"witness_id\":\"w1\"},{\"signature\":\"abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab\",\"signed_at\":1700000005,\"witness_id\":\"w2\"}]}",
+      "name": "nested_v1"
     },
     {
       "expect": "reject",
@@ -57,40 +62,15 @@
     },
     {
       "expect": "reject",
-      "json": "{\"signature\":\"deadbeef\"}",
-      "name": "partial_aggregated"
+      "json": "[{\"signature\":\"01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101\",\"witness_id\":\"w1\"}]",
+      "name": "missing_signed_at"
     },
     {
       "expect": "reject",
-      "json": "{\"signatures\":\"not-an-array\"}",
-      "name": "partial_multisig"
-    },
-    {
-      "expect": "reject",
-      "json": "{\"signature\":\"deadbeef\",\"signatures\":[]}",
-      "name": "multisig_plus_signature"
-    },
-    {
-      "expect": "reject",
-      "json": "{\"signatures\":[],\"signers\":[\"w1\"]}",
-      "name": "multisig_plus_signers"
-    },
-    {
-      "expect": "reject",
-      "json": "{\"signature\":\"deadbeef\",\"signatures\":[],\"signers\":[\"w1\"]}",
-      "name": "aggregate_plus_signatures"
-    },
-    {
-      "expect": "reject",
-      "json": "{\"signature\":null,\"signers\":null}",
-      "name": "null_aggregate"
-    },
-    {
-      "expect": "reject",
-      "json": "{\"signatures\":[{\"signature\":\"ZZ\",\"witness_id\":\"w1\"}]}",
+      "json": "[{\"signature\":\"ZZ\",\"signed_at\":7,\"witness_id\":\"w1\"}]",
       "name": "bad_hex"
     }
   ],
-  "multisig_json": "{\"signatures\":[{\"signature\":\"0102030405\",\"witness_id\":\"w1\"},{\"signature\":\"aabbcc\",\"witness_id\":\"w2\"}]}",
-  "version": 3
+  "multisig_json": "[{\"signature\":\"01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101\",\"signed_at\":1700000003,\"witness_id\":\"w1\"},{\"signature\":\"abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab\",\"signed_at\":1700000005,\"witness_id\":\"w2\"}]",
+  "version": 4
 }

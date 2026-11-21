@@ -1,10 +1,9 @@
-//! Golden-vector conformance test (docs/sdk-enhancement-spec.md §4.1).
+//! Golden-vector conformance tests for Witness protocol v2.
 //!
 //! Reads the checked-in JSON vector files under `sdk/vectors/` (produced by
 //! `crates/witness-core/src/bin/gen_vectors.rs`) and verifies each one:
-//! recomputes `to_bytes`, verifies Ed25519 signatures, verifies Merkle
-//! inclusion/consistency proofs, verifies STH digests and threshold-signed
-//! STHs, and checks wire encodings round-trip.
+//! recomputes canonical bytes, messages, and receipt leaves; verifies
+//! signatures, Merkle proofs, and key transitions; and checks wire encodings.
 //!
 //! These vectors are the conformance contract the TypeScript SDK
 //! (`@witness/sdk`, Phase 2) is tested against. Regenerate with:
@@ -16,10 +15,11 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 use witness_core::merkle::{merkle_tree_hash, verify_consistency, verify_inclusion};
-use witness_core::types::AttestationJobStatus;
 use witness_core::{
-    Attestation, AttestationSignatures, NetworkConfig, SignatureScheme, SignedAttestation,
-    SignedTreeHead, TreeHead, WitnessInfo, WitnessSignature,
+    checkpoint_message, key_set_digest, key_transition_message, receipt_leaf, receipt_message,
+    Attestation, AttestationJobStatus, KeyHistory, KeyTransition, NetworkVerificationConfig,
+    SignatureScheme, SignedAttestation, SignedTreeHead, TreeHead, VerificationWitnessInfo,
+    WitnessSignature,
 };
 
 fn vectors_dir() -> PathBuf {
@@ -29,7 +29,10 @@ fn vectors_dir() -> PathBuf {
 fn load(name: &str) -> Value {
     let path = vectors_dir().join(name);
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path:?}: {e}"));
-    serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse {path:?}: {e}"))
+    let value: Value =
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse {path:?}: {e}"));
+    assert_eq!(value["version"], 4, "version of {name}");
+    value
 }
 
 fn hex_to_32(s: &str) -> [u8; 32] {
@@ -45,50 +48,51 @@ fn assert_expect<T: std::fmt::Debug>(name: &str, expect: &str, result: witness_c
     }
 }
 
-/// §4.1.1 — `to_bytes` vectors.
 #[test]
 fn to_bytes_vectors() {
     let v = load("to_bytes.json");
-    assert_eq!(v["version"], 3);
     for vec in v["vectors"].as_array().unwrap() {
         let a: Attestation = serde_json::from_value(vec["attestation"].clone()).unwrap();
         let expected = vec["to_bytes_hex"].as_str().unwrap();
         assert_eq!(hex::encode(a.to_bytes()), expected, "case {}", vec["name"]);
+        let signed_at = vec["signed_at"].as_u64().unwrap();
+        assert_eq!(
+            hex::encode(receipt_message(&a, signed_at)),
+            vec["receipt_message_hex"].as_str().unwrap(),
+            "receipt signing message {}",
+            vec["name"]
+        );
+        assert_eq!(
+            hex::encode(receipt_leaf(&a)),
+            vec["receipt_leaf_hex"].as_str().unwrap(),
+            "receipt leaf {}",
+            vec["name"]
+        );
     }
 }
 
-/// §4.1.2 — Ed25519 sign/verify, accepted + rejected.
 #[test]
 fn ed25519_vectors() {
     let v = load("ed25519.json");
     let threshold = v["threshold"].as_u64().unwrap() as usize;
-    let witnesses: Vec<WitnessInfo> = serde_json::from_value(v["witnesses"].clone()).unwrap();
-    let config = NetworkConfig {
+    let witnesses = serde_json::from_value(v["witnesses"].clone()).unwrap();
+    let config = NetworkVerificationConfig {
         id: "ed25519-net".to_string(),
+        key_epoch: v["key_epoch"].as_u64().unwrap(),
         witnesses,
         threshold,
         signature_scheme: SignatureScheme::Ed25519,
-        federation: Default::default(),
-        external_anchors: Default::default(),
-        federation_peers: vec![],
+        time_policy: serde_json::from_value(v["time_policy"].clone()).unwrap(),
     };
 
     for case in v["cases"].as_array().unwrap() {
-        let attestation: Attestation = serde_json::from_value(case["attestation"].clone()).unwrap();
-        let signatures: Vec<WitnessSignature> =
-            serde_json::from_value(case["signatures"].clone()).unwrap();
-        let signed = SignedAttestation {
-            attestation,
-            signatures: AttestationSignatures { signatures },
-        };
+        let signed: SignedAttestation = serde_json::from_value(case.clone()).unwrap();
         let expect = case["expect"].as_str().unwrap();
-        let verification_config = config.verification_config().unwrap();
-        let result = witness_core::verify_signed_attestation(&signed, &verification_config);
+        let result = witness_core::verify_signed_attestation(&signed, &config);
         assert_expect(case["name"].as_str().unwrap(), expect, result);
     }
 }
 
-/// §4.1.4 — Merkle roots/inclusion/consistency for sizes 0..=17 + rejected.
 #[test]
 fn merkle_vectors() {
     let v = load("merkle.json");
@@ -157,71 +161,98 @@ fn merkle_vectors() {
     }
 }
 
-/// §4.1.4 — STH digest construction + threshold-signed Ed25519 STHs.
 #[test]
 fn sth_vectors() {
     let v = load("sth.json");
 
-    for d in v["digests"].as_array().unwrap() {
+    for d in v["messages"].as_array().unwrap() {
         let th: TreeHead = serde_json::from_value(d["tree_head"].clone()).unwrap();
         assert_eq!(
-            hex::encode(th.signing_digest()),
-            d["digest_hex"].as_str().unwrap(),
-            "digest {}",
+            hex::encode(th.to_bytes()),
+            d["to_bytes_hex"].as_str().unwrap(),
+            "tree head bytes {}",
+            d["name"]
+        );
+        let signed_at = d["signed_at"].as_u64().unwrap();
+        assert_eq!(
+            hex::encode(checkpoint_message(&th, signed_at)),
+            d["checkpoint_message_hex"].as_str().unwrap(),
+            "checkpoint message {}",
             d["name"]
         );
     }
 
     let sec = &v["ed25519"];
     let threshold = sec["threshold"].as_u64().unwrap() as usize;
-    let witnesses: Vec<WitnessInfo> = serde_json::from_value(sec["witnesses"].clone()).unwrap();
+    let witnesses: Vec<VerificationWitnessInfo> =
+        serde_json::from_value(sec["witnesses"].clone()).unwrap();
     let sth: SignedTreeHead = serde_json::from_value(sec["sth"].clone()).unwrap();
-    let config = NetworkConfig {
+    let config = NetworkVerificationConfig {
         id: sth.tree_head.network_id.clone(),
+        key_epoch: sth.tree_head.key_epoch,
         witnesses,
         threshold,
-        signature_scheme: SignatureScheme::Ed25519,
-        federation: Default::default(),
-        external_anchors: Default::default(),
-        federation_peers: vec![],
+        signature_scheme: Default::default(),
+        time_policy: Default::default(),
     };
-    let verification_config = config.verification_config().unwrap();
-    let result = witness_core::verify_signed_tree_head(&sth, &verification_config);
-    assert!(result.is_ok(), "ed25519 sth should verify: {result:?}");
+    assert_eq!(
+        witness_core::verify_signed_tree_head(&sth, &config).unwrap(),
+        threshold
+    );
 }
 
-/// §4.1.5 — Wire encodings: strict multisig, hex adapters, enums, and
-/// malformed legacy aggregate payloads.
+#[test]
+fn key_transition_vectors() {
+    let vectors = load("key_transition.json");
+    let genesis: NetworkVerificationConfig =
+        serde_json::from_value(vectors["genesis"].clone()).unwrap();
+    assert_eq!(
+        hex::encode(key_set_digest(&genesis).unwrap()),
+        vectors["key_set_digest_hex"].as_str().unwrap()
+    );
+    for vector in vectors["vectors"].as_array().unwrap() {
+        let transition: KeyTransition =
+            serde_json::from_value(vector["transition"].clone()).unwrap();
+        let body = &transition.body;
+        let signed_at = vector["signed_at"].as_u64().unwrap();
+        assert_eq!(
+            hex::encode(body.to_bytes().unwrap()),
+            vector["to_bytes_hex"].as_str().unwrap()
+        );
+        assert_eq!(
+            hex::encode(key_transition_message(body, signed_at).unwrap()),
+            vector["key_transition_message_hex"].as_str().unwrap()
+        );
+        let new_epoch = body.to.key_epoch;
+        let history = KeyHistory {
+            genesis: genesis.clone(),
+            transitions: vec![transition],
+        };
+        assert_eq!(
+            history.verify(&genesis).unwrap().current().key_epoch,
+            new_epoch
+        );
+    }
+}
+
 #[test]
 fn wire_vectors() {
     let v = load("wire.json");
 
     // MultiSig round-trip.
-    let ms: AttestationSignatures =
+    let ms: Vec<WitnessSignature> =
         serde_json::from_str(v["multisig_json"].as_str().unwrap()).expect("multisig parses");
-    assert_eq!(ms.signatures.len(), 2);
+    assert_eq!(ms.len(), 2);
     assert_eq!(
         serde_json::to_value(&ms).unwrap(),
         serde_json::from_str::<Value>(v["multisig_json"].as_str().unwrap()).unwrap()
     );
 
-    // Malformed legacy aggregate payloads are rejected, including aggregate-
-    // only, mixed, partial, and null aggregate forms.
+    // A flat, signer-timed signature list replaces all v1 wire shapes.
     for m in v["malformed"].as_array().unwrap() {
-        let res: Result<AttestationSignatures, _> =
+        let res: Result<Vec<WitnessSignature>, _> =
             serde_json::from_str(m["json"].as_str().unwrap());
         assert!(res.is_err(), "malformed case {} should reject", m["name"]);
-    }
-    for legacy in [
-        r#"{"signature":"deadbeef","signers":["w1"]}"#,
-        r#"{"signatures":[],"signature":"deadbeef","signers":["w1"]}"#,
-        r#"{"signature":"deadbeef"}"#,
-        r#"{"signers":["w1"]}"#,
-        r#"{"signature":null,"signers":["w1"]}"#,
-        r#"{"signature":"deadbeef","signers":null}"#,
-        r#"{"signature":null,"signers":null}"#,
-    ] {
-        assert!(serde_json::from_str::<AttestationSignatures>(legacy).is_err());
     }
 
     // Enums: SignatureScheme (lowercase, Ed25519 only).

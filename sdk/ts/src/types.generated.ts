@@ -15,141 +15,79 @@
  */
 
 export type WitnessWireTypes =
-  | AnchorProviderConfig
-  | AnchorProviderType
   | Attestation
   | AttestationBatch
   | AttestationEvent
   | AttestationJobResponse
   | AttestationJobStatus
-  | AttestationSignatures
-  | BatchInclusion
+  | CheckpointSignRequest
+  | CheckpointState
   | CreateAttestationRequest
-  | CrossAnchor
-  | ExternalAnchorProof
-  | ExternalAnchorsConfig
-  | FederationConfig
-  | FederationVerificationConfig
+  | KeyHistory
+  | KeySet
+  | KeyTransition
+  | KeyTransitionBody
+  | LogCheckpointRef
   | LogConsistencyProof
-  | LogInclusionProofResponse
+  | LogInclusionProof
   | MerkleProof
-  | MerkleProofResponse
   | NetworkConfig
   | NetworkConfigPublic
   | NetworkVerificationConfig
-  | PeerNetworkInfo
-  | PeerNetworkVerificationInfo
   | ProofBundle
   | ProofBundleVerification
-  | ProofVerificationConfig
+  | ReceiptVerification
+  | Retirement
+  | SignRequest
+  | SignResponse
   | SignatureScheme
   | SignedAttestation
   | SignedTreeHead
-  | TimestampRequest
-  | TimestampResponse
+  | TimePolicy
+  | TransitionReason
   | TreeHead
   | U64
-  | VerificationLevel
   | VerificationWitnessInfo
   | VerifyRequest
   | VerifyResponse
   | WitnessInfo
   | WitnessSignature;
 /**
- * External anchor provider types
- */
-export type AnchorProviderType = "internet_archive" | "trillian" | "dns_txt" | "blockchain";
-/**
  * Durable lifecycle state of an attestation job.
  */
 export type AttestationJobStatus = "pending" | "retryable" | "confirmed" | "failed";
 /**
- * Signature scheme used by the network.
- *
- * The field is retained in network configuration for wire compatibility, but Ed25519 is the only accepted scheme.
+ * Signature scheme used by the network. Ed25519 is the only accepted scheme.
  */
 export type SignatureScheme = "ed25519";
-/**
- * Level of verification achieved.
- *
- * `MerkleConsistent` is deliberately limited to structural evidence: it says that the supplied leaf, path, tree size, and root are internally consistent. A proof bundle does not contain a signed tree head, so this level does not establish that the batch was published or committed to a transparency log.
- */
-export type VerificationLevel =
-  | "None"
-  | "Basic"
-  | "MerkleConsistent"
-  | {
-      Federated: {
-        peer_count: number;
-      };
-    };
+export type TransitionReason = "routine" | "compromise";
 export type U64 = number | bigint;
 
 /**
- * Configuration for an external anchor provider
- */
-export interface AnchorProviderConfig {
-  /**
-   * Whether this provider is enabled
-   */
-  enabled?: boolean;
-  /**
-   * Priority (lower = higher priority, providers tried in order)
-   */
-  priority?: number;
-  /**
-   * Type of anchor provider
-   */
-  type: AnchorProviderType;
-}
-/**
- * Core attestation: what gets signed by witnesses
+ * The canonical receipt record.
  */
 export interface Attestation {
   /**
-   * SHA-256 hash of the content being timestamped
+   * SHA-256 hash of the content being timestamped.
    */
   hash: string;
-  /**
-   * Which Witness network this attestation is from
-   */
+  key_epoch: U64;
   network_id: string;
-  /**
-   * Monotonic sequence number for ordering
-   */
   sequence: U64;
   /**
-   * Unix timestamp in seconds
+   * Gateway-assigned Unix timestamp in seconds.
    */
   timestamp: U64;
 }
 /**
- * A batch of attestations with their merkle root
+ * A batch of receipt leaves committed by a Merkle root.
  */
 export interface AttestationBatch {
-  /**
-   * Number of attestations in this batch
-   */
   attestation_count: U64;
-  /**
-   * Unique batch ID
-   */
   id: U64;
-  /**
-   * Merkle root of all attestations in this batch
-   */
   merkle_root: string;
-  /**
-   * Network that created this batch
-   */
   network_id: string;
-  /**
-   * End of batch period (Unix seconds)
-   */
   period_end: U64;
-  /**
-   * Start of batch period (Unix seconds)
-   */
   period_start: U64;
 }
 /**
@@ -161,9 +99,7 @@ export interface AttestationEvent {
   type: string;
 }
 /**
- * Stable snapshot returned when creating or reading an attestation job.
- *
- * The canonical tuple is always present. `signed_attestation` is present only after the job has reached `confirmed`; pending and failed jobs never expose an unsigned `SignedAttestation` placeholder.
+ * Stable job snapshot. A signed attestation is only present once confirmed.
  */
 export interface AttestationJobResponse {
   /**
@@ -179,45 +115,121 @@ export interface AttestationJobResponse {
   signed_attestation?: SignedAttestation | null;
   status: AttestationJobStatus;
 }
-/**
- * Complete signed attestation with all witness signatures
- */
 export interface SignedAttestation {
   attestation: Attestation;
-  /**
-   * Ed25519 multi-signatures.
-   */
-  signatures: AttestationSignatures;
-}
-/**
- * Ed25519 multi-signatures, one signature per witness.
- *
- * This is intentionally a strict multisig-only type. Its serde shape is `{ "signatures": [...] }`, so a `SignedAttestation` retains the existing nested wire shape `{ "signatures": { "signatures": [...] } }`.
- */
-export interface AttestationSignatures {
-  signature?: never;
   signatures: WitnessSignature[];
-  signers?: never;
 }
 /**
- * A single witness's signature on an attestation
+ * A witness's Ed25519 signature and its signed Unix timestamp in seconds.
  */
 export interface WitnessSignature {
-  /**
-   * Ed25519 signature bytes.
-   */
   signature: string;
-  /**
-   * ID of the witness that signed
-   */
+  signed_at: U64;
   witness_id: string;
 }
+export interface CheckpointSignRequest {
+  consistency_proof: string[];
+  from_tree_size: U64;
+  tree_head: TreeHead;
+}
+export interface TreeHead {
+  key_epoch: U64;
+  network_id: string;
+  root_hash: string;
+  /**
+   * Gateway-assigned Unix timestamp in seconds.
+   */
+  timestamp: U64;
+  tree_size: U64;
+}
 /**
- * Inclusion of an attestation in a batch's merkle tree.
+ * The last checkpoint a witness signed; size zero and zero root when empty.
  */
-export interface BatchInclusion {
-  batch: AttestationBatch;
-  merkle_proof: MerkleProof;
+export interface CheckpointState {
+  network_id: string;
+  root_hash: string;
+  tree_size: U64;
+}
+/**
+ * Request to create or retrieve the canonical attestation job for a hash.
+ */
+export interface CreateAttestationRequest {
+  /**
+   * SHA-256 hash to attest (hex encoded).
+   */
+  hash: string;
+}
+export interface KeyHistory {
+  genesis: NetworkVerificationConfig;
+  transitions: KeyTransition[];
+}
+/**
+ * Secret-free trust anchor for verifying protocol objects. Operator files can also be read into this type: serde ignores their operational fields.
+ */
+export interface NetworkVerificationConfig {
+  id: string;
+  key_epoch: U64;
+  signature_scheme?: SignatureScheme & string;
+  threshold: number;
+  time_policy?: TimePolicy;
+  witnesses: VerificationWitnessInfo[];
+}
+/**
+ * Limits the difference between signer-attested and gateway-assigned times.
+ */
+export interface TimePolicy {
+  max_skew_secs?: U64;
+}
+/**
+ * Public witness identity without an endpoint or authentication token.
+ */
+export interface VerificationWitnessInfo {
+  id: string;
+  /**
+   * Ed25519 public key (32 bytes, hex encoded).
+   */
+  pubkey: string;
+}
+export interface KeyTransition {
+  body: KeyTransitionBody;
+  new_signatures: WitnessSignature[];
+  old_signatures: WitnessSignature[];
+}
+export interface KeyTransitionBody {
+  effective_at: U64;
+  final_checkpoint?: LogCheckpointRef | null;
+  from_epoch: U64;
+  /**
+   * Digest of the departing epoch's complete verification configuration.
+   */
+  from_key_set_digest: string;
+  network_id: string;
+  reason: TransitionReason;
+  to: KeySet;
+}
+export interface LogCheckpointRef {
+  root_hash: string;
+  tree_size: U64;
+}
+export interface KeySet {
+  key_epoch: U64;
+  threshold: number;
+  witnesses: VerificationWitnessInfo[];
+}
+export interface LogConsistencyProof {
+  hashes: string[];
+  new_sth: SignedTreeHead;
+  old_sth: SignedTreeHead;
+}
+export interface SignedTreeHead {
+  signatures: WitnessSignature[];
+  tree_head: TreeHead;
+}
+export interface LogInclusionProof {
+  audit_path: string[];
+  leaf_index: U64;
+  sth: SignedTreeHead;
+  tree_size: U64;
 }
 /**
  * Inclusion proof for a single leaf at `leaf_index` in a tree of size `tree_size`.  The siblings are listed bottom-up (leaf level first).
@@ -244,262 +256,16 @@ export interface MerkleProof {
    */
   tree_size: U64;
 }
-/**
- * Request to create or retrieve the canonical attestation job for a hash.
- */
-export interface CreateAttestationRequest {
-  /**
-   * SHA-256 hash to attest (hex encoded).
-   */
-  hash: string;
-}
-/**
- * Cross-anchor attestation from a peer network.
- *
- * The peer network signs an [`Attestation`](crate::Attestation) whose `hash` is the cross-anchored batch's merkle root and whose `network_id` is the peer's own network ID.  This makes the cross-anchor a self-contained, independently verifiable threshold signature — clients can verify it against the peer's published [`NetworkVerificationConfig`] without trusting the originating gateway.
- */
-export interface CrossAnchor {
-  /**
-   * The batch being witnessed
-   */
-  batch: AttestationBatch;
-  /**
-   * When this cross-anchor was created (Unix seconds)
-   */
-  timestamp: U64;
-  /**
-   * Signed attestation from the peer network over `batch.merkle_root`
-   */
-  witness_attestation: SignedAttestation;
-  /**
-   * ID of the network that witnessed this batch
-   */
-  witnessing_network: string;
-}
-/**
- * Proof that data was anchored to an external service
- */
-export interface ExternalAnchorProof {
-  /**
-   * Optional: the actual data that was anchored (for verification)
-   */
-  anchored_data?: number[] | null;
-  /**
-   * Provider-specific proof data (URL, transaction hash, etc.)
-   */
-  proof: {
-    [k: string]: unknown;
-  };
-  /**
-   * Type of anchor provider
-   */
-  provider: AnchorProviderType;
-  /**
-   * When this anchor was created
-   */
-  timestamp: U64;
-}
-/**
- * Configuration for external anchoring
- */
-export interface ExternalAnchorsConfig {
-  /**
-   * How often to anchor batches (seconds)
-   */
-  anchor_period?: U64;
-  /**
-   * Whether external anchoring is enabled
-   */
-  enabled?: boolean;
-  /**
-   * Minimum number of successful anchors required
-   */
-  minimum_required?: number;
-  /**
-   * List of anchor providers
-   */
-  providers?: AnchorProviderConfig[];
-}
-/**
- * Configuration for federation
- */
-export interface FederationConfig {
-  /**
-   * How often to close batches (seconds)
-   */
-  batch_period?: U64;
-  /**
-   * Minimum number of peer networks that must cross-anchor
-   */
-  cross_anchor_threshold?: number;
-  /**
-   * Whether federation is enabled
-   */
-  enabled?: boolean;
-  /**
-   * Peer networks to federate with
-   */
-  peer_networks?: PeerNetworkInfo[];
-}
-/**
- * Information about a peer network
- */
-export interface PeerNetworkInfo {
-  /**
-   * Gateway URL for this peer network
-   */
-  gateway: string;
-  /**
-   * Peer network ID
-   */
-  id: string;
-  /**
-   * Minimum number of witnesses required from this peer
-   */
-  min_witnesses?: number;
-}
-/**
- * Public federation discovery and policy fields used by verifiers.
- *
- * This is deliberately separate from [`FederationConfig`]: it contains no batch scheduling state or inbound authentication material.
- */
-export interface FederationVerificationConfig {
-  /**
-   * Number of distinct configured peers required for a federated result.
-   */
-  cross_anchor_threshold?: number;
-  /**
-   * Whether cross-anchoring is enabled for this network.
-   */
-  enabled?: boolean;
-  /**
-   * Public gateway discovery information for configured peers.
-   */
-  peer_networks?: PeerNetworkVerificationInfo[];
-}
-/**
- * Public discovery and verification policy for one federation peer.
- */
-export interface PeerNetworkVerificationInfo {
-  /**
-   * Public gateway URL used to discover the peer's verification config.
-   */
-  gateway: string;
-  /**
-   * Peer network ID.
-   */
-  id: string;
-  /**
-   * Minimum number of signatures required from this peer network.
-   */
-  min_witnesses?: number;
-}
-/**
- * Consistency proof linking two signed tree heads of the same log.
- */
-export interface LogConsistencyProof {
-  /**
-   * Hashes from RFC 9162 §2.1.4.1 PROOF.
-   */
-  hashes: string[];
-  new_sth: SignedTreeHead;
-  old_sth: SignedTreeHead;
-}
-/**
- * A [`TreeHead`] together with witness threshold signatures over its digest.  The same `AttestationSignatures` machinery used for individual timestamps is reused; verification piggybacks on [`crate::verify_signed_attestation`].
- */
-export interface SignedTreeHead {
-  signed_attestation: SignedAttestation;
-  tree_head: TreeHead;
-}
-/**
- * Plaintext fields of a tree head.  The signing digest commits to all of these so a verifier given a [`SignedTreeHead`] can recompute it.
- */
-export interface TreeHead {
-  /**
-   * Network this STH belongs to.
-   */
-  network_id: string;
-  /**
-   * Merkle root of the log at `tree_size`.
-   */
-  root_hash: string;
-  /**
-   * When this STH was issued (Unix seconds).
-   */
-  timestamp: U64;
-  /**
-   * Number of leaves in the log.
-   */
-  tree_size: U64;
-}
-/**
- * RFC 9162 §4.11 inclusion proof response (`GET /v1/log/proof`).
- */
-export interface LogInclusionProofResponse {
-  audit_path: string[];
-  leaf_index: U64;
-  sth: SignedTreeHead;
-  tree_size: U64;
-}
-/**
- * Response for a Merkle inclusion proof (`GET /v1/proof/:hash`).
- */
-export interface MerkleProofResponse {
-  batch_id: U64;
-  hash: string;
-  index: number;
-  merkle_root: string;
-  proof: string[];
-  /**
-   * Number of leaves in the batch used to construct this proof.
-   */
-  tree_size: U64;
-}
-/**
- * Network configuration
- */
 export interface NetworkConfig {
-  /**
-   * External anchors configuration (Phase 3)
-   */
-  external_anchors?: ExternalAnchorsConfig;
-  /**
-   * Federation configuration (Phase 2)
-   */
-  federation?: FederationConfig;
-  /**
-   * Deprecated: Use federation.peer_networks instead
-   */
-  federation_peers?: string[];
-  /**
-   * Network identifier
-   */
   id: string;
-  /**
-   * Signature scheme (currently only `ed25519`).
-   */
+  key_epoch: U64;
   signature_scheme?: SignatureScheme & string;
-  /**
-   * Minimum number of signatures required
-   */
   threshold: number;
-  /**
-   * List of witnesses in this network
-   */
+  time_policy?: TimePolicy;
   witnesses: WitnessInfo[];
 }
-/**
- * Information about a witness node
- */
 export interface WitnessInfo {
-  /**
-   * HTTP endpoint for this witness
-   */
   endpoint: string;
-  /**
-   * Unique identifier for this witness
-   */
   id: string;
   /**
    * Ed25519 public key (32 bytes, hex encoded).
@@ -507,149 +273,67 @@ export interface WitnessInfo {
   pubkey: string;
 }
 /**
- * Public-facing subset of [`NetworkConfig`] — excludes internal endpoints, peer URLs, and auth tokens. Returned by `GET /v1/config`.
+ * Public-facing summary of the network, returned by `GET /v1/config`.
  */
 export interface NetworkConfigPublic {
   id: string;
+  key_epoch: U64;
   signature_scheme: SignatureScheme;
   threshold: number;
   witness_count: number;
 }
-/**
- * Secret-free trust anchor for verifying attestations, STHs, and proof bundles.  Operator `network.json` files are intentionally accepted as a superset when deserializing this type: unknown operational fields are ignored by serde, allowing offline tools to load existing files without exposing those fields in the verification model.
- */
-export interface NetworkVerificationConfig {
-  /**
-   * Public federation discovery and policy.
-   */
-  federation?: FederationVerificationConfig;
-  /**
-   * Network identifier pinned into signed attestations.
-   */
-  id: string;
-  /**
-   * Signature scheme used by this network.
-   */
-  signature_scheme?: SignatureScheme & string;
-  /**
-   * Minimum number of witness signatures required.
-   */
-  threshold: number;
-  /**
-   * Witness identities and public keys.
-   */
-  witnesses: VerificationWitnessInfo[];
-}
-/**
- * Public witness identity used by a [`NetworkVerificationConfig`].
- *
- * Unlike [`WitnessInfo`], this DTO has no endpoint or authentication token.
- */
-export interface VerificationWitnessInfo {
-  /**
-   * Unique witness identifier.
-   */
-  id: string;
-  /**
-   * Ed25519 public key (32 bytes, hex encoded).
-   */
-  pubkey: string;
-}
-/**
- * Self-contained bundle carrying the independently verifiable evidence for a hash.
- *
- * The available layers are independently verifiable, so a client can confirm: - **Threshold signature** — the home network's witnesses signed the attestation. - **Merkle consistency** — the supplied inclusion data is structurally consistent with a merkle root and batch size. This is unauthenticated structural evidence, not proof that the batch was published or committed to a log. - **Cross-anchors** — peer networks signed that root. - **External anchors** — the root was committed to external systems (Internet Archive, Trillian, DNS, blockchain).
- *
- * This bundle intentionally has no signed tree head. An inclusion proof by itself, including a fabricated singleton batch, cannot represent an authenticated batching or transparency-log commitment.
- */
 export interface ProofBundle {
-  /**
-   * Merkle inclusion data, present once the attestation has been batched. Verification only establishes internal Merkle consistency; it does not authenticate publication of the batch root.
-   */
-  batch_inclusion?: BatchInclusion | null;
-  /**
-   * Cross-anchors from peer networks
-   */
-  cross_anchors?: CrossAnchor[];
-  /**
-   * External anchor proofs (Internet Archive, Trillian, DNS, blockchain)
-   */
-  external_anchors?: ExternalAnchorProof[];
-  /**
-   * Threshold-signed attestation from the home network
-   */
+  log_inclusion?: LogInclusionProof | null;
   signed_attestation: SignedAttestation;
 }
-/**
- * Result of verifying a [`ProofBundle`].
- */
 export interface ProofBundleVerification {
   /**
-   * Whether the supplied merkle inclusion data is internally consistent, if present. `Some(true)` is structural evidence only; it is not a published/log commitment because [`ProofBundle`] carries no STH.
+   * Whether inclusion was authenticated by a compromise transition rather than a signed tree head. In that case, do not trust the receipt's signer clock readings as evidence of time.
    */
-  batch_inclusion_verified?: boolean | null;
+  anchored_by_key_transition: boolean;
   /**
-   * Per-peer verification status: `(witnessing_network, verified)`
+   * Latest counted signer time for a non-compromised epoch, or the authenticated transition's effective time for an anchored receipt.
    */
-  cross_anchors_verified: [string, boolean][];
-  /**
-   * Number of external anchor proofs included (not cryptographically verified here)
-   */
-  external_anchors_present: number;
-  /**
-   * Highest level of verification achieved. A structurally valid batch inclusion reports [`VerificationLevel::MerkleConsistent`], not an authenticated batching level.
-   */
-  level: VerificationLevel;
-  /**
-   * Threshold required by the home network
-   */
+  existed_no_later_than: U64;
+  log_leaf_index?: U64 | null;
+  log_tree_size?: U64 | null;
+  receipt: ReceiptVerification;
+}
+/**
+ * Signature counts and time bounds over only the counted signatures.
+ */
+export interface ReceiptVerification {
   required_signatures: number;
-  /**
-   * Number of valid signatures on the threshold-signed attestation
-   */
+  signed_at_earliest: U64;
+  signed_at_latest: U64;
   verified_signatures: number;
 }
-/**
- * Configuration for verifying a [`ProofBundle`] offline.
- */
-export interface ProofVerificationConfig {
-  /**
-   * The home network's configuration (used to verify the threshold signature)
-   */
-  network: NetworkVerificationConfig;
-  /**
-   * Peer network configurations (used to verify cross-anchors). Cross-anchors from networks not present here are reported as unverified.
-   */
-  peers: NetworkVerificationConfig[];
+export interface Retirement {
+  effective_at: U64;
+  final_checkpoint?: LogCheckpointRef | null;
+  reason: TransitionReason;
 }
 /**
- * Request to timestamp a hash.
+ * Gateway request to a witness for a receipt signature.
  */
-export interface TimestampRequest {
-  /**
-   * SHA-256 hash to timestamp (hex encoded)
-   */
-  hash: string;
+export interface SignRequest {
+  attestation: Attestation;
 }
 /**
- * Response from successful timestamp request
+ * Witness response to a receipt or checkpoint signing request.
  */
-export interface TimestampResponse {
-  attestation: SignedAttestation;
-  status?: string;
+export interface SignResponse {
+  signature: string;
+  signed_at: U64;
+  witness_id: string;
 }
-/**
- * Request to verify an attestation
- */
 export interface VerifyRequest {
   attestation: SignedAttestation;
 }
-/**
- * Response from verification
- */
 export interface VerifyResponse {
   message: string;
   required_signatures: number;
+  signed_at_latest?: U64 | null;
   valid: boolean;
   verified_signatures: number;
 }

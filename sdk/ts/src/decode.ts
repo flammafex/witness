@@ -1,31 +1,17 @@
-// §3.5 discriminating decoder for `AttestationSignatures`.
-//
-// The union is discriminated by key presence (matching `witness-core`'s
-// explicit decoder in `signature_scheme.rs`):
-//
-// - a `signatures` array ⇒ Ed25519 MultiSig
-// - legacy aggregate keys (`signature`/`signers`), partial shapes, or neither
-//   ⇒ `DecodeError`
-//
-// This is stricter than implicit JSON-schema union coercion and is the same
-// rule the WASM verifier enforces when deserializing a `SignedAttestation`.
-//
-// Hex handling follows spec §3.4: decoders accept mixed-case hex and reject
-// odd-length strings and non-hexadecimal characters (matching `hex::decode`);
-// all emitters produce lowercase.
+// Protocol v2 signature-list and hex decoding. Verification is done in WASM.
 
 import { DecodeError } from './errors.js';
-import { parseWitnessJson } from './json.js';
+import { parseWitnessJson, toBigIntU64 } from './json.js';
+import type { U64 } from './types.generated.js';
 
 /** A single decoded multi-sig entry (signature as raw bytes). */
 export interface DecodedWitnessSignature {
   witness_id: string;
+  signed_at: U64;
   signature: Uint8Array;
 }
 
-/** The discriminated result of decoding an `AttestationSignatures` payload. */
-export type DecodedAttestationSignatures =
-  | { kind: 'multisig'; signatures: DecodedWitnessSignature[] };
+export type DecodedAttestationSignatures = DecodedWitnessSignature[];
 
 function hexVal(c: number): number {
   if (c >= 0x30 && c <= 0x39) return c - 0x30; // 0-9
@@ -69,28 +55,26 @@ function decodeWitnessSignature(v: unknown): DecodedWitnessSignature {
   if (typeof v.witness_id !== 'string' || typeof v.signature !== 'string') {
     throw new DecodeError('ambiguous or malformed attestation signatures');
   }
-  return { witness_id: v.witness_id, signature: decodeHex(v.signature) };
+  if (typeof v.signed_at !== 'number' && typeof v.signed_at !== 'bigint') {
+    throw new DecodeError('missing or malformed signed_at');
+  }
+  try {
+    toBigIntU64(v.signed_at, 'signed_at');
+  } catch {
+    throw new DecodeError('malformed signed_at');
+  }
+  return { witness_id: v.witness_id, signed_at: v.signed_at, signature: decodeHex(v.signature) };
 }
 
 /**
- * Decode an `AttestationSignatures` JSON payload per spec §3.5.
+ * Decode a protocol v2 flat signature list from JSON.
  *
  * Throws `DecodeError` for ambiguous, partial, or malformed payloads.
  */
 export function decodeAttestationSignatures(json: string): DecodedAttestationSignatures {
   const obj = parseWitnessJson<unknown>(json);
-  if (!isRecord(obj)) {
-    throw new DecodeError('ambiguous or malformed attestation signatures');
+  if (!Array.isArray(obj)) {
+    throw new DecodeError('expected an array of witness signatures');
   }
-
-  const hasSignatures = 'signatures' in obj;
-  if (hasSignatures && !('signature' in obj) && !('signers' in obj)) {
-    if (!Array.isArray(obj.signatures)) {
-      throw new DecodeError('ambiguous or malformed attestation signatures');
-    }
-    return { kind: 'multisig', signatures: obj.signatures.map(decodeWitnessSignature) };
-  }
-
-  // Ambiguous (both shapes' keys), partial, or neither shape.
-  throw new DecodeError('ambiguous or malformed attestation signatures');
+  return obj.map(decodeWitnessSignature);
 }

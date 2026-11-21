@@ -3,9 +3,12 @@
 
 use anyhow::{Context, Result};
 use clap::Args;
-use witness_client::{verify_consistency, verify_sth, NetworkVerificationConfig, WitnessClient};
+use witness_client::{verify_consistency_with, verify_sth, WitnessClient};
 
-use super::VerificationTrust;
+use super::{
+    verification_config::{checkpoint_config, ResolvedHistory},
+    HistorySource, VerificationTrust,
+};
 
 #[derive(Args)]
 pub struct LogVerification {
@@ -15,20 +18,36 @@ pub struct LogVerification {
 
     #[command(flatten)]
     trust: VerificationTrust,
+
+    #[command(flatten)]
+    history: HistorySource,
 }
 
 impl LogVerification {
-    async fn config(
+    async fn history(
         &self,
         gateway: &str,
         output: &str,
-    ) -> Result<Option<NetworkVerificationConfig>> {
+        epochs: &[u64],
+    ) -> Result<Option<ResolvedHistory>> {
         if self.verify {
-            Ok(Some(self.trust.load(gateway, output).await?))
+            let pin = self.trust.load(gateway, output).await?;
+            Ok(Some(
+                self.history.resolve(gateway, &pin, epochs, output).await?,
+            ))
         } else {
             Ok(None)
         }
     }
+}
+
+fn print_json(value: &impl serde::Serialize, history: Option<&ResolvedHistory>) -> Result<()> {
+    let mut report = serde_json::to_value(value)?;
+    if let Some(history) = history {
+        report["key_history"] = history.status().into();
+    }
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
 }
 
 /// Fetch and display the gateway's latest STH.  When `--verify` is set, also
@@ -37,8 +56,11 @@ pub async fn sth(gateway: &str, output: &str, verification: &LogVerification) ->
     let client = WitnessClient::new(gateway)?;
     let sth = client.sth().await?;
 
-    if let Some(config) = verification.config(gateway, output).await? {
-        let count = verify_sth(&sth, &config).context("STH signature verification failed")?;
+    let epoch = sth.tree_head.key_epoch;
+    let history = verification.history(gateway, output, &[epoch]).await?;
+    if let Some(history) = &history {
+        let config = checkpoint_config(&history.history, epoch)?;
+        let count = verify_sth(&sth, config).context("STH signature verification failed")?;
         eprintln!(
             "STH verified: {} of {} signatures valid (threshold: {})",
             count,
@@ -48,11 +70,12 @@ pub async fn sth(gateway: &str, output: &str, verification: &LogVerification) ->
     }
 
     match output {
-        "json" => println!("{}", serde_json::to_string_pretty(&sth)?),
+        "json" => print_json(&sth, history.as_ref())?,
         _ => {
             println!("Tree size:    {}", sth.tree_head.tree_size);
             println!("Timestamp:    {}", sth.tree_head.timestamp);
             println!("Network:      {}", sth.tree_head.network_id);
+            println!("Key epoch:    {epoch}");
             println!("Root hash:    {}", hex::encode(sth.tree_head.root_hash));
         }
     }
@@ -70,7 +93,14 @@ pub async fn consistency(
     let client = WitnessClient::new(gateway)?;
     let proof = client.consistency(first, second).await?;
 
-    if let Some(config) = verification.config(gateway, output).await? {
+    let (old_epoch, new_epoch) = (
+        proof.old_sth.tree_head.key_epoch,
+        proof.new_sth.tree_head.key_epoch,
+    );
+    let history = verification
+        .history(gateway, output, &[old_epoch, new_epoch])
+        .await?;
+    if let Some(history) = &history {
         let actual = (proof.old_sth.tree_size(), proof.new_sth.tree_size());
         anyhow::ensure!(
             actual == (first, second),
@@ -78,7 +108,12 @@ pub async fn consistency(
             actual.0,
             actual.1
         );
-        verify_consistency(&proof, &config).context("Consistency proof verification failed")?;
+        verify_consistency_with(
+            &proof,
+            checkpoint_config(&history.history, old_epoch)?,
+            checkpoint_config(&history.history, new_epoch)?,
+        )
+        .context("Consistency proof verification failed")?;
         eprintln!(
             "Consistency proof verified: tree[{}] is a prefix of tree[{}]",
             first, second
@@ -86,7 +121,7 @@ pub async fn consistency(
     }
 
     match output {
-        "json" => println!("{}", serde_json::to_string_pretty(&proof)?),
+        "json" => print_json(&proof, history.as_ref())?,
         _ => {
             println!("Old tree size: {}", proof.old_sth.tree_head.tree_size);
             println!("New tree size: {}", proof.new_sth.tree_head.tree_size);

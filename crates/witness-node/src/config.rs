@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use witness_core::SignatureScheme;
 use zeroize::Zeroize;
 
@@ -30,7 +30,13 @@ pub struct WitnessNodeConfig {
     /// Network ID this witness belongs to
     pub network_id: String,
 
-    /// Bearer token required for /v1/sign requests
+    /// Key epoch this witness signs under
+    pub key_epoch: u64,
+
+    /// Durable checkpoint state, relative to the node config file if not absolute
+    pub checkpoint_state_path: PathBuf,
+
+    /// Bearer token required for signing and checkpoint state requests
     #[serde(skip_serializing)]
     pub signing_auth_token: String,
 
@@ -41,6 +47,14 @@ pub struct WitnessNodeConfig {
     /// Maximum clock skew allowed (seconds)
     #[serde(default = "default_max_clock_skew")]
     pub max_clock_skew: u64,
+
+    /// Refuse to sign unless the Linux kernel reports a synchronized clock
+    #[serde(default)]
+    pub require_clock_sync: bool,
+
+    /// Time to refuse signing after detecting a wall-clock step (seconds)
+    #[serde(default = "default_clock_recovery_secs")]
+    pub clock_recovery_secs: u64,
 }
 
 impl Drop for WitnessNodeConfig {
@@ -65,12 +79,16 @@ fn default_max_clock_skew() -> u64 {
     300 // 5 minutes
 }
 
+fn default_clock_recovery_secs() -> u64 {
+    60
+}
+
 impl WitnessNodeConfig {
     pub fn load(path: &Path) -> Result<Self> {
         let content = fs::read_to_string(path)
             .with_context(|| format!("Failed to read config file: {:?}", path))?;
 
-        let config: WitnessNodeConfig =
+        let mut config: WitnessNodeConfig =
             serde_json::from_str(&content).with_context(|| "Failed to parse config JSON")?;
 
         // Validate private key. SignatureScheme is parsed by witness-core and
@@ -85,6 +103,19 @@ impl WitnessNodeConfig {
 
         if config.host.trim().is_empty() {
             anyhow::bail!("host must be set and non-empty");
+        }
+
+        if config.require_clock_sync && !cfg!(target_os = "linux") {
+            anyhow::bail!("require_clock_sync is only supported on Linux");
+        }
+        if config.checkpoint_state_path.file_name().is_none() {
+            anyhow::bail!("checkpoint_state_path must name a file");
+        }
+        if config.checkpoint_state_path.is_relative() {
+            config.checkpoint_state_path = path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(&config.checkpoint_state_path);
         }
 
         Ok(config)
@@ -118,51 +149,50 @@ impl WitnessNodeConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{write_private, TestDir};
 
-    static CONFIG_TEST_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-    fn write_config(signature_scheme: Option<&str>) -> std::path::PathBuf {
+    fn node_json(signature_scheme: Option<&str>) -> serde_json::Value {
         let mut value = serde_json::json!({
             "id": "witness-1",
             "private_key": hex::encode([7u8; 32]),
             "network_id": "test-net",
+            "key_epoch": 1,
+            "checkpoint_state_path": "checkpoint.json",
             "signing_auth_token": "test-token"
         });
         if let Some(signature_scheme) = signature_scheme {
             value["signature_scheme"] = serde_json::Value::String(signature_scheme.into());
         }
 
-        // Parallel tests in this process share a pid and the system clock can
-        // tick coarsely, so a counter guarantees a unique temp path.
-        let counter = CONFIG_TEST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "witness-node-config-{}-{}-{}.json",
-            std::process::id(),
-            counter,
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::write(&path, value.to_string()).unwrap();
-        path
+        value
+    }
+
+    fn load_config(value: serde_json::Value, dir: &TestDir) -> Result<WitnessNodeConfig> {
+        let path = dir.path().join("node.json");
+        write_private(&path, value.to_string().as_bytes());
+        WitnessNodeConfig::load(&path)
     }
 
     #[test]
-    fn missing_signature_scheme_defaults_to_ed25519() {
-        let path = write_config(None);
-        let config = WitnessNodeConfig::load(&path).unwrap();
-        std::fs::remove_file(path).unwrap();
+    fn defaults_and_checkpoint_path_resolved_against_config_directory() {
+        let dir = TestDir::new();
+        let config = load_config(node_json(None), &dir).unwrap();
 
         assert_eq!(config.signature_scheme, SignatureScheme::Ed25519);
         assert_ne!(config.public_key(), "invalid");
+        assert_eq!(config.key_epoch, 1);
+        assert_eq!(
+            config.checkpoint_state_path,
+            dir.path().join("checkpoint.json")
+        );
+        assert_eq!(config.max_clock_skew, 300);
+        assert_eq!(config.clock_recovery_secs, 60);
+        assert!(!config.require_clock_sync);
     }
 
     #[test]
     fn explicit_ed25519_configuration_loads() {
-        let path = write_config(Some("ed25519"));
-        let config = WitnessNodeConfig::load(&path).unwrap();
-        std::fs::remove_file(path).unwrap();
+        let config = load_config(node_json(Some("ed25519")), &TestDir::new()).unwrap();
 
         assert_eq!(config.signature_scheme, SignatureScheme::Ed25519);
         assert_ne!(config.public_key(), "invalid");
@@ -170,10 +200,25 @@ mod tests {
 
     #[test]
     fn explicit_bls_configuration_is_rejected() {
-        let path = write_config(Some("bls"));
-        let result = WitnessNodeConfig::load(&path);
-        std::fs::remove_file(path).unwrap();
-
+        let result = load_config(node_json(Some("bls")), &TestDir::new());
         assert!(result.is_err(), "legacy BLS configuration must be rejected");
+    }
+
+    #[test]
+    fn protocol_v2_config_fields_are_required() {
+        for key in ["key_epoch", "checkpoint_state_path"] {
+            let mut json = node_json(None);
+            json.as_object_mut().unwrap().remove(key);
+            assert!(load_config(json, &TestDir::new()).is_err());
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn kernel_sync_requirement_is_rejected_off_linux() {
+        let mut json = node_json(None);
+        json["require_clock_sync"] = true.into();
+        let error = load_config(json, &TestDir::new()).unwrap_err();
+        assert!(error.to_string().contains("only supported on Linux"));
     }
 }

@@ -1,72 +1,36 @@
-// Local verification — the default, trust-minimizing path (§6.3).
-//
-// `WitnessVerifier` pins a caller-supplied `NetworkVerificationConfig` (and optional peer
-// configs for cross-anchor / Federated verification) and delegates every
-// cryptographic check to the WASM-compiled `witness-core` module — the single
-// trust root (spec §4.3, Path A). No crypto is hand-ported to JS.
-//
-// The WASM module is loaded lazily and cached. Use `WitnessVerifier.create`
-// or `WitnessVerifier.fetch` (both async) to guarantee it is ready before
-// calling the synchronous `verify*` methods.
-
+// Protocol v2 local verification. All cryptographic checks use witness-core.
 import { VerificationError, type VerificationFailureReason } from '../errors.js';
 import { toHex } from '../decode.js';
 import type {
-  LogConsistencyProof,
-  LogInclusionProofResponse,
-  NetworkVerificationConfig,
-  ProofBundle,
-  ProofBundleVerification,
-  SignedAttestation,
-  SignedTreeHead,
+  Attestation, KeyHistory, LogConsistencyProof, LogInclusionProof, NetworkVerificationConfig,
+  ProofBundle, ProofBundleVerification, ReceiptVerification, SignedAttestation, SignedTreeHead, U64,
 } from '../types.generated.js';
 import type { WitnessClient } from '../client.js';
 import { stringifyWitnessJson, toBigIntU64 } from '../json.js';
-import { getLoadedModule, loadWitnessCore, type WitnessCoreModule } from '../wasm/loader.js';
+import {
+  getLoadedModule, loadWitnessCore, type VerifiedKeyHistory, type WasmResult,
+} from '../wasm/loader.js';
 
 export { decodeAttestationSignatures, decodeHex } from '../decode.js';
 export type { DecodedAttestationSignatures } from '../decode.js';
+export type { VerifiedKeyHistory } from '../wasm/loader.js';
 
-function getCore(): WitnessCoreModule {
-  const core = getLoadedModule();
-  if (!core) {
-    throw new VerificationError(
-      'bad-signature',
-      'WASM verifier not loaded; await loadWitnessCore() or WitnessVerifier.create() first',
-    );
+function core() {
+  const module = getLoadedModule();
+  if (!module) throw new Error('Await loadWitnessCore() or WitnessVerifier.create() before verifying');
+  return module;
+}
+
+function unwrap<T>(result: WasmResult<T>): T {
+  if ('err' in result) {
+    throw new VerificationError(result.err.reason as VerificationFailureReason, result.err.message);
   }
-  return core;
-}
-
-function throwErr(result: { err: { reason: string; message: string } }): never {
-  throw new VerificationError(
-    result.err.reason as VerificationFailureReason,
-    result.err.message,
-  );
-}
-
-function verifySignedAttestation(signed: SignedAttestation, config: NetworkVerificationConfig): number {
-  const result = getCore().verifySignedAttestation(
-    stringifyWitnessJson(signed),
-    stringifyWitnessJson(config),
-  );
-  if ('err' in result) throwErr(result);
   return result.ok;
 }
 
-/**
- * Bind an attestation to an expected SHA-256 digest, then verify its signatures.
- *
- * `expectedHash` is 32 bytes or 64 hexadecimal characters (mixed case accepted).
- * A different digest throws `VerificationError` with reason `hash-mismatch`
- * before any signature verification. Returns the number of valid signatures.
- * Await `loadWitnessCore()` or `WitnessVerifier.create()` before calling.
- */
-export function verifyForHash(
-  signed: SignedAttestation,
-  expectedHash: Uint8Array | string,
-  config: NetworkVerificationConfig,
-): number {
+const json = stringifyWitnessJson;
+
+function checkHash(signed: SignedAttestation, expectedHash: Uint8Array | string): void {
   const expectedHex = typeof expectedHash === 'string' ? expectedHash : toHex(expectedHash);
   if (expectedHex.length !== 64 || /[^0-9a-f]/i.test(expectedHex)) {
     throw new TypeError('expected a 32-byte hash or a 64-character hexadecimal hash');
@@ -75,157 +39,103 @@ export function verifyForHash(
   if (typeof signedHash !== 'string' || signedHash.toLowerCase() !== expectedHex.toLowerCase()) {
     throw new VerificationError('hash-mismatch', 'signed attestation does not match the expected hash');
   }
-  return verifySignedAttestation(signed, config);
 }
 
-/**
- * Local verifier pinned to a caller-supplied trust anchor.
- *
- * The gateway's answer is never trusted for the verdict: every `verify*`
- * method runs client-side against `witness-core` semantics via WASM.
- */
+/** Bind the expected digest before verifying a receipt against a single pinned epoch. */
+export function verifyForHash(
+  signed: SignedAttestation,
+  expectedHash: Uint8Array | string,
+  pin: NetworkVerificationConfig,
+): ReceiptVerification {
+  checkHash(signed, expectedHash);
+  return unwrap(core().verifySignedAttestation(json(signed), json(pin)));
+}
+
+/** Authenticate the supplied key history against an independently pinned config. */
+export function verifyKeyHistory(history: KeyHistory, pin: NetworkVerificationConfig): VerifiedKeyHistory {
+  return unwrap(core().verifyKeyHistory(json(history), json(pin)));
+}
+
+/** Verify the receipt and all supplied inclusion evidence against a pinned key history. */
+export function verifyProofBundle(
+  bundle: ProofBundle,
+  history: KeyHistory,
+  pin: NetworkVerificationConfig,
+): ProofBundleVerification {
+  return unwrap(core().verifyProofBundle(json(bundle), json(history), json(pin)));
+}
+
+/** Local verifier using a caller-supplied pin and optionally a key history. */
 export class WitnessVerifier {
-  private readonly network: NetworkVerificationConfig;
-  private readonly peers: NetworkVerificationConfig[];
+  constructor(
+    private readonly network: NetworkVerificationConfig,
+    private readonly history?: KeyHistory,
+  ) {}
 
-  /** Pinned trust anchor. Peers required for cross-anchor (Federated) verification. */
-  constructor(network: NetworkVerificationConfig, peers: NetworkVerificationConfig[] = []) {
-    this.network = network;
-    this.peers = peers;
-  }
-
-  /**
-   * Async constructor: loads the WASM module and returns a ready verifier.
-   */
-  static async create(
-    network: NetworkVerificationConfig,
-    peers: NetworkVerificationConfig[] = [],
-  ): Promise<WitnessVerifier> {
+  static async create(network: NetworkVerificationConfig, history?: KeyHistory): Promise<WitnessVerifier> {
     await loadWitnessCore();
-    return new WitnessVerifier(network, peers);
+    if (history) verifyKeyHistory(history, network);
+    return new WitnessVerifier(network, history);
   }
 
-  /**
-   * Explicit trust-the-gateway convenience: fetches the home network config
-   * (and each cross-anchor peer's config), then loads the WASM module.
-   * Prefer `create()` with an independently pinned config.
-   */
+  /** Explicitly trust the gateway's current config. Prefer an independent pin. */
   static async fetch(client: WitnessClient): Promise<WitnessVerifier> {
-    const network = await client.network();
-    const peers: NetworkVerificationConfig[] = [];
-    for (const peer of network.federation?.peer_networks ?? []) {
-      try {
-        peers.push(await client.networkFrom(peer.gateway));
-      } catch {
-        // Unreachable peer configs are skipped; cross-anchors from them will
-        // simply be reported unverified.
-      }
-    }
-    return WitnessVerifier.create(network, peers);
+    return WitnessVerifier.create(await client.network(), await client.keyHistory());
   }
 
-  /** The pinned home-network config. */
   networkConfig(): NetworkVerificationConfig {
     return this.network;
   }
 
-  /** The pinned peer configs (for cross-anchor verification). */
-  peerConfigs(): NetworkVerificationConfig[] {
-    return this.peers;
+  verifyKeyHistory(history: KeyHistory): VerifiedKeyHistory {
+    return verifyKeyHistory(history, this.network);
   }
 
-  /**
-   * Verify a threshold-signed attestation against the pinned network.
-   *
-   * Returns the number of valid signatures. Throws `VerificationError` with a
-   * machine-readable `reason` (sub-threshold, duplicate-signer, unknown-witness,
-   * bad-signature, ambiguous-signature-encoding).
-   */
-  verifyAttestation(signed: SignedAttestation): number {
-    return verifySignedAttestation(signed, this.network);
+  verifyAttestation(signed: SignedAttestation): ReceiptVerification {
+    if (this.history) {
+      return unwrap(core().verifyReceiptWithHistory(json(signed), json(this.history), json(this.network)));
+    }
+    return unwrap(core().verifySignedAttestation(json(signed), json(this.network)));
   }
 
-  /** Bind to the caller's expected digest before verifying against the pinned network. */
-  verifyForHash(signed: SignedAttestation, expectedHash: Uint8Array | string): number {
-    return verifyForHash(signed, expectedHash, this.network);
+  verifyForHash(signed: SignedAttestation, expectedHash: Uint8Array | string): ReceiptVerification {
+    checkHash(signed, expectedHash);
+    return this.verifyAttestation(signed);
   }
 
-  /**
-   * Verify a self-contained `ProofBundle`.
-   *
-   * Returns a `ProofBundleVerification` describing the highest level achieved
-   * (None/Basic/MerkleConsistent/Federated). Throws only if the home network's threshold
-   * signature is invalid; other layers are reported per-layer.
-   */
-  verifyBundle(bundle: ProofBundle): ProofBundleVerification {
-    const result = getCore().verifyProofBundle(
-      stringifyWitnessJson(bundle),
-      stringifyWitnessJson(this.network),
-      stringifyWitnessJson(this.peers),
-    );
-    if ('err' in result) throwErr(result);
-    return result.ok as ProofBundleVerification;
+  verifyBundle(bundle: ProofBundle, history = this.history): ProofBundleVerification {
+    return verifyProofBundle(bundle, history ?? { genesis: this.network, transitions: [] }, this.network);
   }
 
-  /**
-   * Verify a signed tree head against the pinned network.
-   *
-   * Returns the number of valid signatures. Throws `VerificationError` on
-   * failure.
-   */
+  private checkpointConfig(epoch: U64, history?: VerifiedKeyHistory): NetworkVerificationConfig {
+    if (!history) return this.network;
+    const target = toBigIntU64(epoch, 'key_epoch');
+    const match = history.epochs.find(({ config }) => toBigIntU64(config.key_epoch) === target);
+    if (!match) throw new VerificationError('wrong-epoch', `unknown key epoch ${target}`);
+    if (match.retirement?.reason === 'compromise') {
+      throw new VerificationError('epoch-compromised', `checkpoint epoch ${target} was compromised`);
+    }
+    return match.config;
+  }
+
   verifySth(sth: SignedTreeHead): number {
-    const result = getCore().verifySignedTreeHead(
-      stringifyWitnessJson(sth),
-      stringifyWitnessJson(this.network),
-    );
-    if ('err' in result) throwErr(result);
-    return result.ok;
+    const history = this.history && this.verifyKeyHistory(this.history);
+    const config = this.checkpointConfig(sth.tree_head.key_epoch, history);
+    return unwrap(core().verifySignedTreeHead(json(sth), json(config)));
   }
 
-  /**
-   * Verify a log consistency proof between two signed tree heads.
-   *
-   * Both STHs are verified individually, then RFC 9162 consistency is applied.
-   * Throws `VerificationError` on failure.
-   */
   verifyConsistency(proof: LogConsistencyProof): void {
-    const result = getCore().verifyLogConsistency(
-      stringifyWitnessJson(proof),
-      stringifyWitnessJson(this.network),
-    );
-    if ('err' in result) throwErr(result);
+    const history = this.history && this.verifyKeyHistory(this.history);
+    const old = this.checkpointConfig(proof.old_sth.tree_head.key_epoch, history);
+    const current = this.checkpointConfig(proof.new_sth.tree_head.key_epoch, history);
+    unwrap(core().verifyLogConsistency(json(proof), json(old), json(current)));
   }
 
-  /**
-   * Verify an RFC 9162 inclusion proof against the STH carried in the response.
-   *
-   * The STH is verified first, then the audit path is checked against the STH's
-   * root. `leafHex` is the 32-byte attestation hash (mixed-case hex accepted via
-   * the WASM verifier) being proven — required, since
-   * `LogInclusionProofResponse` does not carry the leaf. The proof's
-   * `tree_size` must match the STH's `tree_size` (position-awareness, §3.6).
-   * Throws `VerificationError` on failure.
-   */
-  verifyLogInclusion(proof: LogInclusionProofResponse, leafHex: string): void {
-    const proofTreeSize = toBigIntU64(proof.tree_size, 'proof.tree_size');
-    const sthTreeSize = toBigIntU64(proof.sth.tree_head.tree_size, 'sth.tree_head.tree_size');
-    this.verifySth(proof.sth);
-    if (proofTreeSize !== sthTreeSize) {
-      throw new VerificationError(
-        'index-size-mismatch',
-        `proof tree_size ${proofTreeSize} does not match STH tree_size ${sthTreeSize}`,
-      );
-    }
-    const result = getCore().verifyInclusionPathOnly(
-      leafHex,
-      proof.leaf_index,
-      proof.tree_size,
-      stringifyWitnessJson(proof.audit_path),
-      proof.sth.tree_head.root_hash,
-    );
-    if ('err' in result) throwErr(result);
-    if (!result.ok) {
-      throw new VerificationError('bad-signature', 'inclusion proof failed');
-    }
+  /** Authenticate inclusion of the full receipt record; does not verify receipt signatures. */
+  verifyLogInclusion(proof: LogInclusionProof, receipt: Attestation | SignedAttestation): void {
+    const history = this.history && this.verifyKeyHistory(this.history);
+    const config = this.checkpointConfig(proof.sth.tree_head.key_epoch, history);
+    const attestation = 'attestation' in receipt ? receipt.attestation : receipt;
+    unwrap(core().verifyLogInclusion(json(proof), json(attestation), json(config)));
   }
 }

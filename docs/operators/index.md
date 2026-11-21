@@ -3,19 +3,17 @@
 Witness is pre-1.0, unaudited software. A deployment is experimental until
 the operator has reviewed the code, configuration, and operational controls
 against its own threat model. Witness is not Byzantine-fault-tolerant and does
-not implement consensus. The configured m-of-N co-signature provides the
-guarantees of the signer set and required signer count; it does not make the
-operators or signers mutually trustworthy.
+not implement consensus. A majority threshold is meaningful only when the
+signers' keys, hosts, clocks, and administrators can fail independently.
 
 This section is for operators of gateways and signing servers:
 
 - [Run a signing server](run-a-witness.md) — operate one signing node.
 - [Run a gateway](run-a-gateway.md) — operate the public API and aggregator.
-- [Federation setup](federation-setup.md) — historical; removed in v0.9.
 - [Key management](key-management.md) — protect signing keys and bearer
   credentials.
 - [Monitoring](monitoring.md) — health, metrics, logs, and incidents.
-- [Backups](backups.md) — SQLite persistence and restore preparation.
+- [Backups](backups.md) — SQLite, signer checkpoint state, and key history.
 - [Upgrades](upgrades.md) — reviewed, forward-only upgrades.
 - [Abuse and rate limiting](abuse-and-rate-limiting.md) — IP, global, and
   deployment-level admission controls.
@@ -23,15 +21,15 @@ This section is for operators of gateways and signing servers:
   consideration, not a protocol guarantee.
 
 Security decisions and limitations are documented separately in the
-[security overview](../security/index.md), [threat model](../security/threat-model.md),
+[security overview](../security/index.md), [threat model](../threat-model.md),
 and [privacy properties](../security/privacy-properties.md).
 
 ## Deployment boundary
 
 The gateway speaks plain HTTP and does not terminate TLS itself. Put it behind
 a correctly configured TLS-terminating reverse proxy or load balancer for
-production traffic. Witness signing endpoints should be reachable only from
-trusted gateways or private networks and must use high-entropy bearer tokens.
+production traffic. Restrict signer signing and checkpoint-state routes to
+trusted gateways and use high-entropy bearer tokens.
 
 Keep `network.json`, private signing keys, bearer tokens, API keys, database
 files, and backups access-controlled. Do not put secrets in source control,

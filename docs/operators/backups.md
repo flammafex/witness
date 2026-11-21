@@ -1,6 +1,6 @@
 # Backups
 
-The gateway stores attestations, batches, and anchor proofs in a SQLite
+The gateway stores jobs, receipts, batches, and checkpoints in a SQLite
 database. Use persistent local disk, not `/tmp` or a network filesystem. SQLite
 is configured for WAL mode, `synchronous=NORMAL`, and up to five connections.
 
@@ -12,11 +12,10 @@ Use SQLite's backup facility so WAL state is handled consistently:
 sqlite3 /var/lib/witness/gateway.db ".backup '/backups/gateway-YYYYMMDD-HHMMSS.db'"
 ```
 
-Back up the reviewed binary/version, database, and deployment configuration as
-an associated set. Configuration backups may contain witness and federation
-bearer tokens, external credentials, or private keys; access-control them as
-secrets. Retain backups according to the value of the records and test a
-restore rather than assuming that a copied file is usable.
+Back up the binary version, gateway database, network config, and signed key
+history as a set. Back up each signer's config and latest checkpoint state
+separately; never copy state between signers. Protect backups containing
+keys or bearer tokens, and test restoration.
 
 ## Restore
 
@@ -24,6 +23,10 @@ Stop the gateway before replacing its database. Restore a known-compatible
 backup, ensure the service identity owns the database directory, and start the
 reviewed binary. The gateway runs embedded migrations at startup. Migrations
 are forward-only, so a downgrade requires a compatible pre-upgrade backup.
+For v0.10, follow the [migration guide](../migration-0.10.md) and start
+with a fresh protocol v2 database. Never restart a signer on stale
+checkpoint state or silently start it with an empty file after state loss;
+review the last known checkpoint before resuming service.
 
 ## What a backup does not prove
 

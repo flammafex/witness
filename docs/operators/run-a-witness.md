@@ -35,17 +35,26 @@ these operational fields:
   "host": "127.0.0.1",
   "port": 3000,
   "network_id": "my-network",
+  "key_epoch": 1,
+  "checkpoint_state_path": "/var/lib/witness/checkpoint.json",
   "signing_auth_token": "<high-entropy-secret>",
-  "max_clock_skew": 300
+  "max_clock_skew": 300,
+  "require_clock_sync": false,
+  "clock_recovery_secs": 60
 }
 ```
 
-`private_key` is a 32-byte Ed25519 seed. `signing_auth_token` is required and
-must be non-empty. Legacy BLS configurations are unsupported and rejected.
-`max_clock_skew` defaults to 300 seconds. A
-`previous_signing_auth_token` may be present during the implementation's
-token-rotation transition; this is credential overlap, not a general revoke
-mechanism.
+`private_key` is a 32-byte Ed25519 seed. `signing_auth_token` is required
+and must be non-empty. `previous_signing_auth_token` allows temporary overlap
+while rotating that token. The `network_id` and `key_epoch` must match the
+gateway's config. Set `max_clock_skew` (default 300 seconds) no higher
+than the network's `time_policy.max_skew_secs`.
+
+`checkpoint_state_path` is required. A relative path is resolved next to
+the config. Create its parent directory, writable by the service account,
+on persistent storage. Run one process per signing identity and state file.
+Keep the state across restarts and key changes; without it the signer
+cannot check new checkpoints against the previous tree.
 
 The node validates the key and token at startup. Keep the configuration file
 access-controlled: the private key and bearer tokens are operational secrets,
@@ -69,22 +78,25 @@ target/release/witness-node \
   --port 3000
 ```
 
-The node speaks plain HTTP and defaults to loopback. Do not expose `/v1/sign`
-to the public internet. Put the node on a trusted/private path accessible to
-the configured gateway, or apply an equivalent network boundary. The gateway
-must send the matching bearer token.
+The node speaks plain HTTP and defaults to loopback. Restrict `/v1/sign`,
+`/v1/checkpoint`, and `/v1/checkpoint/state` to trusted gateways. The
+gateway must send the matching bearer token.
 
 ## Endpoints and checks
 
-- `GET /health` is a liveness probe.
+- `GET /health` reports `clock: "ok"` or `"unhealthy"`; an unhealthy
+  clock returns `503` and the signer refuses signing requests.
 - `GET /v1/info` reports the node ID, public key, and network ID.
-- `POST /v1/sign` requires `Authorization: Bearer <signing_auth_token>`.
+- `POST /v1/sign` signs a receipt. `POST /v1/checkpoint` signs a valid
+  log checkpoint. `GET /v1/checkpoint/state` reads the stored checkpoint.
+  All three require `Authorization: Bearer <signing_auth_token>`.
 
-Authentication is checked before the node's defense-in-depth limit of 60 sign
-requests per IP per minute. A signing request is rejected when its timestamp
-exceeds `max_clock_skew` or its attestation network ID differs from the node's
-configured `network_id`.
+Both signing routes share a 60 requests/minute/IP limit, applied after
+authentication. They reject requests outside `max_clock_skew` or for a
+different network or epoch.
 
-Keep clocks synchronized across gateways and witnesses. A valid response from
-`/health` proves liveness only; it does not prove that a witness is honest or
-that a threshold can be met.
+After detecting a wall-clock jump the signer pauses for
+`clock_recovery_secs` (default 60). On Linux you can set
+`require_clock_sync: true` to also refuse while the kernel clock is
+unsynchronized; this setting is rejected on other platforms. Use independent
+time sources: a healthy clock probe cannot detect a consistently wrong source.

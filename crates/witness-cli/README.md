@@ -21,21 +21,40 @@ witness verify-proof --bundle bundle.json --network-config pinned-network.json
 witness verify-proof --hash "$SHA256" --network-config pinned-network.json --require-log-inclusion
 ```
 
-An invalid supplied batch path or cross-anchor makes the bundle invalid. A
-matching batch path alone does not prove publication. `--require-log-inclusion`
-contacts the gateway and requires an authenticated inclusion proof for the
-receipt hash under its latest returned signed tree head; the command fails if
-that proof is missing or invalid. This check does not establish freshness or
-consistency with a prior tree head. Without a pinned config, `--online`
-explicitly uses the gateway's verification config. JSON output reports
-`log_inclusion_verified` and `tree_size`; a check not attempted or a size not
-available is represented by `null`.
+A bundle's inclusion proof, if present, is verified locally and commits to the
+entire receipt record, not just the hash. `--require-log-inclusion` requires such
+evidence; if absent, the CLI fetches a proof at the gateway's latest checkpoint.
+Inclusion does not establish the checkpoint's freshness or consistency with a
+prior head.
+
+Unless you supply `--key-history FILE`, verification fetches and authenticates
+`/v1/key-history` even when every epoch matches the pin. If the gateway is
+unreachable or returns 404, the CLI may use the pin alone, but only if all
+evidence is from the pinned epoch. Text mode warns that retirement was not
+checked; JSON reports `key_history: "unchecked"` instead of `"verified"`.
+Invalid fetched history is rejected. For offline verification, supply the
+history as a file. After a compromise, re-pin the new config out of band.
+`verify` rejects receipts from epochs known to have been compromised; use
+`verify-proof` with inclusion at the final checkpoint named by the transition
+(the CLI can fetch it if absent).
+
+The text output reports “Existed no later than” using the latest counted signer
+clock, assuming at least one was honest, or the transition's effective time for
+a compromise-anchored receipt. JSON reports Unix seconds under `signed_at_latest`
+and `existed_no_later_than`, plus `key_epoch` and `anchored_by_key_transition`.
+`verify-proof` additionally reports `log_inclusion_verified`, `log_tree_size`
+and `log_leaf_index` on success.
 
 ```sh
 witness log sth --verify --network-config pinned-network.json
 witness log consistency --first 10 --second 20 --verify --network-config pinned-network.json
+witness keys verify --network-config pinned-network.json --key-history history.json
+witness keys digest --network-config pinned-network.json
 ```
 
 For both `log` commands, `--verify` requires `--network-config` or an explicit
-`--trust-gateway`. `attest` and `status` display what the gateway reports; they
-do not verify signatures locally.
+`--trust-gateway`. `keys verify` prints the epochs and current epoch of the
+authenticated history; omit `--key-history` to fetch it from the gateway.
+`keys digest` prints the key-set digest for drafting transitions.
+`attest` and `status` display what the gateway reports; they do not verify
+signatures locally.

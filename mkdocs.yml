@@ -1,5 +1,5 @@
 site_name: 🙌 Witness
-site_description: Content-private, accountless quorum timestamping
+site_description: Self-hosted timestamp receipts signed by a majority of separate signing servers
 site_url: https://witnesses.now
 docs_dir: docs
 
@@ -41,17 +41,16 @@ markdown_extensions:
 nav:
   - Home: index.md
   - Quick start: quick-start.md
+  - Migrating to v0.10: migration-0.10.md
   - Migrating to v0.9: migration-0.9.md
   - Concepts:
       - Overview: concepts/index.md
       - Timestamping: concepts/timestamping.md
       - Signing servers: concepts/witnesses.md
-      - Required signer count: concepts/quorum.md
-      - Co-signatures: concepts/threshold-signatures.md
+      - Threshold (minimum signatures): concepts/quorum.md
+      - Signatures: concepts/threshold-signatures.md
       - Merkle batches: concepts/merkle-batches.md
       - Proof bundles: concepts/proof-bundles.md
-      - External anchoring (historical): concepts/external-anchoring.md
-      - Federation (historical): concepts/federation.md
       - Light clients: concepts/light-clients.md
       - Privacy model: concepts/privacy-model.md
   - Architecture:
@@ -59,11 +58,10 @@ nav:
       - System overview: architecture/system-overview.md
       - Protocol flow: architecture/protocol-flow.md
       - Gateway: architecture/gateway.md
-      - Witness node: architecture/witness-node.md
+      - Signing server: architecture/witness-node.md
       - Workers: architecture/workers.md
       - Storage model: architecture/storage-model.md
-      - Anchoring model: architecture/anchoring-model.md
-      - External anchoring and durable jobs: architecture/external-anchoring-and-durable-jobs.md
+      - Protocol v2: architecture/protocol-v2.md
       - Verification model: architecture/verification-model.md
       - Deployment modes: architecture/deployment-modes.md
   - Verification:
@@ -72,13 +70,11 @@ nav:
       - Offline verification: verification/offline-verification.md
       - Merkle proofs: verification/merkle-proofs.md
       - Receipt signature verification: verification/threshold-signature-verification.md
-      - Anchored batch verification: verification/anchored-batch-verification.md
       - Failure cases: verification/failure-cases.md
   - Operators:
       - Overview: operators/index.md
-      - Run a witness: operators/run-a-witness.md
+      - Run a signing server: operators/run-a-witness.md
       - Run a gateway: operators/run-a-gateway.md
-      - Federation setup: operators/federation-setup.md
       - Key management: operators/key-management.md
       - Monitoring: operators/monitoring.md
       - Backups: operators/backups.md

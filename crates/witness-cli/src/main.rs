@@ -3,7 +3,7 @@ mod commands;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-use commands::{anchors, get, log, timestamp, verify, verify_proof, VerificationTrust};
+use commands::{get, keys, log, timestamp, verify, verify_proof, HistorySource, VerificationTrust};
 
 #[derive(Parser)]
 #[command(name = "witness")]
@@ -25,7 +25,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Create or retrieve the canonical attestation job for a file or hash
+    /// Submit a file or hash for a timestamp receipt (returns the existing job for a known hash)
     Attest {
         /// File path to attest (will compute SHA-256)
         #[arg(short, long, conflicts_with = "hash")]
@@ -65,6 +65,9 @@ enum Commands {
         #[command(flatten)]
         trust: VerificationTrust,
 
+        #[command(flatten)]
+        history: HistorySource,
+
         /// Expected receipt hash (hex encoded SHA-256)
         #[arg(long, conflicts_with = "data")]
         hash: Option<String>,
@@ -81,23 +84,25 @@ enum Commands {
     /// Show gateway configuration
     Config {},
 
-    /// Show external anchor proofs for an attestation
-    Anchors {
-        /// Hash to look up (hex encoded SHA-256)
-        hash: String,
-
-        /// Output format: json or text
-        #[arg(short, long, default_value = "text")]
-        output: String,
+    /// Inspect and authenticate key epochs
+    Keys {
+        #[command(subcommand)]
+        command: keys::KeysCommands,
     },
 
-    /// RFC 9162 Certificate Transparency v2 log operations
+    /// Fetch and check signed log checkpoints and consistency proofs
     Log {
         #[command(subcommand)]
         command: LogCommands,
     },
 
-    /// Verify a signed receipt and any batch path or cross-anchors in its proof bundle
+    /// Verify a signed receipt and any log inclusion proof in its bundle
+    #[command(group(clap::ArgGroup::new("bundle_trust")
+        .required(true)
+        .args(["network_config", "trust_gateway"])))]
+    #[command(group(clap::ArgGroup::new("bundle_source")
+        .required(true)
+        .args(["bundle", "hash"])))]
     VerifyProof {
         /// Path to a proof bundle JSON file (mutually exclusive with --hash)
         #[arg(long, conflicts_with = "hash")]
@@ -107,21 +112,13 @@ enum Commands {
         #[arg(long, conflicts_with = "bundle")]
         hash: Option<String>,
 
-        /// Path to the home network's verification config JSON (offline verification;
-        /// existing operator network.json files are accepted)
-        #[arg(long)]
-        network_config: Option<String>,
+        #[command(flatten)]
+        trust: VerificationTrust,
 
-        /// Path(s) to peer verification config JSON files for cross-anchor verification
-        /// (repeatable; can be combined with --online to fall back to fetching)
-        #[arg(long = "peer-config")]
-        peer_config: Vec<String>,
+        #[command(flatten)]
+        history: HistorySource,
 
-        /// Fetch the home network config and any missing peer configs from gateways
-        #[arg(long)]
-        online: bool,
-
-        /// Require authenticated inclusion under the gateway's latest signed tree head
+        /// Require authenticated inclusion (fetch a proof if missing)
         #[arg(long)]
         require_log_inclusion: bool,
 
@@ -181,6 +178,7 @@ async fn main() -> Result<()> {
         Commands::Verify {
             file,
             trust,
+            history,
             hash,
             data,
             output,
@@ -189,6 +187,7 @@ async fn main() -> Result<()> {
                 &cli.gateway,
                 &file,
                 &trust,
+                &history,
                 hash.as_deref(),
                 data.as_deref(),
                 &output,
@@ -200,8 +199,8 @@ async fn main() -> Result<()> {
             let config = client.public_config().await?;
             println!("{}", serde_json::to_string_pretty(&config)?);
         }
-        Commands::Anchors { hash, output } => {
-            anchors::run(&cli.gateway, &hash, &output).await?;
+        Commands::Keys { command } => {
+            keys::run(&cli.gateway, command).await?;
         }
         Commands::Log { command } => match command {
             LogCommands::Sth {
@@ -222,9 +221,8 @@ async fn main() -> Result<()> {
         Commands::VerifyProof {
             bundle,
             hash,
-            network_config,
-            peer_config,
-            online,
+            trust,
+            history,
             require_log_inclusion,
             output,
         } => {
@@ -232,9 +230,8 @@ async fn main() -> Result<()> {
                 &cli.gateway,
                 bundle,
                 hash,
-                network_config,
-                peer_config,
-                online,
+                &trust,
+                &history,
                 require_log_inclusion,
                 &output,
             )
@@ -255,6 +252,7 @@ mod tests {
         assert!(Cli::try_parse_from(["witness", "status", &"01".repeat(32)]).is_ok());
         assert!(Cli::try_parse_from(["witness", "timestamp", "--hash", &"01".repeat(32)]).is_err());
         assert!(Cli::try_parse_from(["witness", "get", &"01".repeat(32)]).is_err());
+        assert!(Cli::try_parse_from(["witness", "anchors", &"01".repeat(32)]).is_err());
     }
 
     #[test]

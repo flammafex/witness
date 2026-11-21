@@ -18,6 +18,7 @@ const pendingJob = (over: Partial<AttestationJobResponse> = {}): AttestationJobR
     timestamp: 1,
     network_id: 'net',
     sequence: 1,
+    key_epoch: 1,
   },
   status: 'pending',
   attempts: 1,
@@ -30,7 +31,7 @@ const confirmedJob = (attestation = pendingJob().attestation): AttestationJobRes
     status: 'confirmed',
     signed_attestation: {
       attestation: { ...attestation },
-      signatures: { signatures: [] },
+      signatures: [],
     },
   });
 
@@ -107,6 +108,7 @@ describe('WitnessClient', () => {
       ['timestamp', { timestamp: 2 }],
       ['network', { network_id: 'other-net' }],
       ['sequence', { sequence: 9_007_199_254_740_993n }],
+      ['epoch', { key_epoch: 2 }],
     ] as const)('rejects a signed attestation with a different %s', async (_field, changed) => {
       const job = confirmedJob({ ...pendingJob().attestation, sequence: 9_007_199_254_740_992n });
       const signed = job.signed_attestation!;
@@ -209,20 +211,26 @@ describe('WitnessClient', () => {
     await expect(p).rejects.toBeInstanceOf(AbortError);
   });
 
-  it('getAnchors throws NotFoundError on 404', async () => {
+  it('bundle throws NotFoundError on 404', async () => {
     const fetchImpl = mockFetch({
-      [`/v1/anchors/${HASH_HEX}`]: () => new Response('unknown', { status: 404 }),
+      [`/v1/bundle/${HASH_HEX}`]: () => new Response('unknown', { status: 404 }),
     });
     const client = new WitnessClient({ gatewayUrl: 'http://gw', fetch: fetchImpl });
-    await expect(client.getAnchors(HASH_32)).rejects.toBeInstanceOf(NotFoundError);
+    await expect(client.bundle(HASH_32)).rejects.toBeInstanceOf(NotFoundError);
   });
 
-  it('getAnchors returns empty list on 200 []', async () => {
+  it('bundle binds the returned receipt hash', async () => {
+    const bundle = { signed_attestation: confirmedJob().signed_attestation! };
+    let response = bundle;
     const fetchImpl = mockFetch({
-      [`/v1/anchors/${HASH_HEX}`]: () => Response.json([], { status: 200 }),
+      [`/v1/bundle/${HASH_HEX}`]: () => Response.json(response),
     });
     const client = new WitnessClient({ gatewayUrl: 'http://gw', fetch: fetchImpl });
-    await expect(client.getAnchors(HASH_32)).resolves.toEqual([]);
+    await expect(client.bundle(HASH_32)).resolves.toEqual(bundle);
+    response = { signed_attestation: confirmedJob({
+      ...pendingJob().attestation, hash: 'aa'.repeat(32),
+    }).signed_attestation! };
+    await expect(client.bundle(HASH_32)).rejects.toBeInstanceOf(ResponseMismatchError);
   });
 
   it('network fetches from the configured gateway', async () => {
@@ -235,14 +243,13 @@ describe('WitnessClient', () => {
     expect(cfg.id).toBe('net');
   });
 
-  it('networkFrom fetches from an arbitrary gateway', async () => {
+  it('keyHistory fetches unverified key history', async () => {
+    const history = { genesis: { id: 'net', key_epoch: 2, threshold: 1, witnesses: [] }, transitions: [] };
     const fetchImpl = mockFetch({
-      '/v1/network': () =>
-        Response.json({ id: 'peer', threshold: 2, witnesses: [] }, { status: 200 }),
+      '/v1/key-history': () => Response.json(history),
     });
     const client = new WitnessClient({ gatewayUrl: 'http://gw', fetch: fetchImpl });
-    const cfg = await client.networkFrom('http://peer.example');
-    expect(cfg.id).toBe('peer');
+    await expect(client.keyHistory()).resolves.toEqual(history);
   });
 
   it('verifyRemote posts to /v1/verify', async () => {
@@ -251,7 +258,7 @@ describe('WitnessClient', () => {
       '/v1/verify': async (req) => {
         captured = { url: req.url, body: await req.json() };
         return Response.json(
-          { valid: true, verified_signatures: 1, required_signatures: 1, message: 'ok' },
+          { valid: true, verified_signatures: 1, required_signatures: 1, signed_at_latest: 109, message: 'ok' },
           { status: 200 },
         );
       },
@@ -260,6 +267,7 @@ describe('WitnessClient', () => {
     const signed = confirmedJob().signed_attestation!;
     const res = await client.verifyRemote(signed);
     expect(res.valid).toBe(true);
+    expect(res.signed_at_latest).toBe(109);
     expect(captured?.url).toBe('http://gw/v1/verify');
     expect(captured?.body).toEqual({ attestation: signed });
   });

@@ -1,16 +1,12 @@
-//! Deterministic golden-vector generator for the Witness SDK conformance
-//! contract (docs/sdk-enhancement-spec.md §4.1).
+//! Deterministic golden-vector generator for Witness protocol v2.
 //!
 //! Emits checked-in JSON vector files under `sdk/vectors/`. Every value is
-//! derived from fixed seeds / fixed IKM — **no `OsRng`** — so regeneration is
+//! derived from fixed seeds — **no `OsRng`** — so regeneration is
 //! byte-for-byte reproducible. The companion integration test
 //! `crates/witness-core/tests/golden_vectors.rs` reads these files back and
 //! verifies them.
 //!
-//! These vectors are the conformance contract the TypeScript SDK
-//! (`@witness/sdk`, Phase 2) is tested against. Any change to the pinned wire
-//! or crypto parameters in spec §3 requires regenerating them (see
-//! `sdk/vectors/README.md`).
+//! See `docs/architecture/protocol-v2.md` for the wire and crypto parameters.
 //!
 //! Usage:
 //! ```text
@@ -20,15 +16,18 @@
 
 use std::path::{Path, PathBuf};
 
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
 use witness_core::merkle::{consistency_path, inclusion_path, merkle_tree_hash};
 use witness_core::{
-    Attestation, AttestationSignatures, SignedAttestation, TreeHead, WitnessSignature,
+    checkpoint_message, encode_public_key, key_set_digest, key_transition_message, receipt_leaf,
+    receipt_message, sign_checkpoint, sign_key_transition, sign_receipt, Attestation, KeySet,
+    KeyTransition, KeyTransitionBody, LogCheckpointRef, NetworkVerificationConfig, SignedTreeHead,
+    TransitionReason, TreeHead, VerificationWitnessInfo, WitnessSignature,
 };
 
-/// Bump whenever the vector format or the pinned §3 parameters change.
-const VERSION: u64 = 3;
+/// Bump whenever the vector format or the protocol parameters change.
+const VERSION: u64 = 4;
 
 fn main() {
     let out_dir = std::env::args()
@@ -42,6 +41,7 @@ fn main() {
     write(&out_dir, "ed25519.json", ed25519_vectors());
     write(&out_dir, "merkle.json", merkle_vectors());
     write(&out_dir, "sth.json", sth_vectors());
+    write(&out_dir, "key_transition.json", key_transition_vectors());
     write(&out_dir, "wire.json", wire_vectors());
 
     println!("wrote vectors to {}", out_dir.display());
@@ -54,26 +54,7 @@ fn write(dir: &Path, name: &str, value: Value) {
     println!("  {}", path.display());
 }
 
-fn attestation_json(a: &Attestation) -> Value {
-    json!({
-        "hash": hex::encode(a.hash),
-        "timestamp": a.timestamp,
-        "network_id": a.network_id,
-        "sequence": a.sequence,
-    })
-}
-
-fn tree_head_json(th: &TreeHead) -> Value {
-    json!({
-        "network_id": th.network_id,
-        "tree_size": th.tree_size,
-        "timestamp": th.timestamp,
-        "root_hash": hex::encode(th.root_hash),
-    })
-}
-
-/// §4.1.1 — `to_bytes` vectors: fixed attestations including empty, multibyte
-/// (CJK/emoji), and length-prefix-boundary `network_id`s.
+/// Canonical receipt bytes, signing messages, and Merkle leaf inputs.
 fn to_bytes_vectors() -> Value {
     let attestations = vec![
         (
@@ -83,6 +64,7 @@ fn to_bytes_vectors() -> Value {
                 timestamp: 1_700_000_000,
                 network_id: String::new(),
                 sequence: 0,
+                key_epoch: 1,
             },
         ),
         (
@@ -92,6 +74,7 @@ fn to_bytes_vectors() -> Value {
                 timestamp: 1_700_000_001,
                 network_id: "test-network".to_string(),
                 sequence: 1,
+                key_epoch: 1,
             },
         ),
         (
@@ -101,6 +84,7 @@ fn to_bytes_vectors() -> Value {
                 timestamp: 1_700_000_002,
                 network_id: "网络-测试".to_string(),
                 sequence: 2,
+                key_epoch: 256,
             },
         ),
         (
@@ -110,6 +94,7 @@ fn to_bytes_vectors() -> Value {
                 timestamp: 1_700_000_003,
                 network_id: "witness🚀🌍".to_string(),
                 sequence: 3,
+                key_epoch: 257,
             },
         ),
         // Length-prefix boundary: 255 vs 256 bytes (u8 boundary of the u32
@@ -121,6 +106,7 @@ fn to_bytes_vectors() -> Value {
                 timestamp: 1_700_000_004,
                 network_id: "a".repeat(255),
                 sequence: 4,
+                key_epoch: 258,
             },
         ),
         (
@@ -130,6 +116,7 @@ fn to_bytes_vectors() -> Value {
                 timestamp: 1_700_000_005,
                 network_id: "b".repeat(256),
                 sequence: 5,
+                key_epoch: 259,
             },
         ),
     ];
@@ -137,10 +124,14 @@ fn to_bytes_vectors() -> Value {
     let vectors: Vec<Value> = attestations
         .into_iter()
         .map(|(name, a)| {
+            let signed_at = a.timestamp + 11;
             json!({
                 "name": name,
-                "attestation": attestation_json(&a),
+                "attestation": a,
                 "to_bytes_hex": hex::encode(a.to_bytes()),
+                "signed_at": signed_at,
+                "receipt_message_hex": hex::encode(receipt_message(&a, signed_at)),
+                "receipt_leaf_hex": hex::encode(receipt_leaf(&a)),
             })
         })
         .collect();
@@ -148,7 +139,7 @@ fn to_bytes_vectors() -> Value {
     json!({ "version": VERSION, "vectors": vectors })
 }
 
-/// §4.1.2 — Ed25519 sign/verify with accepted + rejected cases.
+/// Ed25519 receipt signatures with accepted and rejected cases.
 fn ed25519_vectors() -> Value {
     // Fixed per-witness seeds (no OsRng).
     let keys: Vec<(String, SigningKey)> = (1..=3)
@@ -163,7 +154,6 @@ fn ed25519_vectors() -> Value {
             json!({
                 "id": id,
                 "pubkey": hex::encode(sk.verifying_key().as_bytes()),
-                "endpoint": "http://localhost",
             })
         })
         .collect();
@@ -174,9 +164,11 @@ fn ed25519_vectors() -> Value {
         timestamp: 1_700_000_000,
         network_id: "ed25519-net".to_string(),
         sequence: 7,
+        key_epoch: 3,
     };
 
-    let sign = |sk: &SigningKey| sk.sign(&attestation.to_bytes()).to_bytes().to_vec();
+    let signed_at = attestation.timestamp + 7;
+    let sign = |sk: &SigningKey| sign_receipt(&attestation, signed_at, sk);
 
     let sig_w1 = sign(&keys[0].1);
     let sig_w2 = sign(&keys[1].1);
@@ -186,7 +178,7 @@ fn ed25519_vectors() -> Value {
     let multisig = |sigs: Vec<(String, Vec<u8>)>| -> Value {
         json!(sigs
             .into_iter()
-            .map(|(id, s)| json!({ "witness_id": id, "signature": hex::encode(s) }))
+            .map(|(id, s)| json!({ "witness_id": id, "signature": hex::encode(s), "signed_at": signed_at }))
             .collect::<Vec<_>>())
     };
 
@@ -195,7 +187,7 @@ fn ed25519_vectors() -> Value {
     // Accepted: two valid signatures meet threshold.
     cases.push(json!({
         "name": "valid",
-        "attestation": attestation_json(&attestation),
+        "attestation": attestation,
         "signatures": multisig(vec![("w1".into(), sig_w1.clone()), ("w2".into(), sig_w2.clone())]),
         "expect": "accept",
     }));
@@ -203,7 +195,7 @@ fn ed25519_vectors() -> Value {
     // Rejected: below threshold (single signature).
     cases.push(json!({
         "name": "below_threshold",
-        "attestation": attestation_json(&attestation),
+        "attestation": attestation,
         "signatures": multisig(vec![("w1".into(), sig_w1.clone())]),
         "expect": "reject",
     }));
@@ -211,7 +203,7 @@ fn ed25519_vectors() -> Value {
     // Rejected: duplicate signer.
     cases.push(json!({
         "name": "duplicate_signer",
-        "attestation": attestation_json(&attestation),
+        "attestation": attestation,
         "signatures": multisig(vec![("w1".into(), sig_w1.clone()), ("w1".into(), sig_w1.clone())]),
         "expect": "reject",
     }));
@@ -219,7 +211,7 @@ fn ed25519_vectors() -> Value {
     // Rejected: unknown witness (id not present in the config).
     cases.push(json!({
         "name": "unknown_witness",
-        "attestation": attestation_json(&attestation),
+        "attestation": attestation,
         "signatures": multisig(vec![("w1".into(), sig_w1.clone()), ("ghost".into(), sig_w3.clone())]),
         "expect": "reject",
     }));
@@ -227,7 +219,7 @@ fn ed25519_vectors() -> Value {
     // Rejected: wrong key (signature made by a key not registered for w1).
     cases.push(json!({
         "name": "wrong_key",
-        "attestation": attestation_json(&attestation),
+        "attestation": attestation,
         "signatures": multisig(vec![("w1".into(), sig_evil.clone()), ("w2".into(), sig_w2.clone())]),
         "expect": "reject",
     }));
@@ -239,20 +231,46 @@ fn ed25519_vectors() -> Value {
     };
     cases.push(json!({
         "name": "tampered_message",
-        "attestation": attestation_json(&tampered),
+        "attestation": tampered,
         "signatures": multisig(vec![("w1".into(), sig_w1.clone()), ("w2".into(), sig_w2.clone())]),
+        "expect": "reject",
+    }));
+
+    let mut altered_time = multisig(vec![
+        ("w1".into(), sig_w1.clone()),
+        ("w2".into(), sig_w2.clone()),
+    ]);
+    altered_time[1]["signed_at"] = json!(signed_at + 1);
+    cases.push(json!({
+        "name": "tampered_signed_at",
+        "attestation": attestation,
+        "signatures": altered_time,
+        "expect": "reject",
+    }));
+    let late = attestation.timestamp + 301;
+    let mut outside_skew = multisig(vec![
+        ("w1".into(), sig_w1),
+        ("w2".into(), sign_receipt(&attestation, late, &keys[1].1)),
+    ]);
+    outside_skew[1]["signed_at"] = json!(late);
+    cases.push(json!({
+        "name": "outside_skew",
+        "attestation": attestation,
+        "signatures": outside_skew,
         "expect": "reject",
     }));
 
     json!({
         "version": VERSION,
+        "key_epoch": attestation.key_epoch,
+        "time_policy": {"max_skew_secs": 300},
         "threshold": threshold,
         "witnesses": witnesses,
         "cases": cases,
     })
 }
 
-/// §4.1.4 — Merkle roots/inclusion/consistency for tree sizes 0..=17 plus
+/// Merkle roots/inclusion/consistency for tree sizes 0..=17 plus
 /// rejected inclusion cases.
 fn merkle_vectors() -> Value {
     let mut trees = Vec::new();
@@ -341,13 +359,14 @@ fn merkle_vectors() -> Value {
     json!({ "version": VERSION, "trees": trees, "rejected": rejected })
 }
 
-/// §4.1.5 — STH digest construction vectors + threshold-signed STHs per scheme.
+/// Checkpoint canonical bytes, signing messages, and threshold-signed STHs.
 fn sth_vectors() -> Value {
-    let digests = vec![
+    let heads = vec![
         (
             "empty_network",
             TreeHead {
                 network_id: String::new(),
+                key_epoch: 1,
                 tree_size: 0,
                 timestamp: 1_700_000_000,
                 root_hash: [0x01; 32],
@@ -357,6 +376,7 @@ fn sth_vectors() -> Value {
             "typical",
             TreeHead {
                 network_id: "sth-net".to_string(),
+                key_epoch: 2,
                 tree_size: 42,
                 timestamp: 1_700_000_001,
                 root_hash: [0x02; 32],
@@ -366,19 +386,23 @@ fn sth_vectors() -> Value {
             "multibyte",
             TreeHead {
                 network_id: "网络".to_string(),
+                key_epoch: 256,
                 tree_size: 7,
                 timestamp: 1_700_000_002,
                 root_hash: [0x03; 32],
             },
         ),
     ];
-    let digest_vectors: Vec<Value> = digests
+    let message_vectors: Vec<Value> = heads
         .into_iter()
         .map(|(name, th)| {
+            let signed_at = th.timestamp - 9;
             json!({
                 "name": name,
-                "tree_head": tree_head_json(&th),
-                "digest_hex": hex::encode(th.signing_digest()),
+                "tree_head": th,
+                "to_bytes_hex": hex::encode(th.to_bytes()),
+                "signed_at": signed_at,
+                "checkpoint_message_hex": hex::encode(checkpoint_message(&th, signed_at)),
             })
         })
         .collect();
@@ -398,77 +422,144 @@ fn sth_vectors() -> Value {
             json!({
                 "id": id,
                 "pubkey": hex::encode(sk.verifying_key().as_bytes()),
-                "endpoint": "http://localhost",
             })
         })
         .collect();
     let ed_head = TreeHead {
         network_id: "sth-ed25519".to_string(),
+        key_epoch: 4,
         tree_size: 5,
         timestamp: 1_700_000_010,
         root_hash: merkle_tree_hash(&[[0xAA; 32], [0xBB; 32], [0xCC; 32], [0xDD; 32], [0xEE; 32]]),
     };
-    let ed_att = ed_head.to_attestation();
-    let ed_sigs: Vec<WitnessSignature> = ed_keys[..2]
+    let signed_at = ed_head.timestamp + 1;
+    let signatures = ed_keys[..2]
         .iter()
         .map(|(id, sk)| WitnessSignature {
             witness_id: id.clone(),
-            signature: sk.sign(&ed_att.to_bytes()).to_bytes().to_vec(),
+            signed_at,
+            signature: sign_checkpoint(&ed_head, signed_at, sk),
         })
         .collect();
-    let ed_signed = SignedAttestation {
-        attestation: ed_att,
-        signatures: AttestationSignatures {
-            signatures: ed_sigs,
-        },
-    };
-    let ed_sth = witness_core::SignedTreeHead {
+    let ed_sth = SignedTreeHead {
         tree_head: ed_head,
-        signed_attestation: ed_signed,
+        signatures,
     };
 
     json!({
         "version": VERSION,
-        "digests": digest_vectors,
+        "messages": message_vectors,
         "ed25519": {
             "threshold": 2,
             "witnesses": ed_witnesses,
-            "sth": serde_json::to_value(&ed_sth).unwrap(),
+            "sth": ed_sth,
             "expect": "accept",
         },
     })
 }
 
-/// §4.1.3 — Wire encodings: strict multisig, hex adapters, enums, and
-/// malformed legacy aggregate payloads.
-fn wire_vectors() -> Value {
-    // Valid MultiSig JSON.
-    let multisig = json!({
-        "signatures": [
-            { "witness_id": "w1", "signature": "0102030405" },
-            { "witness_id": "w2", "signature": "aabbcc" }
-        ]
-    });
+/// Transition messages for both retirement reasons and checkpoint flag values.
+fn key_transition_vectors() -> Value {
+    let old = SigningKey::from_bytes(&[0x81; 32]);
+    let new = SigningKey::from_bytes(&[0x82; 32]);
+    let genesis = NetworkVerificationConfig {
+        id: "rotation-网络".into(),
+        key_epoch: 255,
+        witnesses: vec![VerificationWitnessInfo {
+            id: "old".into(),
+            pubkey: encode_public_key(&old.verifying_key()),
+        }],
+        threshold: 1,
+        signature_scheme: Default::default(),
+        time_policy: witness_core::TimePolicy { max_skew_secs: 600 },
+    };
+    let digest = key_set_digest(&genesis).unwrap();
+    let to = KeySet {
+        key_epoch: 256,
+        witnesses: vec![VerificationWitnessInfo {
+            id: "new-🚀".into(),
+            pubkey: encode_public_key(&new.verifying_key()),
+        }],
+        threshold: 1,
+    };
+    let vectors: Vec<Value> = [
+        ("routine", TransitionReason::Routine, None),
+        (
+            "compromise",
+            TransitionReason::Compromise,
+            Some(LogCheckpointRef {
+                tree_size: 257,
+                root_hash: [0x90; 32],
+            }),
+        ),
+    ]
+    .into_iter()
+    .map(|(name, reason, final_checkpoint)| {
+        let body = KeyTransitionBody {
+            network_id: genesis.id.clone(),
+            from_epoch: genesis.key_epoch,
+            from_key_set_digest: digest,
+            to: to.clone(),
+            effective_at: 1_700_000_020,
+            reason,
+            final_checkpoint,
+        };
+        let signed_at = body.effective_at + 10;
+        let transition = KeyTransition {
+            old_signatures: vec![WitnessSignature {
+                witness_id: "old".into(),
+                signed_at,
+                signature: sign_key_transition(&body, signed_at, &old).unwrap(),
+            }],
+            new_signatures: vec![WitnessSignature {
+                witness_id: "new-🚀".into(),
+                signed_at,
+                signature: sign_key_transition(&body, signed_at, &new).unwrap(),
+            }],
+            body,
+        };
+        json!({
+            "name": name,
+            "transition": transition,
+            "to_bytes_hex": hex::encode(transition.body.to_bytes().unwrap()),
+            "signed_at": signed_at,
+            "key_transition_message_hex": hex::encode(key_transition_message(&transition.body, signed_at).unwrap()),
+        })
+    })
+    .collect();
+    json!({
+        "version": VERSION,
+        "genesis": genesis,
+        "key_set_digest_hex": hex::encode(digest),
+        "vectors": vectors,
+    })
+}
 
-    // Malformed payloads that genuinely fail to deserialize.
-    let malformed_empty = json!({});
-    let malformed_aggregate_only = json!({
-        "signature": "deadbeef",
-        "signers": ["w1"]
-    });
-    let malformed_partial_aggregated = json!({ "signature": "deadbeef" });
-    let malformed_partial_multisig = json!({ "signatures": "not-an-array" });
-    let malformed_multisig_plus_signature = json!({ "signatures": [], "signature": "deadbeef" });
-    let malformed_multisig_plus_signers = json!({ "signatures": [], "signers": ["w1"] });
-    let malformed_aggregate_plus_signatures = json!({
-        "signature": "deadbeef",
-        "signers": ["w1"],
-        "signatures": []
-    });
-    let malformed_null_aggregate = json!({ "signature": null, "signers": null });
-    let malformed_bad_hex = json!({
-        "signatures": [ { "witness_id": "w1", "signature": "ZZ" } ]
-    });
+/// Flat signature arrays, hex adapters, enums, and rejected wire shapes.
+fn wire_vectors() -> Value {
+    let multisig = json!([
+        { "witness_id": "w1", "signed_at": 1_700_000_003, "signature": "01".repeat(64) },
+        { "witness_id": "w2", "signed_at": 1_700_000_005, "signature": "ab".repeat(64) }
+    ]);
+    let malformed = [
+        ("not_array", json!("not-an-array")),
+        ("nested_v1", json!({ "signatures": multisig })),
+        (
+            "aggregate_only",
+            json!({ "signature": "deadbeef", "signers": ["w1"] }),
+        ),
+        (
+            "missing_signed_at",
+            json!([{ "witness_id": "w1", "signature": "01".repeat(64) }]),
+        ),
+        (
+            "bad_hex",
+            json!([{ "witness_id": "w1", "signed_at": 7, "signature": "ZZ" }]),
+        ),
+    ]
+    .into_iter()
+    .map(|(name, input)| json!({ "name": name, "json": input.to_string(), "expect": "reject" }))
+    .collect::<Vec<_>>();
 
     // Hex-adapter wire format, pinned through concrete types: an `Attestation`
     // (array32 hash) and a `WitnessSignature` (vec signature). The generator
@@ -482,10 +573,12 @@ fn wire_vectors() -> Value {
         timestamp: 1_700_000_000,
         network_id: "hex-net".to_string(),
         sequence: 1,
+        key_epoch: 1,
     };
     let ws = WitnessSignature {
         witness_id: "w1".to_string(),
-        signature: vec![0xde, 0xad, 0xbe, 0xef],
+        signed_at: att.timestamp,
+        signature: [0xde, 0xad, 0xbe, 0xef].repeat(16),
     };
 
     // Hex decode rule (spec §3.4): decoders accept mixed-case hex and reject
@@ -514,17 +607,7 @@ fn wire_vectors() -> Value {
     json!({
         "version": VERSION,
         "multisig_json": multisig.to_string(),
-        "malformed": [
-            { "name": "empty", "json": malformed_empty.to_string(), "expect": "reject" },
-            { "name": "aggregate_only", "json": malformed_aggregate_only.to_string(), "expect": "reject" },
-            { "name": "partial_aggregated", "json": malformed_partial_aggregated.to_string(), "expect": "reject" },
-            { "name": "partial_multisig", "json": malformed_partial_multisig.to_string(), "expect": "reject" },
-            { "name": "multisig_plus_signature", "json": malformed_multisig_plus_signature.to_string(), "expect": "reject" },
-            { "name": "multisig_plus_signers", "json": malformed_multisig_plus_signers.to_string(), "expect": "reject" },
-            { "name": "aggregate_plus_signatures", "json": malformed_aggregate_plus_signatures.to_string(), "expect": "reject" },
-            { "name": "null_aggregate", "json": malformed_null_aggregate.to_string(), "expect": "reject" },
-            { "name": "bad_hex", "json": malformed_bad_hex.to_string(), "expect": "reject" },
-        ],
+        "malformed": malformed,
         "enums": {
             "signature_scheme": { "ed25519": "ed25519" },
             "attestation_job_status": {

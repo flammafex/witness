@@ -4,11 +4,16 @@ Witness is pre-1.0. Pin a reviewed commit or release, read its changes, and
 upgrade deliberately. The gateway's SQL migrations are compiled into the
 binary and run automatically at startup; they are forward-only.
 
+**Moving to v0.10:** protocol v2 does not verify v1 receipts or checkpoints.
+Follow the [migration guide](../migration-0.10.md): start a new network with
+a fresh gateway database and signer state files, and preserve old evidence
+with its compatible verifier and public keys.
+
 ## Procedure
 
 1. Review the new binary, configuration changes, and release notes.
 2. Create and test a compatible SQLite backup and save the matching
-   configuration.
+   configuration, signed key history, and signer checkpoint state.
 3. Build the gateway from the reviewed source:
 
    ```bash
@@ -33,7 +38,6 @@ There are no down migrations. To roll back, stop the gateway, restore a
 compatible pre-upgrade database backup, deploy the previously reviewed binary
 and matching configuration, then verify health and witness connectivity.
 
-Changing witness keys changes the network verification configuration. Coordinate
-the new public keys and restart the gateway; clients must review or pin the
-resulting configuration. The project does not define a universal key-revoke
-mechanism.
+Do not roll a live signer's checkpoint state back to an older snapshot.
+Changing signing keys requires a [signed key transition](key-management.md);
+after compromise, clients must re-pin the new configuration independently.

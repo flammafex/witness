@@ -6,9 +6,9 @@ use reqwest::{Client, RequestBuilder, StatusCode};
 use serde::de::{DeserializeOwned, Error as _};
 use witness_core::types::{AttestationJobResponse, AttestationJobStatus, CreateAttestationRequest};
 use witness_core::{
-    ExternalAnchorProof, LogConsistencyProof, LogInclusionProofResponse, MerkleProofResponse,
-    NetworkConfigPublic, NetworkVerificationConfig, ProofBundle, SignedAttestation, SignedTreeHead,
-    VerifyRequest, VerifyResponse,
+    KeyHistory, LogConsistencyProof, LogInclusionProof, NetworkConfigPublic,
+    NetworkVerificationConfig, ProofBundle, SignedAttestation, SignedTreeHead, VerifyRequest,
+    VerifyResponse,
 };
 
 use crate::error::{Error, Result};
@@ -320,29 +320,13 @@ impl WitnessClient {
         }
     }
 
-    /// Fetch a self-contained [`ProofBundle`] for a hash.
-    pub async fn get_bundle(&self, hash: [u8; 32]) -> Result<ProofBundle> {
+    /// Fetch a receipt and optional log inclusion proof, bound to the requested hash.
+    pub async fn bundle(&self, hash: [u8; 32]) -> Result<ProofBundle> {
         let path = format!("/v1/bundle/{}", Self::hash_path(&hash));
         let req = self.client.get(self.url(&path));
-        self.send_json(req, true).await
-    }
-
-    /// Fetch a Merkle inclusion proof for a hash.
-    pub async fn get_proof(&self, hash: [u8; 32]) -> Result<MerkleProofResponse> {
-        let path = format!("/v1/proof/{}", Self::hash_path(&hash));
-        let req = self.client.get(self.url(&path));
-        self.send_json(req, true).await
-    }
-
-    /// Fetch external anchor proofs for a hash.
-    ///
-    /// An unknown attestation returns `Error::NotFound` (404); a known but
-    /// unbatched attestation returns an empty list (200 with `[]`). The SDK
-    /// does **not** normalize 404 to empty.
-    pub async fn get_anchors(&self, hash: [u8; 32]) -> Result<Vec<ExternalAnchorProof>> {
-        let path = format!("/v1/anchors/{}", Self::hash_path(&hash));
-        let req = self.client.get(self.url(&path));
-        self.send_json(req, true).await
+        let bundle: ProofBundle = self.send_json(req, true).await?;
+        crate::verify::check_hash(&bundle.signed_attestation, hash)?;
+        Ok(bundle)
     }
 
     /// Check gateway health (`{"status":"ok"}`).
@@ -375,18 +359,16 @@ impl WitnessClient {
     }
 
     /// Fetch the secret-free [`NetworkVerificationConfig`] (`GET /v1/network`):
-    /// witness public keys, threshold, scheme, and public federation policy.
-    /// Operational endpoints, tokens, and provider configuration are excluded.
+    /// epoch, witness public keys, threshold, scheme, and time policy.
     /// Using these keys as a trust anchor means explicitly trusting the gateway.
     pub async fn network(&self) -> Result<NetworkVerificationConfig> {
-        self.network_from(&self.gateway_url).await
+        let req = self.client.get(self.url("/v1/network"));
+        self.send_json(req, true).await
     }
 
-    /// Fetch a [`NetworkVerificationConfig`] from an arbitrary gateway URL — used to fetch
-    /// peer network configs for cross-anchor (Federated) verification.
-    pub async fn network_from(&self, gateway_url: &str) -> Result<NetworkVerificationConfig> {
-        let url = format!("{}/v1/network", gateway_url.trim_end_matches('/'));
-        let req = self.client.get(url);
+    /// Fetch the unverified key history. Authenticate it with [`KeyHistory::verify`].
+    pub async fn key_history(&self) -> Result<KeyHistory> {
+        let req = self.client.get(self.url("/v1/key-history"));
         self.send_json(req, true).await
     }
 
@@ -414,19 +396,21 @@ impl WitnessClient {
         self.send_json(req, true).await
     }
 
-    /// RFC 9162 inclusion proof for `hash` against the STH at `tree_size`.
-    pub async fn log_proof(
-        &self,
-        hash: [u8; 32],
-        tree_size: u64,
-    ) -> Result<LogInclusionProofResponse> {
+    /// RFC 9162 inclusion proof for the receipt leaf at `tree_size`.
+    pub async fn log_proof(&self, hash: [u8; 32], tree_size: u64) -> Result<LogInclusionProof> {
         let path = format!(
             "/v1/log/proof?hash={}&tree_size={}",
             Self::hash_path(&hash),
             tree_size
         );
         let req = self.client.get(self.url(&path));
-        self.send_json(req, true).await
+        let proof: LogInclusionProof = self.send_json(req, true).await?;
+        if proof.tree_size != tree_size {
+            return Err(Error::ResponseMismatch {
+                reason: format!("log proof is not for the requested tree size {tree_size}"),
+            });
+        }
+        Ok(proof)
     }
 
     // ========================================================================

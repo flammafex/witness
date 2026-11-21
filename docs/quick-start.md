@@ -67,7 +67,8 @@ also supported:
 ```bash
 target/release/witness attest --hash "$HASH" --save /tmp/attestation.json
 jq -r '.signed_attestation' /tmp/attestation.json > /tmp/attestation-signed.json
-curl -s http://localhost:8080/v1/network > /tmp/pinned-network.json   # save once, review
+# Demo only: get the public keys from your own local gateway
+curl -fsS http://localhost:8080/v1/network > /tmp/pinned-network.json
 target/release/witness verify /tmp/attestation-signed.json \
   --network-config /tmp/pinned-network.json --hash "$HASH"
 # Equivalently, using the saved job snapshot:
@@ -76,12 +77,15 @@ target/release/witness verify /tmp/attestation-signed.json \
 
 `verify` checks the signatures locally against the key file you pass with
 `--network-config` and rejects a receipt for any hash other than `--hash` (or
-the SHA-256 of `--data`). `--trust-gateway` instead fetches the gateway's
-current key list on each run. A valid result prints `VALID`; an
+the SHA-256 of `--data`). For a real deployment, obtain the public-key file
+independently of the gateway. `--trust-gateway` explicitly lets the gateway
+choose the keys and threshold. A valid result prints `VALID` and "existed
+no later than," using the latest counted signer clock reading; an
 invalid result prints `INVALID` and exits non-zero in text mode or reports
 `"valid": false` and exits non-zero in JSON mode. Nonconfirmed or malformed job
-snapshots are rejected. To also require that the hash appears in a signed log
-checkpoint (available after the next batch period, default 60 s), run:
+snapshots are rejected. To also require that the receipt appears in a
+signed log checkpoint, wait for a covering checkpoint (the default batch
+interval is 60 seconds), then run:
 
 ```bash
 target/release/witness verify-proof --hash "$HASH" \
@@ -104,5 +108,6 @@ When finished, stop all local processes:
 ```
 
 The scripts leave generated configuration, logs, and the example SQLite
-database under `examples/`. Do not reuse the generated local keys or tokens
+database under `examples/`, along with signer checkpoint state after signing.
+Do not reuse the generated local keys or tokens
 for a real deployment.

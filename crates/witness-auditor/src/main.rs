@@ -207,7 +207,11 @@ mod tests {
             std::process::id(),
             std::thread::current().name().unwrap_or("test")
         ));
-        std::fs::write(&path, "{\"id\":\"\",\"witnesses\":[],\"threshold\":0}").unwrap();
+        std::fs::write(
+            &path,
+            r#"{"id":"","key_epoch":1,"witnesses":[],"threshold":0}"#,
+        )
+        .unwrap();
 
         let error = load_required_pinned_config(path.to_str())
             .unwrap_err()

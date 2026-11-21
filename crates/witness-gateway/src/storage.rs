@@ -9,8 +9,8 @@ use sqlx::{
 use std::{str::FromStr, time::Duration};
 use witness_core::types::{AttestationJobResponse, AttestationJobStatus};
 use witness_core::{
-    signature_scheme::AttestationSignatures, Attestation, AttestationBatch, CrossAnchor,
-    ExternalAnchorProof, MerkleTree, SignedAttestation, SignedTreeHead, TreeHead, WitnessSignature,
+    merkle::merkle_tree_hash, receipt_leaf, Attestation, AttestationBatch, SignedAttestation,
+    SignedTreeHead, TreeHead, WitnessSignature,
 };
 
 use crate::epoch::epoch_secs;
@@ -51,15 +51,6 @@ pub struct JobClaim {
     pub attempts: u32,
 }
 
-/// Cached log state for O(1) STH computation.
-#[derive(Debug, Clone)]
-pub struct LogState {
-    pub network_id: String,
-    pub current_root: [u8; 32],
-    pub tree_size: u64,
-    pub updated_at: u64,
-}
-
 impl Storage {
     pub async fn new(database_url: &str) -> Result<Self> {
         Self::new_with_policy(database_url, AttestationJobPolicy::for_tests()).await
@@ -93,31 +84,30 @@ impl Storage {
     async fn read_signatures_on(
         conn: &mut SqliteConnection,
         hash_hex: &str,
-    ) -> Result<AttestationSignatures> {
+    ) -> Result<Vec<WitnessSignature>> {
         let sig_rows = sqlx::query(
-            r#"SELECT witness_id, signature FROM signatures
+            r#"SELECT witness_id, signed_at, signature FROM signatures
                    WHERE hash = ?1 ORDER BY witness_id ASC"#,
         )
         .bind(hash_hex)
         .fetch_all(&mut *conn)
         .await?;
 
-        let witness_sigs: Vec<WitnessSignature> = sig_rows
-            .iter()
-            .map(|row| WitnessSignature {
-                witness_id: row.get("witness_id"),
-                signature: row.get("signature"),
-            })
-            .collect();
-
-        Ok(AttestationSignatures {
-            signatures: witness_sigs,
-        })
+        sig_rows.iter().map(Self::signature_from_row).collect()
     }
 
-    async fn read_signatures(&self, hash_hex: &str) -> Result<AttestationSignatures> {
+    #[cfg(test)]
+    async fn read_signatures(&self, hash_hex: &str) -> Result<Vec<WitnessSignature>> {
         let mut conn = self.pool.acquire().await?;
         Self::read_signatures_on(&mut conn, hash_hex).await
+    }
+
+    fn signature_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<WitnessSignature> {
+        Ok(WitnessSignature {
+            witness_id: row.get("witness_id"),
+            signed_at: Self::nonnegative_i64_to_u64(row.get("signed_at"), "signature time")?,
+            signature: row.get("signature"),
+        })
     }
 
     async fn expire_stale_jobs_on(
@@ -176,7 +166,7 @@ impl Storage {
     ) -> Result<Option<AttestationJobResponse>> {
         let row = sqlx::query(
             r#"
-            SELECT hash, timestamp, network_id, sequence, status, attempts,
+            SELECT hash, timestamp, network_id, sequence, key_epoch, status, attempts,
                    next_attempt_at, last_error
             FROM attestations WHERE hash = ?1
             "#,
@@ -221,6 +211,7 @@ impl Storage {
         &self,
         hash: &[u8; 32],
         network_id: &str,
+        key_epoch: u64,
         now: u64,
     ) -> std::result::Result<JobReservation, ReserveJobError> {
         let hash_hex = hex::encode(hash);
@@ -267,9 +258,9 @@ impl Storage {
             r#"
             INSERT INTO attestations (
                 hash, timestamp, network_id, sequence, created_at, status,
-                attempts, next_attempt_at
+                attempts, next_attempt_at, key_epoch
             )
-            VALUES (?1, ?2, ?3, ?4, ?2, 'pending', 0, ?2)
+            VALUES (?1, ?2, ?3, ?4, ?2, 'pending', 0, ?2, ?5)
             ON CONFLICT(hash) DO NOTHING
             "#,
         )
@@ -277,6 +268,7 @@ impl Storage {
         .bind(now_db)
         .bind(network_id)
         .bind(sequence_db)
+        .bind(key_epoch as i64)
         .execute(&mut *tx)
         .await?;
 
@@ -298,6 +290,7 @@ impl Storage {
                         timestamp: now,
                         network_id: network_id.to_string(),
                         sequence,
+                        key_epoch,
                     },
                     status: AttestationJobStatus::Pending,
                     signed_attestation: None,
@@ -354,7 +347,7 @@ impl Storage {
               AND status IN ('pending', 'retryable')
               AND (lease_expires_at IS NULL OR lease_expires_at <= ?4)
               AND (?5 < 0 OR timestamp > ?5)
-            RETURNING hash, timestamp, network_id, sequence, attempts
+            RETURNING hash, timestamp, network_id, sequence, key_epoch, attempts
             "#,
         )
         .bind(&lease_token)
@@ -414,6 +407,7 @@ impl Storage {
               AND sequence = ?5
               AND status IN ('pending', 'retryable')
               AND lease_token = ?6
+              AND key_epoch = ?7
               AND lease_expires_at > ?1
             "#,
         )
@@ -423,6 +417,7 @@ impl Storage {
         .bind(&signed.attestation.network_id)
         .bind(sequence_db)
         .bind(lease_token)
+        .bind(signed.attestation.key_epoch as i64)
         .execute(&mut *tx)
         .await?;
 
@@ -436,12 +431,12 @@ impl Storage {
             .execute(&mut *tx)
             .await?;
 
-        let AttestationSignatures { signatures } = &signed.signatures;
-        for signature in signatures {
-            sqlx::query("INSERT INTO signatures(hash, witness_id, signature) VALUES (?1, ?2, ?3)")
+        for signature in &signed.signatures {
+            sqlx::query("INSERT INTO signatures(hash, witness_id, signature, signed_at) VALUES (?1, ?2, ?3, ?4)")
                 .bind(&hash_hex)
                 .bind(&signature.witness_id)
                 .bind(&signature.signature)
+                .bind(Self::u64_to_i64(signature.signed_at, "signature time")?)
                 .execute(&mut *tx)
                 .await?;
         }
@@ -556,6 +551,7 @@ impl Storage {
                 row.get::<i64, _>("sequence"),
                 "attestation sequence",
             )?,
+            key_epoch: row.get::<i64, _>("key_epoch") as u64,
         })
     }
 
@@ -626,8 +622,8 @@ impl Storage {
         // Store attestation
         sqlx::query(
             r#"
-            INSERT INTO attestations (hash, timestamp, network_id, sequence, created_at, status)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            INSERT INTO attestations (hash, timestamp, network_id, sequence, created_at, status, key_epoch)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
             ON CONFLICT(hash) DO NOTHING
             "#,
         )
@@ -637,20 +633,22 @@ impl Storage {
         .bind(signed.attestation.sequence as i64)
         .bind(epoch_secs() as i64)
         .bind(status)
+        .bind(signed.attestation.key_epoch as i64)
         .execute(&self.pool)
         .await?;
 
-        for sig in &signed.signatures.signatures {
+        for sig in &signed.signatures {
             sqlx::query(
                 r#"
-                        INSERT INTO signatures (hash, witness_id, signature)
-                        VALUES (?1, ?2, ?3)
+                        INSERT INTO signatures (hash, witness_id, signature, signed_at)
+                        VALUES (?1, ?2, ?3, ?4)
                         ON CONFLICT(hash, witness_id) DO NOTHING
                         "#,
             )
             .bind(&hash_hex)
             .bind(&sig.witness_id)
             .bind(&sig.signature)
+            .bind(Self::u64_to_i64(sig.signed_at, "signature time")?)
             .execute(&self.pool)
             .await?;
         }
@@ -688,7 +686,7 @@ impl Storage {
     pub(crate) async fn get_pending_attestations(&self) -> Result<Vec<SignedAttestation>> {
         let rows = sqlx::query(
             r#"
-            SELECT hash, timestamp, network_id, sequence
+            SELECT hash, timestamp, network_id, sequence, key_epoch
             FROM attestations
             WHERE status = 'pending'
             ORDER BY sequence ASC
@@ -701,23 +699,9 @@ impl Storage {
 
         for row in rows {
             let hash_str: String = row.get("hash");
-            let hash_bytes = hex::decode(&hash_str)?;
-            let hash_array: [u8; 32] = hash_bytes
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("Invalid hash length in database"))?;
-
-            let attestation = Attestation {
-                hash: hash_array,
-                timestamp: row.get::<i64, _>("timestamp") as u64,
-                network_id: row.get("network_id"),
-                sequence: row.get::<i64, _>("sequence") as u64,
-            };
-
-            let signatures = self.read_signatures(&hash_str).await?;
-
             attestations.push(SignedAttestation {
-                attestation,
-                signatures,
+                attestation: Self::attestation_from_row(&row)?,
+                signatures: self.read_signatures(&hash_str).await?,
             });
         }
 
@@ -744,57 +728,6 @@ impl Storage {
             "#,
         )
         .bind(&hash_hex)
-        .execute(&self.pool)
-        .await?;
-
-        Ok(())
-    }
-
-    pub async fn get_log_state(&self, network_id: &str) -> Result<Option<LogState>> {
-        let row = sqlx::query(
-            r#"
-            SELECT current_root, tree_size, updated_at
-            FROM log_state
-            WHERE network_id = ?1
-            "#,
-        )
-        .bind(network_id)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        let Some(row) = row else {
-            return Ok(None);
-        };
-
-        let root_vec: Vec<u8> = row.get("current_root");
-        let current_root: [u8; 32] = root_vec
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("Invalid root length in database"))?;
-
-        Ok(Some(LogState {
-            network_id: network_id.to_string(),
-            current_root,
-            tree_size: row.get::<i64, _>("tree_size") as u64,
-            updated_at: row.get::<i64, _>("updated_at") as u64,
-        }))
-    }
-
-    pub async fn update_log_state(
-        &self,
-        network_id: &str,
-        root: &[u8; 32],
-        tree_size: u64,
-    ) -> Result<()> {
-        sqlx::query(
-            r#"
-            INSERT OR REPLACE INTO log_state (network_id, current_root, tree_size, updated_at)
-            VALUES (?1, ?2, ?3, ?4)
-            "#,
-        )
-        .bind(network_id)
-        .bind(&root[..])
-        .bind(tree_size as i64)
-        .bind(epoch_secs() as i64)
         .execute(&self.pool)
         .await?;
 
@@ -861,14 +794,13 @@ impl Storage {
     ) -> Result<Vec<SignedAttestation>> {
         let rows = sqlx::query(
             r#"
-            SELECT a.hash, a.timestamp, a.network_id, a.sequence, a.status,
-                   s.witness_id, s.signature
+            SELECT a.hash, a.timestamp, a.network_id, a.sequence, a.key_epoch,
+                   s.witness_id, s.signed_at, s.signature
             FROM attestations a
-            LEFT JOIN signatures s ON s.hash = a.hash
+            JOIN signatures s ON s.hash = a.hash
             WHERE a.network_id = ?1
               AND a.batch_id IS NULL
               AND a.status = 'confirmed'
-              AND EXISTS (SELECT 1 FROM signatures ms WHERE ms.hash = a.hash)
             ORDER BY a.sequence ASC, a.hash ASC, s.witness_id ASC
             "#,
         )
@@ -876,58 +808,7 @@ impl Storage {
         .fetch_all(&self.pool)
         .await?;
 
-        let mut groups: Vec<(Attestation, Vec<WitnessSignature>, String)> = Vec::new();
-        let mut hash_to_index: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::new();
-
-        for row in &rows {
-            let hash_str: String = row.get("hash");
-            if let Some(&idx) = hash_to_index.get(&hash_str) {
-                if let Some(witness_id) = row.try_get::<Option<String>, _>("witness_id")? {
-                    let signature: Vec<u8> = row.get("signature");
-                    groups[idx].1.push(WitnessSignature {
-                        witness_id,
-                        signature,
-                    });
-                }
-            } else {
-                let hash_bytes = hex::decode(&hash_str)?;
-                let hash_array: [u8; 32] = hash_bytes
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("Invalid hash length in database"))?;
-                let attestation = Attestation {
-                    hash: hash_array,
-                    timestamp: row.get::<i64, _>("timestamp") as u64,
-                    network_id: row.get("network_id"),
-                    sequence: row.get::<i64, _>("sequence") as u64,
-                };
-                let mut sigs = Vec::new();
-                if let Some(witness_id) = row.try_get::<Option<String>, _>("witness_id")? {
-                    let signature: Vec<u8> = row.get("signature");
-                    sigs.push(WitnessSignature {
-                        witness_id,
-                        signature,
-                    });
-                }
-                hash_to_index.insert(hash_str.clone(), groups.len());
-                groups.push((attestation, sigs, hash_str));
-            }
-        }
-
-        let mut attestations = Vec::new();
-        for (attestation, sigs, hash_str) in groups {
-            let signatures = if sigs.is_empty() {
-                self.read_signatures(&hash_str).await?
-            } else {
-                AttestationSignatures { signatures: sigs }
-            };
-            attestations.push(SignedAttestation {
-                attestation,
-                signatures,
-            });
-        }
-
-        Ok(attestations)
+        Self::group_receipts(rows)
     }
 
     /// Store a batch and associate attestations with it.
@@ -948,11 +829,6 @@ impl Storage {
         if unique_hashes.len() != attestation_hashes.len() {
             anyhow::bail!("batch contains duplicate attestation hashes");
         }
-        let computed_root = MerkleTree::new(attestation_hashes.to_vec()).root();
-        if computed_root != batch.merkle_root {
-            anyhow::bail!("batch merkle root does not match candidate order");
-        }
-
         let mut tx = self.pool.begin().await?;
 
         let result = sqlx::query(
@@ -972,13 +848,14 @@ impl Storage {
 
         let batch_id = result.last_insert_rowid();
         let mut previous_order: Option<(i64, String)> = None;
+        let mut leaves = Vec::with_capacity(attestation_hashes.len());
 
         for (index, hash) in attestation_hashes.iter().enumerate() {
             let hash_hex = hex::encode(hash);
 
             let candidate = sqlx::query(
                 r#"
-                SELECT sequence
+                SELECT hash, timestamp, network_id, sequence, key_epoch
                 FROM attestations a
                 WHERE a.hash = ?1
                   AND a.network_id = ?2
@@ -995,6 +872,7 @@ impl Storage {
                 anyhow::bail!("batch candidate is no longer confirmed and unbatched");
             };
             let sequence: i64 = candidate.get("sequence");
+            leaves.push(receipt_leaf(&Self::attestation_from_row(&candidate)?));
             let order = (sequence, hash_hex.clone());
             if previous_order
                 .as_ref()
@@ -1046,6 +924,9 @@ impl Storage {
             }
         }
 
+        if merkle_tree_hash(&leaves) != batch.merkle_root {
+            anyhow::bail!("batch merkle root does not match candidate receipt leaves");
+        }
         let linked_count: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM batch_attestations WHERE batch_id = ?1")
                 .bind(batch_id)
@@ -1167,70 +1048,6 @@ impl Storage {
         Ok(Some((batch_id, merkle_index as usize, merkle_root)))
     }
 
-    /// Store a cross-anchor.  The peer's [`SignedAttestation`] is serialized
-    /// as JSON so the row is a self-contained, independently verifiable
-    /// witness over the batch's merkle root.
-    pub async fn store_cross_anchor(&self, cross_anchor: &CrossAnchor) -> Result<()> {
-        let witness_attestation_json = serde_json::to_string(&cross_anchor.witness_attestation)?;
-
-        sqlx::query(
-            r#"
-            INSERT INTO cross_anchors (batch_id, witnessing_network, witness_attestation_json, timestamp, created_at)
-            VALUES (?1, ?2, ?3, ?4, ?5)
-            "#,
-        )
-        .bind(cross_anchor.batch.id as i64)
-        .bind(&cross_anchor.witnessing_network)
-        .bind(&witness_attestation_json)
-        .bind(cross_anchor.timestamp as i64)
-        .bind(epoch_secs() as i64)
-        .execute(&self.pool)
-        .await?;
-
-        Ok(())
-    }
-
-    /// Get cross-anchors for a batch
-    pub async fn get_cross_anchors(&self, batch_id: i64) -> Result<Vec<CrossAnchor>> {
-        let rows = sqlx::query(
-            r#"
-            SELECT witnessing_network, witness_attestation_json, timestamp
-            FROM cross_anchors
-            WHERE batch_id = ?1
-            ORDER BY id ASC
-            "#,
-        )
-        .bind(batch_id)
-        .fetch_all(&self.pool)
-        .await?;
-
-        if rows.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let batch = self
-            .get_batch(batch_id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("Batch not found"))?;
-
-        let mut cross_anchors = Vec::with_capacity(rows.len());
-
-        for row in rows {
-            let witness_attestation_json: String = row.get("witness_attestation_json");
-            let witness_attestation: SignedAttestation =
-                serde_json::from_str(&witness_attestation_json)?;
-
-            cross_anchors.push(CrossAnchor {
-                batch: batch.clone(),
-                witnessing_network: row.get("witnessing_network"),
-                witness_attestation,
-                timestamp: row.get::<i64, _>("timestamp") as u64,
-            });
-        }
-
-        Ok(cross_anchors)
-    }
-
     // ========== RFC 9162 Signed Tree Heads ==========
 
     /// Persist a [`SignedTreeHead`] alongside the batch it was issued for.
@@ -1238,14 +1055,14 @@ impl Storage {
     /// return whether a head was inserted. Keep the first checkpoint for each
     /// size even if another manager finished signing it concurrently.
     pub async fn store_sth(&self, sth: &SignedTreeHead, batch_id: i64) -> Result<bool> {
-        let signed_json = serde_json::to_string(&sth.signed_attestation)?;
+        let signatures_json = serde_json::to_string(&sth.signatures)?;
 
         let result = sqlx::query(
             r#"
             INSERT INTO signed_tree_heads (
                 tree_size, network_id, timestamp, root_hash,
-                batch_id, signed_attestation_json, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                batch_id, signatures_json, created_at, key_epoch
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
             ON CONFLICT(network_id, tree_size) DO NOTHING
             "#,
         )
@@ -1254,8 +1071,9 @@ impl Storage {
         .bind(sth.tree_head.timestamp as i64)
         .bind(&sth.tree_head.root_hash[..])
         .bind(batch_id)
-        .bind(&signed_json)
+        .bind(&signatures_json)
         .bind(epoch_secs() as i64)
+        .bind(sth.tree_head.key_epoch as i64)
         .execute(&self.pool)
         .await?;
 
@@ -1266,7 +1084,7 @@ impl Storage {
     pub async fn get_latest_sth(&self, network_id: &str) -> Result<Option<SignedTreeHead>> {
         let row = sqlx::query(
             r#"
-            SELECT tree_size, timestamp, root_hash, signed_attestation_json
+            SELECT tree_size, timestamp, root_hash, signatures_json, key_epoch
             FROM signed_tree_heads
             WHERE network_id = ?1
             ORDER BY tree_size DESC
@@ -1292,7 +1110,7 @@ impl Storage {
     ) -> Result<Option<SignedTreeHead>> {
         let row = sqlx::query(
             r#"
-            SELECT tree_size, timestamp, root_hash, signed_attestation_json
+            SELECT tree_size, timestamp, root_hash, signatures_json, key_epoch
             FROM signed_tree_heads
             WHERE network_id = ?1 AND tree_size = ?2
             "#,
@@ -1320,17 +1138,17 @@ impl Storage {
             .try_into()
             .map_err(|_| anyhow::anyhow!("Invalid root_hash length"))?;
 
-        let signed_json: String = row.get("signed_attestation_json");
-        let signed_attestation: SignedAttestation = serde_json::from_str(&signed_json)?;
+        let signatures_json: String = row.get("signatures_json");
 
         Ok(Some(SignedTreeHead {
             tree_head: TreeHead {
                 network_id: network_id.to_string(),
+                key_epoch: row.get::<i64, _>("key_epoch") as u64,
                 tree_size: tree_size as u64,
                 timestamp: timestamp as u64,
                 root_hash,
             },
-            signed_attestation,
+            signatures: serde_json::from_str(&signatures_json)?,
         }))
     }
 
@@ -1363,7 +1181,7 @@ impl Storage {
     ) -> Result<(Vec<[u8; 32]>, Option<i64>)> {
         let rows = sqlx::query(
             r#"
-            SELECT ba.hash AS hash, ba.batch_id
+            SELECT a.hash, a.timestamp, a.network_id, a.sequence, a.key_epoch, ba.batch_id
             FROM batch_attestations ba
             JOIN batches b ON ba.batch_id = b.id
             JOIN attestations a ON a.hash = ba.hash AND a.batch_id = ba.batch_id
@@ -1376,16 +1194,11 @@ impl Storage {
         .await?;
 
         let last_batch_id = rows.last().map(|row| row.get("batch_id"));
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            let hash_hex: String = row.get("hash");
-            let bytes = hex::decode(&hash_hex)?;
-            let arr: [u8; 32] = bytes
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("Invalid leaf hash length"))?;
-            out.push(arr);
-        }
-        Ok((out, last_batch_id))
+        let leaves = rows
+            .iter()
+            .map(|row| Ok(receipt_leaf(&Self::attestation_from_row(row)?)))
+            .collect::<Result<Vec<_>>>()?;
+        Ok((leaves, last_batch_id))
     }
 
     /// Position of `attestation_hash` in the global log, if it has been
@@ -1422,77 +1235,6 @@ impl Storage {
         .await?;
 
         Ok(row.map(|r| r.get::<i64, _>("log_index") as u64))
-    }
-
-    // ========== Phase 3: External Anchor Proofs ==========
-
-    /// Store an external anchor proof for a batch
-    pub async fn store_anchor_proof(
-        &self,
-        batch_id: u64,
-        proof: &ExternalAnchorProof,
-    ) -> Result<()> {
-        let provider_str = format!("{}", proof.provider);
-        let proof_json = serde_json::to_string(&proof.proof)?;
-
-        sqlx::query(
-            r#"
-            INSERT INTO external_anchor_proofs (batch_id, provider, timestamp, proof_json, anchored_data, created_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-            "#,
-        )
-        .bind(batch_id as i64)
-        .bind(&provider_str)
-        .bind(proof.timestamp as i64)
-        .bind(&proof_json)
-        .bind(proof.anchored_data.as_deref())
-        .bind(epoch_secs() as i64)
-        .execute(&self.pool)
-        .await?;
-
-        Ok(())
-    }
-
-    /// Get all external anchor proofs for a batch
-    pub async fn get_anchor_proofs(&self, batch_id: u64) -> Result<Vec<ExternalAnchorProof>> {
-        let rows = sqlx::query(
-            r#"
-            SELECT provider, timestamp, proof_json, anchored_data
-            FROM external_anchor_proofs
-            WHERE batch_id = ?1
-            ORDER BY created_at ASC
-            "#,
-        )
-        .bind(batch_id as i64)
-        .fetch_all(&self.pool)
-        .await?;
-
-        let mut proofs = Vec::new();
-
-        for row in rows {
-            let provider_str: String = row.get("provider");
-            let provider = match provider_str.as_str() {
-                "internet_archive" => witness_core::AnchorProviderType::InternetArchive,
-                "trillian" => witness_core::AnchorProviderType::Trillian,
-                "dns_txt" => witness_core::AnchorProviderType::DnsTxt,
-                "blockchain" => witness_core::AnchorProviderType::Blockchain,
-                _ => continue, // Skip unknown providers
-            };
-
-            let proof_json: String = row.get("proof_json");
-            let proof_value: serde_json::Value = serde_json::from_str(&proof_json)?;
-
-            let anchored_data: Option<Vec<u8>> = row.get("anchored_data");
-
-            proofs.push(ExternalAnchorProof {
-                provider,
-                timestamp: row.get::<i64, _>("timestamp") as u64,
-                proof: proof_value,
-                anchored_data,
-            });
-        }
-
-        Ok(proofs)
     }
 
     // ========== Admin Dashboard Stats ==========
@@ -1533,89 +1275,41 @@ impl Storage {
     pub async fn get_recent_attestations(&self, limit: usize) -> Result<Vec<SignedAttestation>> {
         let rows = sqlx::query(
             r#"
-            SELECT a.hash, a.timestamp, a.network_id, a.sequence, a.status,
-                   s.witness_id, s.signature
-            FROM attestations a
+            SELECT a.hash, a.timestamp, a.network_id, a.sequence, a.key_epoch,
+                   s.witness_id, s.signed_at, s.signature
+            FROM (
+                SELECT * FROM attestations ORDER BY timestamp DESC, sequence DESC, hash LIMIT ?1
+            ) a
             LEFT JOIN signatures s ON s.hash = a.hash
-            ORDER BY a.timestamp DESC, a.sequence DESC
-            LIMIT ?1
+            ORDER BY a.timestamp DESC, a.sequence DESC, a.hash ASC, s.witness_id ASC
             "#,
         )
         .bind(limit as i64)
         .fetch_all(&self.pool)
         .await?;
 
-        let mut groups: Vec<(Attestation, Vec<WitnessSignature>, String)> = Vec::new();
-        let mut hash_to_index: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::new();
-
-        for row in &rows {
-            let hash_str: String = row.get("hash");
-            if let Some(&idx) = hash_to_index.get(&hash_str) {
-                if let Some(witness_id) = row.try_get::<Option<String>, _>("witness_id")? {
-                    let signature: Vec<u8> = row.get("signature");
-                    groups[idx].1.push(WitnessSignature {
-                        witness_id,
-                        signature,
-                    });
-                }
-            } else {
-                let hash_bytes = hex::decode(&hash_str)?;
-                let hash_array: [u8; 32] = hash_bytes
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("Invalid hash length in database"))?;
-                let attestation = Attestation {
-                    hash: hash_array,
-                    timestamp: row.get::<i64, _>("timestamp") as u64,
-                    network_id: row.get("network_id"),
-                    sequence: row.get::<i64, _>("sequence") as u64,
-                };
-                let mut sigs = Vec::new();
-                if let Some(witness_id) = row.try_get::<Option<String>, _>("witness_id")? {
-                    let signature: Vec<u8> = row.get("signature");
-                    sigs.push(WitnessSignature {
-                        witness_id,
-                        signature,
-                    });
-                }
-                hash_to_index.insert(hash_str.clone(), groups.len());
-                groups.push((attestation, sigs, hash_str));
-            }
-        }
-
-        let mut attestations = Vec::new();
-        for (attestation, sigs, hash_str) in groups {
-            let signatures = if sigs.is_empty() {
-                self.read_signatures(&hash_str).await?
-            } else {
-                AttestationSignatures { signatures: sigs }
-            };
-            attestations.push(SignedAttestation {
-                attestation,
-                signatures,
-            });
-        }
-
-        Ok(attestations)
+        Self::group_receipts(rows)
     }
 
-    /// Get anchor stats for a provider
-    pub async fn get_anchor_stats(&self, provider: &str) -> Result<(Option<u64>, u64)> {
-        let row = sqlx::query(
-            r#"
-            SELECT MAX(timestamp) as last_time, COUNT(*) as total
-            FROM external_anchor_proofs
-            WHERE provider = ?1
-            "#,
-        )
-        .bind(provider)
-        .fetch_one(&self.pool)
-        .await?;
-
-        let last_time: Option<i64> = row.get("last_time");
-        let total: i64 = row.get("total");
-
-        Ok((last_time.map(|t| t as u64), total as u64))
+    /// Group joined rows ordered so all signatures for each receipt are adjacent.
+    fn group_receipts(rows: Vec<sqlx::sqlite::SqliteRow>) -> Result<Vec<SignedAttestation>> {
+        let mut receipts: Vec<SignedAttestation> = Vec::new();
+        let mut previous_hash = None;
+        for row in &rows {
+            let hash: &str = row.try_get("hash")?;
+            if previous_hash != Some(hash) {
+                receipts.push(SignedAttestation::new(Self::attestation_from_row(row)?));
+                previous_hash = Some(hash);
+            }
+            if row.try_get::<Option<&str>, _>("witness_id")?.is_some() {
+                receipts
+                    .last_mut()
+                    .expect("receipt grouped above")
+                    .signatures
+                    .push(Self::signature_from_row(row)?);
+            }
+        }
+        Ok(receipts)
     }
 }
 
@@ -1653,20 +1347,21 @@ mod tests {
             timestamp: 1700000000 + sequence,
             network_id: "test-network".to_string(),
             sequence,
+            key_epoch: 1,
         };
 
-        let signatures = AttestationSignatures {
-            signatures: vec![
-                WitnessSignature {
-                    witness_id: "witness-1".to_string(),
-                    signature: vec![1, 2, 3, 4],
-                },
-                WitnessSignature {
-                    witness_id: "witness-2".to_string(),
-                    signature: vec![5, 6, 7, 8],
-                },
-            ],
-        };
+        let signatures = vec![
+            WitnessSignature {
+                witness_id: "witness-1".to_string(),
+                signed_at: 123,
+                signature: vec![1, 2, 3, 4],
+            },
+            WitnessSignature {
+                witness_id: "witness-2".to_string(),
+                signed_at: 123,
+                signature: vec![5, 6, 7, 8],
+            },
+        ];
 
         SignedAttestation {
             attestation,
@@ -1677,12 +1372,11 @@ mod tests {
     fn signed_job(attestation: Attestation, witness_id: &str) -> SignedAttestation {
         SignedAttestation {
             attestation,
-            signatures: AttestationSignatures {
-                signatures: vec![WitnessSignature {
-                    witness_id: witness_id.to_string(),
-                    signature: vec![7; 64],
-                }],
-            },
+            signatures: vec![WitnessSignature {
+                witness_id: witness_id.to_string(),
+                signed_at: 123,
+                signature: vec![7; 64],
+            }],
         }
     }
 
@@ -1711,8 +1405,8 @@ mod tests {
         let hash = [21u8; 32];
 
         let (left, right) = tokio::join!(
-            first.reserve_job(&hash, "network-a", 100),
-            second.reserve_job(&hash, "network-b", 200)
+            first.reserve_job(&hash, "network-a", 1, 100),
+            second.reserve_job(&hash, "network-b", 1, 200)
         );
         let left = left.unwrap();
         let right = right.unwrap();
@@ -1728,20 +1422,20 @@ mod tests {
         };
 
         let next = second
-            .reserve_job(&[22u8; 32], &winning_network, 300)
+            .reserve_job(&[22u8; 32], &winning_network, 1, 300)
             .await
             .unwrap();
         assert!(next.created);
         assert_eq!(next.job.attestation.sequence, 2);
         let losing_network_first = first
-            .reserve_job(&[25u8; 32], losing_network, 300)
+            .reserve_job(&[25u8; 32], losing_network, 1, 300)
             .await
             .unwrap();
         assert_eq!(losing_network_first.job.attestation.sequence, 1);
 
         let (third, fourth) = tokio::join!(
-            first.reserve_job(&[23u8; 32], &winning_network, 301),
-            second.reserve_job(&[24u8; 32], &winning_network, 302)
+            first.reserve_job(&[23u8; 32], &winning_network, 1, 301),
+            second.reserve_job(&[24u8; 32], &winning_network, 1, 302)
         );
         let mut sequences = vec![
             next.job.attestation.sequence,
@@ -1763,7 +1457,7 @@ mod tests {
         first.migrate().await.unwrap();
         let second = Storage::new(&url).await.unwrap();
         first
-            .reserve_job(&[26u8; 32], "network", 100)
+            .reserve_job(&[26u8; 32], "network", 1, 100)
             .await
             .unwrap();
 
@@ -1787,7 +1481,7 @@ mod tests {
         let second = Storage::new(&url).await.unwrap();
         let hash = [27u8; 32];
         let original = first
-            .reserve_job(&hash, "canonical-network", 100)
+            .reserve_job(&hash, "canonical-network", 1, 100)
             .await
             .unwrap();
         let claim = first
@@ -1801,7 +1495,7 @@ mod tests {
             .unwrap();
 
         let duplicate = second
-            .reserve_job(&hash, "other-network", 999)
+            .reserve_job(&hash, "other-network", 1, 999)
             .await
             .unwrap();
         assert!(!duplicate.created);
@@ -1841,7 +1535,7 @@ mod tests {
         assert!(task.await.unwrap_err().is_cancelled());
 
         let reservation = storage
-            .reserve_job(&[28u8; 32], "network", 100)
+            .reserve_job(&[28u8; 32], "network", 1, 100)
             .await
             .unwrap();
         assert_eq!(reservation.job.attestation.sequence, 1);
@@ -1856,7 +1550,7 @@ mod tests {
         let storage = Storage::new(&url).await.unwrap();
         storage.migrate().await.unwrap();
         let hash = [31u8; 32];
-        storage.reserve_job(&hash, "network", 100).await.unwrap();
+        storage.reserve_job(&hash, "network", 1, 100).await.unwrap();
 
         let stale = storage
             .claim_job("network", 100, 10)
@@ -1873,12 +1567,11 @@ mod tests {
 
         let signed = SignedAttestation {
             attestation: current.attestation.clone(),
-            signatures: AttestationSignatures {
-                signatures: vec![WitnessSignature {
-                    witness_id: "current".to_string(),
-                    signature: vec![1, 2, 3],
-                }],
-            },
+            signatures: vec![WitnessSignature {
+                witness_id: "current".to_string(),
+                signed_at: 123,
+                signature: vec![1, 2, 3],
+            }],
         };
         assert!(!storage
             .complete_verified_job(&signed, &stale.lease_token, 112)
@@ -1905,7 +1598,7 @@ mod tests {
     async fn expired_or_tuple_mismatched_finalization_is_a_noop() {
         let storage = setup_test_db().await;
         let hash = [32u8; 32];
-        storage.reserve_job(&hash, "network", 100).await.unwrap();
+        storage.reserve_job(&hash, "network", 1, 100).await.unwrap();
         let claim = storage
             .claim_job("network", 100, 10)
             .await
@@ -1913,14 +1606,19 @@ mod tests {
             .unwrap();
         let mut mismatched = SignedAttestation {
             attestation: claim.attestation.clone(),
-            signatures: AttestationSignatures {
-                signatures: vec![WitnessSignature {
-                    witness_id: "verified".to_string(),
-                    signature: vec![1],
-                }],
-            },
+            signatures: vec![WitnessSignature {
+                witness_id: "verified".to_string(),
+                signed_at: 123,
+                signature: vec![1],
+            }],
         };
         mismatched.attestation.sequence += 1;
+        assert!(!storage
+            .complete_verified_job(&mismatched, &claim.lease_token, 109)
+            .await
+            .unwrap());
+        mismatched.attestation.sequence = claim.attestation.sequence;
+        mismatched.attestation.key_epoch += 1;
         assert!(!storage
             .complete_verified_job(&mismatched, &claim.lease_token, 109)
             .await
@@ -1928,12 +1626,11 @@ mod tests {
 
         let valid = SignedAttestation {
             attestation: claim.attestation,
-            signatures: AttestationSignatures {
-                signatures: vec![WitnessSignature {
-                    witness_id: "verified".to_string(),
-                    signature: vec![1],
-                }],
-            },
+            signatures: vec![WitnessSignature {
+                witness_id: "verified".to_string(),
+                signed_at: 123,
+                signature: vec![1],
+            }],
         };
         assert!(!storage
             .complete_verified_job(&valid, &claim.lease_token, 110)
@@ -1963,12 +1660,12 @@ mod tests {
     async fn invalid_integer_ranges_and_lease_overflow_are_rejected() {
         let storage = setup_test_db().await;
         assert!(storage
-            .reserve_job(&[33u8; 32], "network", u64::MAX)
+            .reserve_job(&[33u8; 32], "network", 1, u64::MAX)
             .await
             .is_err());
         let latest_db_time = i64::MAX as u64;
         storage
-            .reserve_job(&[34u8; 32], "network", latest_db_time)
+            .reserve_job(&[34u8; 32], "network", 1, latest_db_time)
             .await
             .unwrap();
         assert!(storage
@@ -1983,7 +1680,7 @@ mod tests {
         let storage = Storage::new(&url).await.unwrap();
         storage.migrate().await.unwrap();
         let hash = [41u8; 32];
-        storage.reserve_job(&hash, "network", 100).await.unwrap();
+        storage.reserve_job(&hash, "network", 1, 100).await.unwrap();
         let claim = storage
             .claim_job("network", 100, 30)
             .await
@@ -2004,18 +1701,18 @@ mod tests {
         // transaction, including deletion of the legacy fragment.
         let invalid = SignedAttestation {
             attestation: claim.attestation.clone(),
-            signatures: AttestationSignatures {
-                signatures: vec![
-                    WitnessSignature {
-                        witness_id: "duplicate".to_string(),
-                        signature: vec![1],
-                    },
-                    WitnessSignature {
-                        witness_id: "duplicate".to_string(),
-                        signature: vec![2],
-                    },
-                ],
-            },
+            signatures: vec![
+                WitnessSignature {
+                    witness_id: "duplicate".to_string(),
+                    signed_at: 123,
+                    signature: vec![1],
+                },
+                WitnessSignature {
+                    witness_id: "duplicate".to_string(),
+                    signed_at: 123,
+                    signature: vec![2],
+                },
+            ],
         };
         assert!(storage
             .complete_verified_job(&invalid, &claim.lease_token, 101)
@@ -2035,12 +1732,11 @@ mod tests {
 
         let valid = SignedAttestation {
             attestation: claim.attestation.clone(),
-            signatures: AttestationSignatures {
-                signatures: vec![WitnessSignature {
-                    witness_id: "verified".to_string(),
-                    signature: vec![9, 8, 7],
-                }],
-            },
+            signatures: vec![WitnessSignature {
+                witness_id: "verified".to_string(),
+                signed_at: 123,
+                signature: vec![9, 8, 7],
+            }],
         };
         assert!(storage
             .complete_verified_job(&valid, &claim.lease_token, 102)
@@ -2053,12 +1749,11 @@ mod tests {
 
         let replacement = SignedAttestation {
             attestation: claim.attestation,
-            signatures: AttestationSignatures {
-                signatures: vec![WitnessSignature {
-                    witness_id: "replacement".to_string(),
-                    signature: vec![6],
-                }],
-            },
+            signatures: vec![WitnessSignature {
+                witness_id: "replacement".to_string(),
+                signed_at: 123,
+                signature: vec![6],
+            }],
         };
         assert!(!storage
             .complete_verified_job(&replacement, &claim.lease_token, 103)
@@ -2066,7 +1761,7 @@ mod tests {
             .unwrap());
         let unchanged = storage.get_job(&hash).await.unwrap().unwrap();
         let unchanged = unchanged.signed_attestation.unwrap();
-        let AttestationSignatures { signatures } = unchanged.signatures;
+        let signatures = unchanged.signatures;
         assert_eq!(signatures[0].witness_id, "verified");
         assert_eq!(signatures[0].signature, vec![9, 8, 7]);
 
@@ -2081,16 +1776,15 @@ mod tests {
         reader.migrate().await.unwrap();
         let writer = Storage::new(&url).await.unwrap();
         let hash = [43u8; 32];
-        reader.reserve_job(&hash, "network", 100).await.unwrap();
+        reader.reserve_job(&hash, "network", 1, 100).await.unwrap();
         let claim = reader.claim_job("network", 100, 30).await.unwrap().unwrap();
         let signed = SignedAttestation {
             attestation: claim.attestation,
-            signatures: AttestationSignatures {
-                signatures: vec![WitnessSignature {
-                    witness_id: "verified".to_string(),
-                    signature: vec![7, 7],
-                }],
-            },
+            signatures: vec![WitnessSignature {
+                witness_id: "verified".to_string(),
+                signed_at: 123,
+                signature: vec![7, 7],
+            }],
         };
 
         let read_snapshots = async {
@@ -2103,7 +1797,7 @@ mod tests {
                     AttestationJobStatus::Confirmed => {
                         let result = snapshot.signed_attestation.unwrap();
                         assert_eq!(result.attestation, signed.attestation);
-                        let AttestationSignatures { signatures } = result.signatures;
+                        let signatures = result.signatures;
                         assert_eq!(signatures.len(), 1);
                         assert_eq!(signatures[0].witness_id, "verified");
                         assert_eq!(signatures[0].signature, vec![7, 7]);
@@ -2131,7 +1825,7 @@ mod tests {
     async fn retry_schedule_is_durable_and_exponential() {
         let storage = setup_test_db().await;
         let hash = [51u8; 32];
-        storage.reserve_job(&hash, "network", 100).await.unwrap();
+        storage.reserve_job(&hash, "network", 1, 100).await.unwrap();
         let first = storage
             .claim_job("network", 100, 20)
             .await
@@ -2174,7 +1868,7 @@ mod tests {
 
         let failed_hash = [52u8; 32];
         storage
-            .reserve_job(&failed_hash, "failed-network", 200)
+            .reserve_job(&failed_hash, "failed-network", 1, 200)
             .await
             .unwrap();
         let failed_claim = storage
@@ -2202,27 +1896,20 @@ mod tests {
         let storage = Storage::new(&url).await.unwrap();
         storage.migrate().await.unwrap();
 
-        let migration_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
-            .fetch_one(&storage.pool)
-            .await
-            .unwrap();
-        assert_eq!(migration_count, 1);
-        let migration_version: i64 = sqlx::query_scalar("SELECT version FROM _sqlx_migrations")
-            .fetch_one(&storage.pool)
-            .await
-            .unwrap();
-        assert_eq!(migration_version, 1);
+        let migrations: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(&storage.pool)
+                .await
+                .unwrap();
+        assert_eq!(migrations, [1, 2]);
 
         for table in [
             "attestations",
             "signatures",
             "batches",
             "batch_attestations",
-            "cross_anchors",
             "sequences",
-            "external_anchor_proofs",
             "signed_tree_heads",
-            "log_state",
         ] {
             let exists: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -2249,6 +1936,7 @@ mod tests {
             "next_attempt_at",
             "last_error",
             "completed_at",
+            "key_epoch",
         ] {
             assert!(attestation_sql.contains(column), "missing column {column}");
         }
@@ -2258,10 +1946,9 @@ mod tests {
             ("index", "idx_attestations_status"),
             ("index", "idx_attestations_network_sequence"),
             ("index", "idx_attestation_jobs_due"),
-            ("index", "idx_cross_anchors_batch"),
+            ("index", "idx_batch_attestations_hash"),
             ("index", "idx_sth_batch_id"),
             ("index", "idx_sth_network_latest"),
-            ("index", "idx_external_anchors_batch"),
             ("trigger", "attestations_status_insert"),
             ("trigger", "attestations_status_update"),
         ] {
@@ -2276,15 +1963,7 @@ mod tests {
             assert_eq!(exists, 1, "missing current {object_type} {name}");
         }
 
-        let legacy_table_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'cross_anchor_signatures'",
-        )
-        .fetch_one(&storage.pool)
-        .await
-        .unwrap();
-        assert_eq!(legacy_table_count, 0);
-
-        for table in ["aggregated_signatures", "aggregated_signers"] {
+        for table in ["cross_anchors", "external_anchor_proofs", "log_state"] {
             let exists: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
             )
@@ -2292,11 +1971,45 @@ mod tests {
             .fetch_one(&storage.pool)
             .await
             .unwrap();
-            assert_eq!(exists, 0, "removed aggregate table still exists: {table}");
+            assert_eq!(exists, 0, "removed table still exists: {table}");
         }
 
         storage.pool.close().await;
         remove_test_db(&path);
+    }
+
+    #[tokio::test]
+    async fn protocol_v2_migration_applies_after_baseline_with_rows() {
+        use sqlx::migrate::Migrate;
+
+        let storage = Storage::new("sqlite::memory:").await.unwrap();
+        {
+            let migrations = sqlx::migrate!("./migrations");
+            let mut conn = storage.pool.acquire().await.unwrap();
+            conn.ensure_migrations_table().await.unwrap();
+            conn.apply(migrations.iter().next().unwrap()).await.unwrap();
+            sqlx::query("INSERT INTO batches VALUES (1, 'network', X'00', 1, 2, 1, 2)")
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO signed_tree_heads VALUES (1, 'network', 2, zeroblob(32), 1, '{}', 2)",
+            )
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        }
+        storage.migrate().await.unwrap();
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('signed_tree_heads')")
+                .fetch_all(&storage.pool)
+                .await
+                .unwrap();
+        assert!(columns.iter().any(|name| name == "signatures_json"));
+        assert!(!columns.iter().any(|name| name == "signed_attestation_json"));
+        let sth = storage.get_latest_sth("network").await.unwrap().unwrap();
+        assert_eq!(sth.tree_head.key_epoch, 0);
+        assert!(sth.signatures.is_empty());
     }
 
     #[tokio::test]
@@ -2316,13 +2029,13 @@ mod tests {
                         timestamp: 1700000000,
                         network_id: "test-network".to_string(),
                         sequence: 1,
+                        key_epoch: u64::MAX,
                     },
-                    signatures: AttestationSignatures {
-                        signatures: vec![WitnessSignature {
-                            witness_id: witness_id.to_string(),
-                            signature: signature.clone(),
-                        }],
-                    },
+                    signatures: vec![WitnessSignature {
+                        witness_id: witness_id.to_string(),
+                        signed_at: 123,
+                        signature: signature.clone(),
+                    }],
                 },
                 None,
             )
@@ -2343,9 +2056,11 @@ mod tests {
         assert_eq!(stored, (witness_id.to_string(), signature.clone()));
 
         let retrieved = second.get_attestation(&hash).await.unwrap().unwrap();
-        let AttestationSignatures { signatures } = retrieved.signatures;
+        assert_eq!(retrieved.attestation.key_epoch, u64::MAX);
+        let signatures = retrieved.signatures;
         assert_eq!(signatures.len(), 1);
         assert_eq!(signatures[0].witness_id, witness_id);
+        assert_eq!(signatures[0].signed_at, 123);
         assert_eq!(signatures[0].signature, signature);
 
         second.pool.close().await;
@@ -2405,7 +2120,7 @@ mod tests {
         assert_eq!(retrieved.attestation.network_id, "test-network");
 
         // Check signatures
-        let AttestationSignatures { signatures } = &retrieved.signatures;
+        let signatures = &retrieved.signatures;
         assert_eq!(signatures.len(), 2);
         assert_eq!(signatures[0].witness_id, "witness-1");
         assert_eq!(signatures[1].witness_id, "witness-2");
@@ -2475,11 +2190,13 @@ mod tests {
 
         // Store some attestations first
         let mut hashes = Vec::new();
+        let mut leaves = Vec::new();
         for i in 0..3 {
             let mut hash = [0u8; 32];
             hash[0] = i;
             hashes.push(hash);
             let signed = create_test_attestation(hash, i as u64);
+            leaves.push(receipt_leaf(&signed.attestation));
             storage.store_attestation(&signed, None).await.unwrap();
         }
 
@@ -2487,21 +2204,22 @@ mod tests {
         let batch = AttestationBatch {
             id: 0, // Will be assigned
             network_id: "test-network".to_string(),
-            merkle_root: MerkleTree::new(hashes.clone()).root(),
+            merkle_root: merkle_tree_hash(&leaves),
             period_start: 1700000000,
             period_end: 1700003600,
             attestation_count: 3,
         };
 
+        let mut invalid_batch = batch.clone();
+        invalid_batch.merkle_root = merkle_tree_hash(&hashes);
+        assert!(storage.store_batch(&invalid_batch, &hashes).await.is_err());
+        assert_eq!(storage.count_batches().await.unwrap(), 0);
         let batch_id = storage.store_batch(&batch, &hashes).await.unwrap();
         assert!(batch_id > 0);
 
         // Verify batch was stored
         let retrieved = storage.get_batch(batch_id).await.unwrap().unwrap();
-        assert_eq!(
-            retrieved.merkle_root,
-            MerkleTree::new(hashes.clone()).root()
-        );
+        assert_eq!(retrieved.merkle_root, merkle_tree_hash(&leaves));
         assert_eq!(retrieved.attestation_count, 3);
 
         // Verify attestations are linked to batch
@@ -2521,7 +2239,7 @@ mod tests {
             let storage = Storage::new(&url).await.unwrap();
             storage.migrate().await.unwrap();
             let reserved = storage
-                .reserve_job(&old_hash, "test-network", 1)
+                .reserve_job(&old_hash, "test-network", 1, 1)
                 .await
                 .unwrap();
             let claim = storage
@@ -2538,7 +2256,7 @@ mod tests {
         storage.migrate().await.unwrap();
         let new_hash = [72u8; 32];
         storage
-            .reserve_job(&new_hash, "test-network", 2)
+            .reserve_job(&new_hash, "test-network", 1, 2)
             .await
             .unwrap();
         let new_claim = storage
@@ -2560,17 +2278,17 @@ mod tests {
             .unwrap();
         assert_eq!(first_candidates.len(), 1);
         assert_eq!(first_candidates[0].attestation.hash, new_hash);
-        let first_leaves = vec![new_hash];
+        let new_leaf = receipt_leaf(&new_claim.attestation);
         let first_batch = AttestationBatch {
             id: 0,
             network_id: "test-network".to_string(),
-            merkle_root: MerkleTree::new(first_leaves.clone()).root(),
+            merkle_root: merkle_tree_hash(&[new_leaf]),
             period_start: 1,
             period_end: 3,
             attestation_count: 1,
         };
         storage
-            .store_batch(&first_batch, &first_leaves)
+            .store_batch(&first_batch, &[new_hash])
             .await
             .unwrap();
         storage.pool.close().await;
@@ -2594,7 +2312,7 @@ mod tests {
 
         let retryable_hash = [73u8; 32];
         storage
-            .reserve_job(&retryable_hash, "test-network", 200)
+            .reserve_job(&retryable_hash, "test-network", 1, 200)
             .await
             .unwrap();
         let retryable_claim = storage
@@ -2609,7 +2327,7 @@ mod tests {
 
         let failed_hash = [74u8; 32];
         storage
-            .reserve_job(&failed_hash, "test-network", 201)
+            .reserve_job(&failed_hash, "test-network", 1, 201)
             .await
             .unwrap();
         let failed_claim = storage
@@ -2624,7 +2342,7 @@ mod tests {
 
         let pending_hash = [75u8; 32];
         storage
-            .reserve_job(&pending_hash, "test-network", 203)
+            .reserve_job(&pending_hash, "test-network", 1, 203)
             .await
             .unwrap();
 
@@ -2640,22 +2358,22 @@ mod tests {
             vec![old_hash]
         );
         assert_eq!(candidates[0].attestation.timestamp, 1);
-        let second_leaves = vec![old_hash];
+        let old_leaf = receipt_leaf(&candidates[0].attestation);
         let second_batch = AttestationBatch {
             id: 0,
             network_id: "test-network".to_string(),
-            merkle_root: MerkleTree::new(second_leaves.clone()).root(),
+            merkle_root: merkle_tree_hash(&[old_leaf]),
             period_start: 3,
             period_end: 203,
             attestation_count: 1,
         };
         storage
-            .store_batch(&second_batch, &second_leaves)
+            .store_batch(&second_batch, &[old_hash])
             .await
             .unwrap();
         assert_eq!(
             storage.get_log_leaves("test-network").await.unwrap(),
-            vec![new_hash, old_hash]
+            vec![new_leaf, old_leaf]
         );
 
         storage.pool.close().await;
@@ -2669,16 +2387,16 @@ mod tests {
         first.migrate().await.unwrap();
         let second = Storage::new(&url).await.unwrap();
         let hashes = [[81u8; 32], [82u8; 32]];
+        let mut leaves = Vec::new();
         for (index, hash) in hashes.iter().enumerate() {
+            let receipt = create_test_attestation(*hash, index as u64 + 1);
+            leaves.push(receipt_leaf(&receipt.attestation));
             first
-                .store_attestation(
-                    &create_test_attestation(*hash, index as u64 + 1),
-                    Some("confirmed"),
-                )
+                .store_attestation(&receipt, Some("confirmed"))
                 .await
                 .unwrap();
         }
-        let root = MerkleTree::new(hashes.to_vec()).root();
+        let root = merkle_tree_hash(&leaves);
         let batch = AttestationBatch {
             id: 0,
             network_id: "test-network".to_string(),
@@ -2735,7 +2453,10 @@ mod tests {
         let batch = AttestationBatch {
             id: 0,
             network_id: "test-network".to_string(),
-            merkle_root: MerkleTree::new(hashes.to_vec()).root(),
+            merkle_root: merkle_tree_hash(&[
+                receipt_leaf(&create_test_attestation(confirmed_hash, 1).attestation),
+                receipt_leaf(&create_test_attestation(pending_hash, 2).attestation),
+            ]),
             period_start: 1,
             period_end: 2,
             attestation_count: 2,
@@ -2777,7 +2498,7 @@ mod tests {
         let batch = AttestationBatch {
             id: 0,
             network_id: "test-network".to_string(),
-            merkle_root: MerkleTree::new(vec![hash]).root(),
+            merkle_root: merkle_tree_hash(&[receipt_leaf(&signed.attestation)]),
             period_start: 1700000000,
             period_end: 1700003600,
             attestation_count: 1,
@@ -2794,7 +2515,7 @@ mod tests {
 
         assert_eq!(info.0, batch_id);
         assert_eq!(info.1, 0); // merkle_index
-        assert_eq!(info.2, MerkleTree::new(vec![hash]).root()); // merkle_root
+        assert_eq!(info.2, batch.merkle_root);
     }
 
     #[tokio::test]
@@ -2837,7 +2558,7 @@ mod tests {
         let batch = AttestationBatch {
             id: 0,
             network_id: "test-network".to_string(),
-            merkle_root: MerkleTree::new(vec![hash]).root(),
+            merkle_root: merkle_tree_hash(&[receipt_leaf(&signed.attestation)]),
             period_start: 1700000000,
             period_end: 1700003600,
             attestation_count: 1,
@@ -2923,7 +2644,7 @@ mod tests {
             .unwrap();
         storage.migrate().await.unwrap();
         let hash = [124u8; 32];
-        let original = storage.reserve_job(&hash, "network", 100).await.unwrap();
+        let original = storage.reserve_job(&hash, "network", 1, 100).await.unwrap();
         assert!(storage
             .claim_job("network", 100, 5)
             .await
@@ -2932,7 +2653,7 @@ mod tests {
 
         storage.expire_stale_jobs(131).await.unwrap();
         let duplicate = storage
-            .reserve_job(&hash, "other-network", 131)
+            .reserve_job(&hash, "other-network", 1, 131)
             .await
             .unwrap();
         assert!(!duplicate.created);
@@ -2962,8 +2683,8 @@ mod tests {
         let second_timestamp = first_timestamp + 1;
 
         let (first_result, second_result) = tokio::join!(
-            first.reserve_job(&first_hash, "network-a", first_timestamp),
-            second.reserve_job(&second_hash, "network-b", second_timestamp),
+            first.reserve_job(&first_hash, "network-a", 1, first_timestamp),
+            second.reserve_job(&second_hash, "network-b", 1, second_timestamp),
         );
 
         let (winner, winner_hash, winner_network, winner_timestamp, loser_hash, loser_network) =
@@ -3041,12 +2762,12 @@ mod tests {
         let first_hash = [125u8; 32];
         let duplicate_hash = [126u8; 32];
         first
-            .reserve_job(&first_hash, "network", 100)
+            .reserve_job(&first_hash, "network", 1, 100)
             .await
             .unwrap();
         let (duplicate, rejected) = tokio::join!(
-            second.reserve_job(&first_hash, "other-network", 101),
-            second.reserve_job(&duplicate_hash, "network", 101),
+            second.reserve_job(&first_hash, "other-network", 1, 101),
+            second.reserve_job(&duplicate_hash, "network", 1, 101),
         );
         assert!(!duplicate.unwrap().created);
         assert!(matches!(rejected, Err(ReserveJobError::Capacity)));

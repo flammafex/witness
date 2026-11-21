@@ -17,14 +17,13 @@ use schemars::schema::{RootSchema, Schema};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use witness_core::types::{AttestationJobResponse, AttestationJobStatus, CreateAttestationRequest};
 use witness_core::{
-    Attestation, AttestationBatch, AttestationEvent, AttestationSignatures, BatchInclusion,
-    CrossAnchor, ExternalAnchorProof, FederationVerificationConfig, LogConsistencyProof,
-    LogInclusionProofResponse, MerkleProof, MerkleProofResponse, NetworkConfig,
-    NetworkConfigPublic, NetworkVerificationConfig, PeerNetworkVerificationInfo, ProofBundle,
-    ProofBundleVerification, ProofVerificationConfig, SignatureScheme, SignedAttestation,
-    SignedTreeHead, TimestampRequest, TimestampResponse, TreeHead, VerificationLevel,
+    Attestation, AttestationBatch, AttestationEvent, AttestationJobResponse, AttestationJobStatus,
+    CheckpointSignRequest, CheckpointState, CreateAttestationRequest, KeyHistory, KeySet,
+    KeyTransition, KeyTransitionBody, LogCheckpointRef, LogConsistencyProof, LogInclusionProof,
+    MerkleProof, NetworkConfig, NetworkConfigPublic, NetworkVerificationConfig, ProofBundle,
+    ProofBundleVerification, ReceiptVerification, Retirement, SignRequest, SignResponse,
+    SignatureScheme, SignedAttestation, SignedTreeHead, TimePolicy, TransitionReason, TreeHead,
     VerificationWitnessInfo, VerifyRequest, VerifyResponse, WitnessInfo, WitnessSignature,
 };
 
@@ -78,34 +77,6 @@ fn mark_u64_ts_types(value: &mut serde_json::Value) {
     }
 }
 
-/// Schemars derives the fields of the strict multisig object, but it cannot
-/// describe the custom deserializer's rejection of the retired aggregate
-/// discriminator keys. Mark those properties as impossible so both JSON
-/// Schema validation and json-schema-to-typescript reject their presence,
-/// including null values and mixed payloads. Unknown non-discriminator keys
-/// remain allowed for forward compatibility.
-fn harden_attestation_signatures_schema(value: &mut serde_json::Value) {
-    let Some(properties) = value
-        .get_mut("definitions")
-        .and_then(serde_json::Value::as_object_mut)
-        .and_then(|definitions| definitions.get_mut("AttestationSignatures"))
-        .and_then(|schema| schema.get_mut("properties"))
-        .and_then(serde_json::Value::as_object_mut)
-    else {
-        return;
-    };
-
-    if !properties.contains_key("signatures") {
-        return;
-    }
-
-    for property in ["signature", "signers"] {
-        properties
-            .entry(property.to_string())
-            .or_insert_with(|| serde_json::json!({ "not": {}, "tsType": "never" }));
-    }
-}
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut root = RootSchema {
         meta_schema: None,
@@ -128,38 +99,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     add::<NetworkConfigPublic>(&mut root, "NetworkConfigPublic");
     add::<NetworkVerificationConfig>(&mut root, "NetworkVerificationConfig");
     add::<VerificationWitnessInfo>(&mut root, "VerificationWitnessInfo");
-    add::<FederationVerificationConfig>(&mut root, "FederationVerificationConfig");
-    add::<PeerNetworkVerificationInfo>(&mut root, "PeerNetworkVerificationInfo");
+    add::<TimePolicy>(&mut root, "TimePolicy");
     add::<AttestationJobResponse>(&mut root, "AttestationJobResponse");
     add::<AttestationJobStatus>(&mut root, "AttestationJobStatus");
     add::<VerifyResponse>(&mut root, "VerifyResponse");
     add::<VerifyRequest>(&mut root, "VerifyRequest");
     add::<CreateAttestationRequest>(&mut root, "CreateAttestationRequest");
-    add::<TimestampRequest>(&mut root, "TimestampRequest");
-    add::<TimestampResponse>(&mut root, "TimestampResponse");
     add::<AttestationEvent>(&mut root, "AttestationEvent");
-    add::<MerkleProofResponse>(&mut root, "MerkleProofResponse");
-    add::<LogInclusionProofResponse>(&mut root, "LogInclusionProofResponse");
-
-    // Signature schemes.
-    add::<AttestationSignatures>(&mut root, "AttestationSignatures");
+    add::<SignRequest>(&mut root, "SignRequest");
+    add::<SignResponse>(&mut root, "SignResponse");
+    add::<CheckpointSignRequest>(&mut root, "CheckpointSignRequest");
+    add::<CheckpointState>(&mut root, "CheckpointState");
     add::<SignatureScheme>(&mut root, "SignatureScheme");
+    add::<ReceiptVerification>(&mut root, "ReceiptVerification");
 
     // Merkle / log.
     add::<MerkleProof>(&mut root, "MerkleProof");
     add::<SignedTreeHead>(&mut root, "SignedTreeHead");
     add::<TreeHead>(&mut root, "TreeHead");
     add::<LogConsistencyProof>(&mut root, "LogConsistencyProof");
+    add::<LogInclusionProof>(&mut root, "LogInclusionProof");
+    add::<AttestationBatch>(&mut root, "AttestationBatch");
 
-    // Federation / external anchors.
+    // Key history and offline verification.
+    add::<KeySet>(&mut root, "KeySet");
+    add::<LogCheckpointRef>(&mut root, "LogCheckpointRef");
+    add::<TransitionReason>(&mut root, "TransitionReason");
+    add::<KeyTransitionBody>(&mut root, "KeyTransitionBody");
+    add::<KeyTransition>(&mut root, "KeyTransition");
+    add::<KeyHistory>(&mut root, "KeyHistory");
+    add::<Retirement>(&mut root, "Retirement");
     add::<ProofBundle>(&mut root, "ProofBundle");
     add::<ProofBundleVerification>(&mut root, "ProofBundleVerification");
-    add::<ProofVerificationConfig>(&mut root, "ProofVerificationConfig");
-    add::<VerificationLevel>(&mut root, "VerificationLevel");
-    add::<BatchInclusion>(&mut root, "BatchInclusion");
-    add::<CrossAnchor>(&mut root, "CrossAnchor");
-    add::<AttestationBatch>(&mut root, "AttestationBatch");
-    add::<ExternalAnchorProof>(&mut root, "ExternalAnchorProof");
 
     // Shared TypeScript alias used by every Rust `u64` wire field. Keep this
     // separate from ordinary bounded integer fields (`usize`, `u32`, etc.).
@@ -221,7 +192,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let schema_path = schema_dir.join("schema.json");
 
     let mut document = serde_json::to_value(&root)?;
-    harden_attestation_signatures_schema(&mut document);
     mark_u64_ts_types(&mut document);
     let json = serde_json::to_string_pretty(&document)?;
     std::fs::write(&schema_path, json + "\n")?;
@@ -232,33 +202,4 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         schema_path.display()
     );
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::harden_attestation_signatures_schema;
-    use serde_json::json;
-
-    #[test]
-    fn strict_multisig_schema_forbids_aggregate_keys_including_null() {
-        let mut schema = json!({
-            "definitions": {
-                "AttestationSignatures": {
-                    "properties": { "signatures": { "type": "array" } },
-                    "required": ["signatures"],
-                    "type": "object"
-                }
-            }
-        });
-
-        harden_attestation_signatures_schema(&mut schema);
-
-        let properties = schema["definitions"]["AttestationSignatures"]["properties"]
-            .as_object()
-            .unwrap();
-        for property in ["signature", "signers"] {
-            assert_eq!(properties[property]["not"], json!({}));
-            assert_eq!(properties[property]["tsType"], "never");
-        }
-    }
 }

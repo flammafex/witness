@@ -1,82 +1,116 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { LogInclusionProofResponse, U64 } from '../src/types.generated';
-import type { WasmResult } from '../src/wasm/loader';
-import { VerificationError } from '../src/errors';
-
-const { verifySignedTreeHead, verifyInclusionPathOnly } = vi.hoisted(() => ({
-  verifySignedTreeHead: vi.fn((): WasmResult<number> => ({ ok: 1 })),
-  verifyInclusionPathOnly: vi.fn((leafHex: string) => ({ ok: leafHex === '00'.repeat(32) })),
-}));
-
-vi.mock('../src/wasm/loader', () => ({
-  getLoadedModule: () => ({ verifySignedTreeHead, verifyInclusionPathOnly }),
-}));
-
+import { generateKeyPairSync, sign } from 'node:crypto';
+import { beforeAll, describe, expect, it } from 'vitest';
+import type {
+  Attestation, KeyHistory, KeyTransitionBody, LogInclusionProof, NetworkVerificationConfig,
+  ProofBundle, WitnessSignature,
+} from '../src/types.generated';
+import { stringifyWitnessJson as json } from '../src/json';
 import { WitnessVerifier } from '../src/verify/index';
+import { loadWitnessCore, type WasmResult, type WitnessCoreModule } from '../src/wasm/loader';
 
-const HASH = '00'.repeat(32);
+let core: WitnessCoreModule;
+beforeAll(async () => { core = await loadWitnessCore(); });
 
-function makeProof(proofTreeSize: U64, sthTreeSize: U64): LogInclusionProofResponse {
+function unwrap<T>(result: WasmResult<T>): T {
+  if ('err' in result) throw new Error(result.err.message);
+  return result.ok;
+}
+
+function signer(id: string) {
+  const keypair = generateKeyPairSync('ed25519');
+  const pubkey = keypair.publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('hex');
   return {
-    audit_path: [],
-    leaf_index: 0,
-    tree_size: proofTreeSize,
-    sth: {
-      tree_head: {
-        network_id: 'net',
-        root_hash: HASH,
-        timestamp: 1,
-        tree_size: sthTreeSize,
-      },
-      signed_attestation: {
-        attestation: {
-          hash: HASH,
-          network_id: 'net',
-          sequence: 1,
-          timestamp: 1,
-        },
-        signatures: { signatures: [] },
-      },
+    witness: { id, pubkey },
+    sign(message: string, time: number): WitnessSignature {
+      return {
+        witness_id: id,
+        signed_at: time,
+        signature: sign(null, Buffer.from(message, 'hex'), keypair.privateKey).toString('hex'),
+      };
     },
   };
 }
 
-function verifier(): WitnessVerifier {
-  return new WitnessVerifier({ id: 'net', threshold: 1, witnesses: [] });
+function fixture() {
+  const old = signer('old');
+  const next = signer('next');
+  const genesis: NetworkVerificationConfig = {
+    id: 'test-net', key_epoch: 1, threshold: 1, witnesses: [old.witness],
+  };
+  const current = { ...genesis, key_epoch: 2, witnesses: [next.witness] };
+  const attestation: Attestation = {
+    hash: '34'.repeat(32), key_epoch: 1, network_id: genesis.id, sequence: 7, timestamp: 100,
+  };
+  const [receiptMessage, leaf] = unwrap(core.receiptEncoding(json(attestation), 105));
+  const signed = { attestation, signatures: [old.sign(receiptMessage, 105)] };
+  const treeHead = {
+    network_id: genesis.id, key_epoch: 1, tree_size: 1, timestamp: 106,
+    root_hash: unwrap(core.merkleTreeHash(json([leaf]))),
+  };
+  const [, checkpointMessage] = unwrap(core.checkpointEncoding(json(treeHead), 107));
+  const proof: LogInclusionProof = {
+    tree_size: 1, leaf_index: 0, audit_path: [],
+    sth: { tree_head: treeHead, signatures: [old.sign(checkpointMessage, 107)] },
+  };
+  const history = (compromised: boolean): KeyHistory => {
+    const body: KeyTransitionBody = {
+      network_id: genesis.id, from_epoch: 1, from_key_set_digest: unwrap(core.keySetDigest(json(genesis))),
+      to: { key_epoch: 2, threshold: 1, witnesses: current.witnesses }, effective_at: 110,
+      reason: compromised ? 'compromise' : 'routine',
+      final_checkpoint: compromised ? { tree_size: 1, root_hash: treeHead.root_hash } : null,
+    };
+    const [, message] = unwrap(core.keyTransitionEncoding(json(body), 111));
+    return {
+      genesis,
+      transitions: [{ body, old_signatures: [old.sign(message, 111)], new_signatures: [next.sign(message, 111)] }],
+    };
+  };
+  return { genesis, current, signed, proof, history };
 }
 
-describe('WitnessVerifier.verifyLogInclusion', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-  });
-
-  it('accepts equivalent safe-number and bigint tree sizes', () => {
-    expect(() => verifier().verifyLogInclusion(makeProof(1, 1n), HASH)).not.toThrow();
-    expect(() => verifier().verifyLogInclusion(makeProof(1n, 1), HASH)).not.toThrow();
-  });
-
-  it('still rejects mismatches and invalid u64 values', () => {
-    expect(() => verifier().verifyLogInclusion(makeProof(1, 2n), HASH)).toThrow(
-      VerificationError,
+describe('protocol v2 proof verification', () => {
+  it('binds log inclusion to the exact receipt record and authenticates the checkpoint', () => {
+    const { signed, proof, genesis } = fixture();
+    const verifier = new WitnessVerifier(genesis);
+    expect(() => verifier.verifyLogInclusion(proof, signed)).not.toThrow();
+    expect(() => verifier.verifyLogInclusion({ ...proof, tree_size: 1n }, signed.attestation)).not.toThrow();
+    expect(() => verifier.verifyLogInclusion({ ...proof, tree_size: 2n }, signed)).toThrow(
+      expect.objectContaining({ reason: 'invalid-proof' }),
     );
-    expect(() => verifier().verifyLogInclusion(makeProof(-1 as U64, 1), HASH)).toThrow(TypeError);
-    expect(() =>
-      verifier().verifyLogInclusion(makeProof(1, 18_446_744_073_709_551_616n), HASH),
-    ).toThrow(TypeError);
-    expect(verifyInclusionPathOnly).not.toHaveBeenCalled();
+    expect(() => verifier.verifyLogInclusion(proof, { ...signed.attestation, sequence: 8 })).toThrow(
+      expect.objectContaining({ reason: 'invalid-proof' }),
+    );
+    expect(() => verifier.verifyLogInclusion({ ...proof, sth: { ...proof.sth, signatures: [] } }, signed))
+      .toThrow(expect.objectContaining({ reason: 'sub-threshold' }));
   });
 
-  it('rejects an unauthenticated STH even when the leaf and path would verify', () => {
-    verifySignedTreeHead.mockReturnValueOnce({
-      err: { reason: 'bad-signature', message: 'invalid STH signature' },
+  it('authenticates an old receipt through a routine transition and rejects bad inclusion', () => {
+    const { signed, proof, current, history } = fixture();
+    const verifier = new WitnessVerifier(current, history(false));
+    expect(verifier.verifyForHash(signed, signed.attestation.hash).signed_at_latest).toBe(105);
+    expect(verifier.verifyBundle({ signed_attestation: signed, log_inclusion: proof })).toMatchObject({
+      anchored_by_key_transition: false, existed_no_later_than: 105, log_tree_size: 1,
     });
-    expect(() => verifier().verifyLogInclusion(makeProof(1, 1), HASH)).toThrow(VerificationError);
-    expect(verifyInclusionPathOnly).not.toHaveBeenCalled();
+    expect(() => verifier.verifyBundle({ signed_attestation: signed, log_inclusion: { ...proof, leaf_index: 1 } }))
+      .toThrow(expect.objectContaining({ reason: 'invalid-proof' }));
+    const wrong = new WitnessVerifier({ ...current, id: 'wrong-net' }, history(false));
+    expect(() => wrong.verifyBundle({ signed_attestation: signed })).toThrow(
+      expect.objectContaining({ reason: 'invalid-key-history' }),
+    );
   });
 
-  it('checks the path against the supplied leaf, not a value from the response', () => {
-    const otherLeaf = '01'.repeat(32);
-    expect(() => verifier().verifyLogInclusion(makeProof(1, 1), otherLeaf)).toThrow(VerificationError);
-    expect(verifyInclusionPathOnly).toHaveBeenCalledWith(otherLeaf, 0, 1, '[]', HASH);
+  it('requires compromise anchoring and reports the transition time, not the old signer time', () => {
+    const { signed, proof, current, history } = fixture();
+    const verifier = new WitnessVerifier(current, history(true));
+    expect(() => verifier.verifyAttestation(signed)).toThrow(
+      expect.objectContaining({ reason: 'epoch-compromised' }),
+    );
+    const bundle: ProofBundle = { signed_attestation: signed };
+    expect(() => verifier.verifyBundle(bundle)).toThrow(expect.objectContaining({ reason: 'epoch-compromised' }));
+    // No old checkpoint signatures are needed; the transition authenticates its root.
+    bundle.log_inclusion = { ...proof, sth: { ...proof.sth, signatures: [] } };
+    expect(verifier.verifyBundle(bundle)).toMatchObject({
+      anchored_by_key_transition: true, existed_no_later_than: 110, receipt: { signed_at_latest: 105 },
+    });
   });
 });

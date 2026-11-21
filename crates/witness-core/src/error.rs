@@ -14,8 +14,23 @@ pub enum WitnessError {
     #[error("Invalid verification configuration: {0}")]
     InvalidVerificationConfig(String),
 
-    #[error("Attestation network_id mismatch: expected {expected}, got {actual}")]
+    #[error("Network ID mismatch: expected {expected}, got {actual}")]
     NetworkIdMismatch { expected: String, actual: String },
+
+    #[error("Key epoch mismatch: expected {expected}, got {actual}")]
+    KeyEpochMismatch { expected: u64, actual: u64 },
+
+    #[error("Key epoch {epoch} was retired due to compromise")]
+    EpochCompromised { epoch: u64 },
+
+    #[error("Unknown key epoch {0}")]
+    UnknownKeyEpoch(u64),
+
+    #[error("Invalid key history: {0}")]
+    InvalidKeyHistory(String),
+
+    #[error("Invalid proof: {0}")]
+    InvalidProof(String),
 
     #[error("Invalid hash format: {0}")]
     InvalidHash(String),

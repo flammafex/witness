@@ -1,70 +1,31 @@
 # Receipt signature verification
 
-For a standalone signed receipt, verify against a public-key file you keep and
-the file you expect it to cover:
+Verify a saved `SignedAttestation` or confirmed job snapshot:
 
 ```bash
-witness verify signed-attestation.json \
-  --network-config pinned-network.json \
-  --data document.pdf
-
-# or with a known digest, JSON output
-witness verify signed-attestation.json \
-  --network-config pinned-network.json \
-  --hash <sha256-hex> --output json
+witness verify receipt.json --network-config pinned-network.json --data document.pdf
 ```
 
-The file may be a standalone `SignedAttestation` or a saved
-`AttestationJobResponse` whose status is `confirmed`. Pending, retryable, and
-failed job snapshots are rejected. To extract a signed object for inspection:
+Use `--hash "$HASH"` instead of `--data` if you already have the expected
+SHA-256 digest. Without either option the CLI checks the signature but
+does not compare the receipt to your file. `--output json` returns a
+machine-readable verdict and preserves the nonzero exit status on failure.
 
-```bash
-jq '.signed_attestation' job.json > signed-attestation.json
-```
+The verifier checks the network and key epoch, rejects duplicate and
+unknown signer IDs, and counts distinct valid Ed25519 signatures whose
+`signed_at` is within `time_policy.max_skew_secs` of the gateway timestamp.
+The count must meet the majority threshold. The CLI reports "existed
+no later than" using the latest counted `signed_at`, assuming at least
+one honest counted signer and allowing for clock error.
 
-## Where the public keys come from
+Unless you supply `--key-history FILE`, the CLI tries `GET /v1/key-history`
+even when the receipt matches the pin's epoch, so it can detect later
+retirement. A fetched history that does not verify against the pin is an
+error. If fetching fails and the receipt matches the pin's epoch, the CLI
+warns and falls back to that pin alone; JSON reports `key_history: "unchecked"`.
+A receipt from an epoch known to be compromised requires
+[proof bundle verification](verify-a-proof.md) and an independently re-pinned
+key file.
 
-`witness verify` requires exactly one of:
-
-- `--network-config <file>`: the signer public keys and minimum signature count
-  from a file you obtained through a channel other than the gateway (for
-  example, `GET /v1/network` saved once and reviewed, or `network.json` with
-  the `auth_token` values removed). Operator `network.json` files are accepted.
-- `--trust-gateway`: fetch `/v1/network` from the gateway on this run. This
-  checks the signatures locally but trusts the gateway to report the right keys;
-  a compromised gateway could present its own keys. The output marks this as
-  `trust: gateway`.
-
-## Binding the receipt to your file
-
-Without `--hash` or `--data`, a valid result only says that *some* hash was
-signed; the command prints that hash. With them, a receipt for any other hash is
-rejected as `INVALID`.
-
-Failed verification is reported as `INVALID` in text or `{"valid": false}` in
-JSON, and exits non-zero in both modes. For proof bundles and log inclusion, use
-`verify-proof` (see [Verify a proof](verify-a-proof.md)).
-
-## Signature shapes
-
-An Ed25519 network uses:
-
-```json
-{"signatures":[{"witness_id":"w1","signature":"<hex>"}]}
-```
-
-The shape must match `signature_scheme` in the verification configuration.
-Signatures, public keys, and hashes are lowercase hex on the documented wire
-format. The verifier rejects ambiguous signature objects, duplicate signers,
-unknown signers, malformed keys or signatures, network-ID mismatches, and
-fewer than the configured minimum number of valid signatures. Legacy BLS
-configurations and aggregate receipts are unsupported and rejected during
-configuration or receipt decoding.
-
-`VALID` means the supplied public keys verify the signed record, the minimum
-signature count is met, and (if requested) the hash matches. It does not
-authenticate where the key file came from, prove content ownership, or
-establish exact UTC time: signers accept a gateway-proposed timestamp within
-their clock tolerance (default ±300 s). The gateway's `POST /v1/verify` response
-is non-authoritative; local verification against a reviewed key file is
-preferred.
+`--trust-gateway` explicitly uses the gateway's chosen keys instead of a
+pin. It is suitable for a local demo, not independent verification.

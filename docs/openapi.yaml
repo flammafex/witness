@@ -4,7 +4,7 @@ info:
   description: |-
     Client-facing HTTP API for the Witness m-of-N co-signing gateway.
 
-    All hashes and signatures are lowercase hex strings (no `0x` prefix). `AttestationSignatures` contains the ordinary Ed25519 signatures from each witness. See docs/sdk-enhancement-spec.md §3.4–3.5 for the normative encoding rules.
+    All hashes and signatures are lowercase hex strings (no `0x` prefix). Receipt and checkpoint signatures each bind an individual signer's `signed_at` time. See docs/architecture/protocol-v2.md for normative encoding rules.
 
     Operator-facing routes (`/metrics`, `/admin/*`) are intentionally not documented here. The WebSocket event stream is documented in docs/asyncapi.yaml.
   contact:
@@ -12,7 +12,7 @@ info:
   license:
     name: Apache-2.0
     identifier: Apache-2.0
-  version: 0.8.6
+  version: 0.10.0
 paths:
   /health:
     get:
@@ -26,29 +26,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HealthResponse'
-  /v1/anchors/{hash}:
-    get:
-      tags:
-      - super::routes
-      operationId: get_anchors_handler
-      parameters:
-      - name: hash
-        in: path
-        description: Hex-encoded SHA-256 hash (64 lowercase hex chars)
-        required: true
-        schema:
-          type: string
-      responses:
-        '200':
-          description: External anchor proofs (empty array if the attestation is known but not yet batched)
-          content:
-            application/json:
-              schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/ExternalAnchorProof'
-        '404':
-          description: Unknown attestation
   /v1/attestations:
     post:
       tags:
@@ -104,10 +81,8 @@ paths:
       - super::routes
       summary: Return a self-contained [`ProofBundle`] for a hash.
       description: |-
-        The bundle includes the home network's threshold-signed attestation,
-        merkle inclusion proof (if batched), peer cross-anchors, and external
-        anchor proofs.  Clients can verify the bundle offline against the
-        network configurations using [`witness_core::verify_proof_bundle`].
+        The bundle includes the threshold-signed receipt and, when covered by a
+        published checkpoint, its inclusion proof under the latest checkpoint.
       operationId: get_proof_bundle_handler
       parameters:
       - name: hash
@@ -137,6 +112,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/NetworkConfigPublic'
+  /v1/key-history:
+    get:
+      tags:
+      - super::routes
+      operationId: key_history_handler
+      responses:
+        '200':
+          description: Public key history; verify against a pinned configuration
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KeyHistory'
+        '429':
+          description: Rate limited
   /v1/log/consistency:
     get:
       tags:
@@ -177,8 +166,8 @@ paths:
       tags:
       - super::routes
       summary: |-
-        RFC 9162 §4.11 GetProofByHash: inclusion proof for `hash` against the
-        STH at `tree_size`.
+        RFC 9162 inclusion proof for the receipt identified by `hash`, against
+        the signed checkpoint at `tree_size`.
       operationId: get_log_proof_handler
       parameters:
       - name: hash
@@ -197,11 +186,11 @@ paths:
           minimum: 0
       responses:
         '200':
-          description: Log inclusion proof
+          description: Log inclusion proof for the receipt leaf
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/LogInclusionProofResponse'
+                $ref: '#/components/schemas/LogInclusionProof'
         '404':
           description: Hash not in the log at this tree size
   /v1/log/sth:
@@ -209,8 +198,8 @@ paths:
       tags:
       - super::routes
       summary: |-
-        Latest signed tree head for the gateway's home network.  Returns 404 if
-        no batches have closed yet (the log is empty).
+        Latest signed tree head for the gateway's home network. Returns 404 if
+        no checkpoint has been published yet.
       operationId: get_latest_sth_handler
       responses:
         '200':
@@ -220,7 +209,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/SignedTreeHead'
         '404':
-          description: Log is empty (no batches closed yet)
+          description: No checkpoint has been published yet
   /v1/log/sth/{tree_size}:
     get:
       tags:
@@ -255,7 +244,7 @@ paths:
         Return the secret-free public verification configuration for offline
         verification of attestations, STHs, and proof bundles.  This is an explicit
         projection of the operational [`NetworkConfig`] and never serializes
-        endpoints, bearer tokens, inbound federation secrets, or anchor providers.
+        endpoints or bearer tokens.
       operationId: network_config_handler
       responses:
         '200':
@@ -264,28 +253,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/NetworkVerificationConfig'
-  /v1/proof/{hash}:
-    get:
-      tags:
-      - super::routes
-      summary: Response for merkle inclusion proof.
-      operationId: get_proof_handler
-      parameters:
-      - name: hash
-        in: path
-        description: Hex-encoded SHA-256 hash (64 lowercase hex chars)
-        required: true
-        schema:
-          type: string
-      responses:
-        '200':
-          description: Merkle inclusion proof
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/MerkleProofResponse'
-        '404':
-          description: Attestation not confirmed or not yet batched
   /v1/verify:
     post:
       tags:
@@ -319,84 +286,37 @@ paths:
           description: 'Switching Protocols: WebSocket upgrade. See docs/asyncapi.yaml for the event protocol.'
 components:
   schemas:
-    AnchorProviderType:
-      type: string
-      description: External anchor provider types
-      enum:
-      - internet_archive
-      - trillian
-      - dns_txt
-      - blockchain
     Attestation:
       type: object
-      description: 'Core attestation: what gets signed by witnesses'
+      description: The canonical receipt record.
       required:
       - hash
       - timestamp
       - network_id
       - sequence
+      - key_epoch
       properties:
         hash:
           type: string
-          description: SHA-256 hash of the content being timestamped
+          description: SHA-256 hash of the content being timestamped.
+        key_epoch:
+          type: integer
+          format: int64
+          minimum: 0
         network_id:
           type: string
-          description: Which Witness network this attestation is from
         sequence:
           type: integer
           format: int64
-          description: Monotonic sequence number for ordering
           minimum: 0
         timestamp:
           type: integer
           format: int64
-          description: Unix timestamp in seconds
-          minimum: 0
-    AttestationBatch:
-      type: object
-      description: A batch of attestations with their merkle root
-      required:
-      - id
-      - network_id
-      - merkle_root
-      - period_start
-      - period_end
-      - attestation_count
-      properties:
-        attestation_count:
-          type: integer
-          format: int64
-          description: Number of attestations in this batch
-          minimum: 0
-        id:
-          type: integer
-          format: int64
-          description: Unique batch ID
-          minimum: 0
-        merkle_root:
-          type: string
-          description: Merkle root of all attestations in this batch
-        network_id:
-          type: string
-          description: Network that created this batch
-        period_end:
-          type: integer
-          format: int64
-          description: End of batch period (Unix seconds)
-          minimum: 0
-        period_start:
-          type: integer
-          format: int64
-          description: Start of batch period (Unix seconds)
+          description: Gateway-assigned Unix timestamp in seconds.
           minimum: 0
     AttestationJobResponse:
       type: object
-      description: |-
-        Stable snapshot returned when creating or reading an attestation job.
-
-        The canonical tuple is always present. `signed_attestation` is present only
-        after the job has reached `confirmed`; pending and failed jobs never expose
-        an unsigned `SignedAttestation` placeholder.
+      description: Stable job snapshot. A signed attestation is only present once confirmed.
       required:
       - attestation
       - status
@@ -434,36 +354,6 @@ components:
       - retryable
       - confirmed
       - failed
-    AttestationSignatures:
-      type: object
-      description: |-
-        Ed25519 multi-signatures, one signature per witness.
-
-        This is intentionally a strict multisig-only type. Its serde shape is
-        `{ "signatures": [...] }`, so a `SignedAttestation` retains the existing
-        nested wire shape `{ "signatures": { "signatures": [...] } }`.
-      required:
-      - signatures
-      properties:
-        signature:
-          not: {}
-        signers:
-          not: {}
-        signatures:
-          type: array
-          items:
-            $ref: '#/components/schemas/WitnessSignature'
-    BatchInclusion:
-      type: object
-      description: Inclusion of an attestation in a batch's merkle tree.
-      required:
-      - batch
-      - merkle_proof
-      properties:
-        batch:
-          $ref: '#/components/schemas/AttestationBatch'
-        merkle_proof:
-          $ref: '#/components/schemas/MerkleProof'
     CreateAttestationRequest:
       type: object
       description: Request to create or retrieve the canonical attestation job for a hash.
@@ -474,84 +364,6 @@ components:
           type: string
           description: SHA-256 hash to attest (hex encoded).
       additionalProperties: false
-    CrossAnchor:
-      type: object
-      description: |-
-        Cross-anchor attestation from a peer network.
-
-        The peer network signs an [`Attestation`](crate::Attestation) whose `hash`
-        is the cross-anchored batch's merkle root and whose `network_id` is the
-        peer's own network ID.  This makes the cross-anchor a self-contained,
-        independently verifiable threshold signature — clients can verify it
-        against the peer's published [`NetworkVerificationConfig`] without trusting the
-        originating gateway.
-      required:
-      - batch
-      - witnessing_network
-      - witness_attestation
-      - timestamp
-      properties:
-        batch:
-          $ref: '#/components/schemas/AttestationBatch'
-          description: The batch being witnessed
-        timestamp:
-          type: integer
-          format: int64
-          description: When this cross-anchor was created (Unix seconds)
-          minimum: 0
-        witness_attestation:
-          $ref: '#/components/schemas/SignedAttestation'
-          description: Signed attestation from the peer network over `batch.merkle_root`
-        witnessing_network:
-          type: string
-          description: ID of the network that witnessed this batch
-    ExternalAnchorProof:
-      type: object
-      description: Proof that data was anchored to an external service
-      required:
-      - provider
-      - timestamp
-      - proof
-      properties:
-        anchored_data:
-          type:
-          - array
-          - 'null'
-          items:
-            type: integer
-            format: int32
-            minimum: 0
-          description: 'Optional: the actual data that was anchored (for verification)'
-        proof:
-          description: Provider-specific proof data (URL, transaction hash, etc.)
-        provider:
-          $ref: '#/components/schemas/AnchorProviderType'
-          description: Type of anchor provider
-        timestamp:
-          type: integer
-          format: int64
-          description: When this anchor was created
-          minimum: 0
-    FederationVerificationConfig:
-      type: object
-      description: |-
-        Public federation discovery and policy fields used by verifiers.
-
-        This is deliberately separate from [`FederationConfig`]: it contains no
-        batch scheduling state or inbound authentication material.
-      properties:
-        cross_anchor_threshold:
-          type: integer
-          description: Number of distinct configured peers required for a federated result.
-          minimum: 0
-        enabled:
-          type: boolean
-          description: Whether cross-anchoring is enabled for this network.
-        peer_networks:
-          type: array
-          items:
-            $ref: '#/components/schemas/PeerNetworkVerificationInfo'
-          description: Public gateway discovery information for configured peers.
     HealthResponse:
       type: object
       description: Response body for `GET /health`.
@@ -560,9 +372,98 @@ components:
       properties:
         status:
           type: string
+    KeyHistory:
+      type: object
+      required:
+      - genesis
+      - transitions
+      properties:
+        genesis:
+          $ref: '#/components/schemas/NetworkVerificationConfig'
+        transitions:
+          type: array
+          items:
+            $ref: '#/components/schemas/KeyTransition'
+    KeySet:
+      type: object
+      required:
+      - key_epoch
+      - witnesses
+      - threshold
+      properties:
+        key_epoch:
+          type: integer
+          format: int64
+          minimum: 0
+        threshold:
+          type: integer
+          minimum: 0
+        witnesses:
+          type: array
+          items:
+            $ref: '#/components/schemas/VerificationWitnessInfo'
+    KeyTransition:
+      type: object
+      required:
+      - body
+      - old_signatures
+      - new_signatures
+      properties:
+        body:
+          $ref: '#/components/schemas/KeyTransitionBody'
+        new_signatures:
+          type: array
+          items:
+            $ref: '#/components/schemas/WitnessSignature'
+        old_signatures:
+          type: array
+          items:
+            $ref: '#/components/schemas/WitnessSignature'
+    KeyTransitionBody:
+      type: object
+      required:
+      - network_id
+      - from_epoch
+      - from_key_set_digest
+      - to
+      - effective_at
+      - reason
+      properties:
+        effective_at:
+          type: integer
+          format: int64
+          minimum: 0
+        final_checkpoint:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/LogCheckpointRef'
+        from_epoch:
+          type: integer
+          format: int64
+          minimum: 0
+        from_key_set_digest:
+          type: string
+          description: Digest of the departing epoch's complete verification configuration.
+        network_id:
+          type: string
+        reason:
+          $ref: '#/components/schemas/TransitionReason'
+        to:
+          $ref: '#/components/schemas/KeySet'
+    LogCheckpointRef:
+      type: object
+      required:
+      - tree_size
+      - root_hash
+      properties:
+        root_hash:
+          type: string
+        tree_size:
+          type: integer
+          format: int64
+          minimum: 0
     LogConsistencyProof:
       type: object
-      description: Consistency proof linking two signed tree heads of the same log.
       required:
       - old_sth
       - new_sth
@@ -572,14 +473,12 @@ components:
           type: array
           items:
             type: string
-          description: Hashes from RFC 9162 §2.1.4.1 PROOF.
         new_sth:
           $ref: '#/components/schemas/SignedTreeHead'
         old_sth:
           $ref: '#/components/schemas/SignedTreeHead'
-    LogInclusionProofResponse:
+    LogInclusionProof:
       type: object
-      description: RFC 9162 §4.11 inclusion proof response (`GET /v1/log/proof`).
       required:
       - leaf_index
       - tree_size
@@ -600,93 +499,22 @@ components:
           type: integer
           format: int64
           minimum: 0
-    MerkleProof:
-      type: object
-      description: |-
-        Inclusion proof for a single leaf at `leaf_index` in a tree of size
-        `tree_size`.  The siblings are listed bottom-up (leaf level first).
-      required:
-      - leaf
-      - siblings
-      - leaf_index
-      - tree_size
-      - root
-      properties:
-        leaf:
-          type: string
-          description: |-
-            The raw leaf bytes (pre-hash).  `hash_leaf(leaf)` is the value at
-            position `leaf_index` in the tree.
-        leaf_index:
-          type: integer
-          format: int64
-          description: |-
-            0-based position of `leaf` in the log.  Renamed from `index` so
-            callers are forced to update for the position-aware verifier.
-          minimum: 0
-        root:
-          type: string
-          description: |-
-            Root hash of the tree at `tree_size`.  Carried for convenience; the
-            verifier may also pass an externally trusted root and ignore this.
-        siblings:
-          type: array
-          items:
-            type: string
-          description: |-
-            Audit path: sibling hashes from leaf level upward to (but not
-            including) the root.
-        tree_size:
-          type: integer
-          format: int64
-          description: |-
-            Total number of leaves in the tree this proof was generated against.
-            Required to walk the unbalanced-split tree shape.
-          minimum: 0
-    MerkleProofResponse:
-      type: object
-      description: Response for a Merkle inclusion proof (`GET /v1/proof/:hash`).
-      required:
-      - hash
-      - proof
-      - index
-      - tree_size
-      - merkle_root
-      - batch_id
-      properties:
-        batch_id:
-          type: integer
-          format: int64
-          minimum: 0
-        hash:
-          type: string
-        index:
-          type: integer
-          minimum: 0
-        merkle_root:
-          type: string
-        proof:
-          type: array
-          items:
-            type: string
-        tree_size:
-          type: integer
-          format: int64
-          description: Number of leaves in the batch used to construct this proof.
-          minimum: 0
     NetworkConfigPublic:
       type: object
-      description: |-
-        Public-facing subset of [`NetworkConfig`] — excludes internal endpoints,
-        peer URLs, and auth tokens. Returned by `GET /v1/config`.
+      description: Public-facing summary of the network, returned by `GET /v1/config`.
       required:
       - id
+      - key_epoch
       - threshold
       - signature_scheme
       - witness_count
       properties:
         id:
           type: string
+        key_epoch:
+          type: integer
+          format: int64
+          minimum: 0
         signature_scheme:
           $ref: '#/components/schemas/SignatureScheme'
         threshold:
@@ -698,106 +526,49 @@ components:
     NetworkVerificationConfig:
       type: object
       description: |-
-        Secret-free trust anchor for verifying attestations, STHs, and proof
-        bundles.  Operator `network.json` files are intentionally accepted as a
-        superset when deserializing this type: unknown operational fields are
-        ignored by serde, allowing offline tools to load existing files without
-        exposing those fields in the verification model.
+        Secret-free trust anchor for verifying protocol objects. Operator files can
+        also be read into this type: serde ignores their operational fields.
       required:
       - id
+      - key_epoch
       - witnesses
       - threshold
       properties:
-        federation:
-          $ref: '#/components/schemas/FederationVerificationConfig'
-          description: Public federation discovery and policy.
         id:
           type: string
-          description: Network identifier pinned into signed attestations.
+        key_epoch:
+          type: integer
+          format: int64
+          minimum: 0
         signature_scheme:
           $ref: '#/components/schemas/SignatureScheme'
-          description: Signature scheme used by this network.
         threshold:
           type: integer
-          description: Minimum number of witness signatures required.
           minimum: 0
+        time_policy:
+          $ref: '#/components/schemas/TimePolicy'
         witnesses:
           type: array
           items:
             $ref: '#/components/schemas/VerificationWitnessInfo'
-          description: Witness identities and public keys.
-    PeerNetworkVerificationInfo:
-      type: object
-      description: Public discovery and verification policy for one federation peer.
-      required:
-      - id
-      - gateway
-      properties:
-        gateway:
-          type: string
-          description: Public gateway URL used to discover the peer's verification config.
-        id:
-          type: string
-          description: Peer network ID.
-        min_witnesses:
-          type: integer
-          description: Minimum number of signatures required from this peer network.
-          minimum: 0
     ProofBundle:
       type: object
-      description: |-
-        Self-contained bundle carrying the independently verifiable evidence for a
-        hash.
-
-        The available layers are independently verifiable, so a client can confirm:
-        - **Threshold signature** — the home network's witnesses signed the attestation.
-        - **Merkle consistency** — the supplied inclusion data is structurally
-          consistent with a merkle root and batch size. This is unauthenticated
-          structural evidence, not proof that the batch was published or committed
-          to a log.
-        - **Cross-anchors** — peer networks signed that root.
-        - **External anchors** — the root was committed to external systems
-          (Internet Archive, Trillian, DNS, blockchain).
-
-        This bundle intentionally has no signed tree head. An inclusion proof by
-        itself, including a fabricated singleton batch, cannot represent an
-        authenticated batching or transparency-log commitment.
       required:
       - signed_attestation
       properties:
-        batch_inclusion:
+        log_inclusion:
           oneOf:
           - type: 'null'
-          - $ref: '#/components/schemas/BatchInclusion'
-            description: |-
-              Merkle inclusion data, present once the attestation has been batched.
-              Verification only establishes internal Merkle consistency; it does not
-              authenticate publication of the batch root.
-        cross_anchors:
-          type: array
-          items:
-            $ref: '#/components/schemas/CrossAnchor'
-          description: Cross-anchors from peer networks
-        external_anchors:
-          type: array
-          items:
-            $ref: '#/components/schemas/ExternalAnchorProof'
-          description: External anchor proofs (Internet Archive, Trillian, DNS, blockchain)
+          - $ref: '#/components/schemas/LogInclusionProof'
         signed_attestation:
           $ref: '#/components/schemas/SignedAttestation'
-          description: Threshold-signed attestation from the home network
     SignatureScheme:
       type: string
-      description: |-
-        Signature scheme used by the network.
-
-        The field is retained in network configuration for wire compatibility, but
-        Ed25519 is the only accepted scheme.
+      description: Signature scheme used by the network. Ed25519 is the only accepted scheme.
       enum:
       - ed25519
     SignedAttestation:
       type: object
-      description: Complete signed attestation with all witness signatures
       required:
       - attestation
       - signatures
@@ -805,69 +576,75 @@ components:
         attestation:
           $ref: '#/components/schemas/Attestation'
         signatures:
-          $ref: '#/components/schemas/AttestationSignatures'
-          description: Ed25519 multi-signatures.
+          type: array
+          items:
+            $ref: '#/components/schemas/WitnessSignature'
     SignedTreeHead:
       type: object
-      description: |-
-        A [`TreeHead`] together with witness threshold signatures over its
-        digest.  The same `AttestationSignatures` machinery used for individual
-        timestamps is reused; verification piggybacks on
-        [`crate::verify_signed_attestation`].
       required:
       - tree_head
-      - signed_attestation
+      - signatures
       properties:
-        signed_attestation:
-          $ref: '#/components/schemas/SignedAttestation'
+        signatures:
+          type: array
+          items:
+            $ref: '#/components/schemas/WitnessSignature'
         tree_head:
           $ref: '#/components/schemas/TreeHead'
+    TimePolicy:
+      type: object
+      description: Limits the difference between signer-attested and gateway-assigned times.
+      properties:
+        max_skew_secs:
+          type: integer
+          format: int64
+          default: 300
+          minimum: 0
+    TransitionReason:
+      type: string
+      enum:
+      - routine
+      - compromise
     TreeHead:
       type: object
-      description: |-
-        Plaintext fields of a tree head.  The signing digest commits to all of
-        these so a verifier given a [`SignedTreeHead`] can recompute it.
       required:
       - network_id
+      - key_epoch
       - tree_size
       - timestamp
       - root_hash
       properties:
+        key_epoch:
+          type: integer
+          format: int64
+          minimum: 0
         network_id:
           type: string
-          description: Network this STH belongs to.
         root_hash:
           type: string
-          description: Merkle root of the log at `tree_size`.
         timestamp:
           type: integer
           format: int64
-          description: When this STH was issued (Unix seconds).
+          description: Gateway-assigned Unix timestamp in seconds.
           minimum: 0
         tree_size:
           type: integer
           format: int64
-          description: Number of leaves in the log.
           minimum: 0
     VerificationWitnessInfo:
       type: object
-      description: |-
-        Public witness identity used by a [`NetworkVerificationConfig`].
-
-        Unlike [`WitnessInfo`], this DTO has no endpoint or authentication token.
+      description: Public witness identity without an endpoint or authentication token.
       required:
       - id
       - pubkey
       properties:
         id:
           type: string
-          description: Unique witness identifier.
         pubkey:
           type: string
           description: Ed25519 public key (32 bytes, hex encoded).
     VerifyRequest:
       type: object
-      description: Request to verify an attestation
       required:
       - attestation
       properties:
@@ -875,7 +652,6 @@ components:
           $ref: '#/components/schemas/SignedAttestation'
     VerifyResponse:
       type: object
-      description: Response from verification
       required:
       - valid
       - verified_signatures
@@ -887,6 +663,12 @@ components:
         required_signatures:
           type: integer
           minimum: 0
+        signed_at_latest:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          minimum: 0
         valid:
           type: boolean
         verified_signatures:
@@ -894,17 +676,20 @@ components:
           minimum: 0
     WitnessSignature:
       type: object
-      description: A single witness's signature on an attestation
+      description: A witness's Ed25519 signature and its signed Unix timestamp in seconds.
       required:
       - witness_id
+      - signed_at
       - signature
       properties:
         signature:
           type: string
-          description: Ed25519 signature bytes.
+        signed_at:
+          type: integer
+          format: int64
+          minimum: 0
         witness_id:
           type: string
-          description: ID of the witness that signed
 tags:
 - name: health
   description: Liveness
@@ -916,8 +701,6 @@ tags:
   description: Gateway verification opinion
 - name: proofs
   description: Merkle / proof bundle retrieval
-- name: anchors
-  description: External anchor proofs
 - name: log
   description: RFC 9162 transparency log
 - name: events

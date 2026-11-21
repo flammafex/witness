@@ -4,13 +4,15 @@ use std::fs;
 use witness_core::types::{AttestationJobResponse, AttestationJobStatus};
 use witness_core::SignedAttestation;
 
-use super::{decode_hash, VerificationTrust};
-use witness_client::{verify, verify_for_hash};
+use super::{decode_hash, print_time_bound, HistorySource, VerificationTrust};
+use witness_client::{verify_with_history, Error};
+use witness_core::WitnessError;
 
 pub async fn run(
     gateway_url: &str,
     file_path: &str,
     trust: &VerificationTrust,
+    history_source: &HistorySource,
     hash_hex: Option<&str>,
     data_path: Option<&str>,
     output_format: &str,
@@ -22,15 +24,23 @@ pub async fn run(
     let attestation = match content.and_then(|content| load_signed_attestation(&content)) {
         Ok(attestation) => attestation,
         Err(error) => {
-            return verification_failure(output_format, trust.label(), None, &format!("{error:#}"))
+            return verification_failure(
+                output_format,
+                trust.label(),
+                None,
+                None,
+                &format!("{error:#}"),
+            )
         }
     };
     let receipt_hash = hex::encode(attestation.attestation.hash);
+    let epoch = attestation.attestation.key_epoch;
 
     if output_format == "text" {
         println!("Hash: {receipt_hash}");
     }
 
+    let mut history_status = None;
     let result: Result<_> = async {
         let expected_hash = if let Some(hash) = hash_hex {
             Some(decode_hash(hash)?)
@@ -41,41 +51,74 @@ pub async fn run(
         } else {
             None
         };
-        let config = trust.load(gateway_url, output_format).await?;
-        let count = match expected_hash {
-            Some(hash) => verify_for_hash(&attestation, hash, &config)?,
-            None => verify(&attestation, &config)?,
-        };
-        Ok((count, config.witnesses.len(), config.threshold))
+        if let Some(expected) = expected_hash {
+            if expected != attestation.attestation.hash {
+                return Err(Error::HashMismatch {
+                    expected: hex::encode(expected),
+                    actual: receipt_hash.clone(),
+                }
+                .into());
+            }
+        }
+        let pin = trust.load(gateway_url, output_format).await?;
+        let history = history_source
+            .resolve(gateway_url, &pin, &[epoch], output_format)
+            .await?;
+        history_status = Some(history.status());
+        let verification = verify_with_history(&attestation, &history.history).map_err(|error| {
+            if matches!(error, Error::Verification(WitnessError::EpochCompromised { .. })) {
+                anyhow::Error::new(error).context(
+                    "A compromised receipt requires log anchoring at the final checkpoint; use verify-proof with an independently re-pinned config",
+                )
+            } else {
+                error.into()
+            }
+        })?;
+        Ok(verification)
     }
     .await;
-    let (count, witness_count, threshold) = match result {
+    let verification = match result {
         Ok(result) => result,
         Err(error) => {
             return verification_failure(
                 output_format,
                 trust.label(),
                 Some(&receipt_hash),
+                history_status,
                 &format!("{error:#}"),
             )
         }
     };
 
+    let witness_core::ReceiptVerification {
+        verified_signatures,
+        required_signatures,
+        signed_at_earliest,
+        signed_at_latest,
+    } = verification;
     let signatures =
-        format!("{count} of {witness_count} signatures verified, {threshold} required");
+        format!("{verified_signatures} signatures verified, {required_signatures} required");
     if output_format == "json" {
         let response = serde_json::json!({
             "valid": true,
             "trust": trust.label(),
+            "key_history": history_status,
             "hash": receipt_hash,
-            "verified_signatures": count,
-            "required_signatures": threshold,
+            "verified_signatures": verified_signatures,
+            "required_signatures": required_signatures,
+            "signed_at_earliest": signed_at_earliest,
+            "signed_at_latest": signed_at_latest,
+            "existed_no_later_than": signed_at_latest,
+            "anchored_by_key_transition": false,
+            "key_epoch": epoch,
             "message": format!("Valid: {signatures}"),
         });
         println!("{}", serde_json::to_string_pretty(&response)?);
     } else {
         println!("VALID");
         println!("{signatures}");
+        println!("Key epoch: {epoch}");
+        print_time_bound(signed_at_latest, false);
     }
 
     Ok(())
@@ -133,16 +176,20 @@ fn verification_failure(
     output_format: &str,
     trust: &str,
     hash: Option<&str>,
+    history_status: Option<&str>,
     message: &str,
 ) -> Result<()> {
     match output_format {
         "json" => {
-            let response = serde_json::json!({
+            let mut response = serde_json::json!({
                 "valid": false,
                 "trust": trust,
                 "hash": hash,
                 "error": message,
             });
+            if let Some(status) = history_status {
+                response["key_history"] = status.into();
+            }
             println!("{}", serde_json::to_string_pretty(&response)?);
         }
         "text" => {
@@ -166,6 +213,7 @@ mod tests {
             timestamp: 123,
             network_id: "home".to_string(),
             sequence: 1,
+            key_epoch: 1,
         })
     }
 
@@ -222,7 +270,7 @@ mod tests {
 
     #[test]
     fn both_output_modes_return_errors_after_rendering_failure() {
-        assert!(verification_failure("text", "pinned", None, "bad signature").is_err());
-        assert!(verification_failure("json", "gateway", None, "bad signature").is_err());
+        assert!(verification_failure("text", "pinned", None, None, "bad signature").is_err());
+        assert!(verification_failure("json", "gateway", None, None, "bad signature").is_err());
     }
 }

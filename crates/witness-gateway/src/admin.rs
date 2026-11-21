@@ -1,7 +1,7 @@
 //! Admin Dashboard UI for Witness Gateway
 //!
 //! Provides a read-only web dashboard for monitoring network health,
-//! attestation statistics, witness status, and external anchors.
+//! attestation statistics and witness status.
 
 use axum::{
     extract::State,
@@ -42,7 +42,6 @@ pub fn admin_router(state: AdminState) -> Router {
         .route("/api/stats", get(stats_handler))
         .route("/api/witnesses", get(witnesses_handler))
         .route("/api/recent", get(recent_handler))
-        .route("/api/anchors", get(anchors_handler))
         .with_state(state)
 }
 
@@ -60,8 +59,6 @@ struct DashboardStats {
     total_attestations: u64,
     attestations_24h: u64,
     total_batches: u64,
-    federation_enabled: bool,
-    external_anchors_enabled: bool,
 }
 
 async fn stats_handler(State(state): State<AdminState>) -> impl IntoResponse {
@@ -93,8 +90,6 @@ async fn stats_handler(State(state): State<AdminState>) -> impl IntoResponse {
         total_attestations,
         attestations_24h,
         total_batches,
-        federation_enabled: state.config.federation.enabled,
-        external_anchors_enabled: state.config.external_anchors.enabled,
     })
 }
 
@@ -174,41 +169,6 @@ async fn recent_handler(State(state): State<AdminState>) -> impl IntoResponse {
         .collect();
 
     Json(recent)
-}
-
-#[derive(Serialize)]
-struct AnchorStatus {
-    provider: String,
-    enabled: bool,
-    last_anchor_time: Option<u64>,
-    last_anchor_ago: Option<String>,
-    total_anchors: u64,
-}
-
-async fn anchors_handler(State(state): State<AdminState>) -> impl IntoResponse {
-    let mut anchors = Vec::new();
-    let now = now_secs();
-
-    // Get configured providers
-    for provider in &state.config.external_anchors.providers {
-        let provider_name = format!("{:?}", provider.provider_type).to_lowercase();
-
-        let (last_time, total) = state
-            .storage
-            .get_anchor_stats(&provider_name)
-            .await
-            .unwrap_or((None, 0));
-
-        anchors.push(AnchorStatus {
-            provider: provider_name,
-            enabled: provider.enabled,
-            last_anchor_time: last_time,
-            last_anchor_ago: last_time.map(|t| format_time_ago(now.saturating_sub(t))),
-            total_anchors: total,
-        });
-    }
-
-    Json(anchors)
 }
 
 // ============================================================================
@@ -400,18 +360,6 @@ fn generate_dashboard_html(config: &NetworkConfig) -> String {
             padding-bottom: 0.5rem;
             border-bottom: 1px solid var(--border);
         }}
-        .anchor-grid {{ display: flex; flex-wrap: wrap; gap: 0.75rem; }}
-        .anchor {{
-            display: flex;
-            align-items: center;
-            gap: 0.5rem;
-            padding: 0.5rem 0.75rem;
-            background: var(--bg);
-            border-radius: 6px;
-            font-size: 0.8rem;
-        }}
-        .anchor .name {{ font-weight: 500; }}
-        .anchor .info {{ color: var(--text-dim); font-size: 0.7rem; }}
         @media (max-width: 760px) {{
             body {{ padding: 0.75rem; }}
             header {{
@@ -482,13 +430,6 @@ fn generate_dashboard_html(config: &NetworkConfig) -> String {
             </div>
         </div>
 
-        <div class="card" style="margin-bottom: 1.5rem;">
-            <div class="section-title">External Anchors</div>
-            <div class="anchor-grid" id="anchors">
-                <div class="anchor">Loading...</div>
-            </div>
-        </div>
-
         <div class="card">
             <div class="section-title">Recent Attestations</div>
             <div class="table-wrap">
@@ -518,7 +459,6 @@ fn generate_dashboard_html(config: &NetworkConfig) -> String {
             stats: {{ label: 'stats', intervalMs: 10000, lastSuccessAt: null, error: null }},
             witnesses: {{ label: 'witnesses', intervalMs: 30000, lastSuccessAt: null, error: null }},
             recent: {{ label: 'recent attestations', intervalMs: 5000, lastSuccessAt: null, error: null }},
-            anchors: {{ label: 'anchors', intervalMs: 60000, lastSuccessAt: null, error: null }},
         }};
 
         async function fetchJson(url) {{
@@ -717,42 +657,12 @@ fn generate_dashboard_html(config: &NetworkConfig) -> String {
             }}
         }}
 
-        async function updateAnchors() {{
-            const container = document.getElementById('anchors');
-            try {{
-                const anchors = await fetchJson('/admin/api/anchors');
-                if (anchors.length === 0) {{
-                    container.innerHTML = '<div class="anchor" style="color: var(--text-dim);">No external anchors configured</div>';
-                    container.dataset.loaded = 'true';
-                    markSuccess('anchors');
-                    return;
-                }}
-
-                container.innerHTML = anchors.map((a) => `
-                    <div class="anchor">
-                        <span class="dot ${{a.enabled ? (a.last_anchor_time ? 'online' : 'loading') : 'offline'}}"></span>
-                        <span class="name">${{escapeHtml(a.provider)}}</span>
-                        <span class="info">${{a.last_anchor_ago ? 'Last: ' + escapeHtml(a.last_anchor_ago) : (a.enabled ? 'Pending' : 'Disabled')}}</span>
-                    </div>
-                `).join('');
-
-                container.dataset.loaded = 'true';
-                markSuccess('anchors');
-            }} catch (e) {{
-                markError('anchors', e);
-                if (!container.dataset.loaded) {{
-                    container.innerHTML = '<div class="anchor" style="color: var(--error);">Failed to load anchors</div>';
-                }}
-                console.error('Failed to fetch anchors:', e);
-            }}
-        }}
 
         // Initial load
         renderStatus();
         updateStats();
         updateWitnesses();
         updateRecent();
-        updateAnchors();
 
         // Refresh periodically
         setInterval(updateStats, 10000);

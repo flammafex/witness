@@ -5,7 +5,6 @@ use crate::storage::ReserveJobError;
 pub enum AppError {
     InvalidHash,
     NotFound,
-    NotBatched,
     InvalidSignature,
     InsufficientSignatures { got: usize, required: usize },
     InternalError,
@@ -43,10 +42,6 @@ impl IntoResponse for AppError {
         let (status, message) = match self {
             AppError::InvalidHash => (StatusCode::BAD_REQUEST, "Invalid hash format".to_string()),
             AppError::NotFound => (StatusCode::NOT_FOUND, "Attestation not found".to_string()),
-            AppError::NotBatched => (
-                StatusCode::NOT_FOUND,
-                "Attestation not yet batched".to_string(),
-            ),
             AppError::InvalidSignature => {
                 (StatusCode::BAD_REQUEST, "Invalid signature".to_string())
             }

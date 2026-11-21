@@ -16,8 +16,10 @@ workflow, not a guarantee of safety, anonymity, authenticity, or admissibility.
    witness status <hash>
    ```
 
-4. After confirmation, retain the signed attestation and the verification
-   configuration with the protected record.
+4. After confirmation, [verify the receipt](timestamp-a-file.md) against an
+   independent public-key file and record the "existed no later than" time.
+   Save the receipt, pin, and any needed key history with the protected record.
+   If logging matters, also save a [verified bundle](../verification/verify-a-proof.md).
 
 ## Caveats and safety boundaries
 

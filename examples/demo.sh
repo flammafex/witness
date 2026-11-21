@@ -38,8 +38,8 @@ echo
 
 # Pin public keys from local setup rather than trusting the gateway's response.
 echo "2. Saving the demo's public verification config..."
-jq '{id, threshold, signature_scheme: (.signature_scheme // "ed25519"),
-     witnesses: [.witnesses[] | {id, pubkey}]}' \
+jq '{id, key_epoch, threshold, signature_scheme: (.signature_scheme // "ed25519"),
+     time_policy, witnesses: [.witnesses[] | {id, pubkey}]}' \
     examples/network.json > "$NETWORK_CONFIG"
 echo "   Config: $NETWORK_CONFIG"
 echo

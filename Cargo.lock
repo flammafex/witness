@@ -3412,7 +3412,7 @@ checksum = "f17a85883d4e6d00e8a97c586de764dabcc06133f7f1d55dce5cdc070ad7fe59"
 
 [[package]]
 name = "witness-auditor"
-version = "0.8.6"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3433,7 +3433,7 @@ dependencies = [
 
 [[package]]
 name = "witness-cli"
-version = "0.8.6"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3450,7 +3450,7 @@ dependencies = [
 
 [[package]]
 name = "witness-client"
-version = "0.8.6"
+version = "0.10.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -3469,7 +3469,7 @@ dependencies = [
 
 [[package]]
 name = "witness-core"
-version = "0.8.6"
+version = "0.10.0"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -3486,7 +3486,7 @@ dependencies = [
 
 [[package]]
 name = "witness-core-wasm"
-version = "0.8.6"
+version = "0.10.0"
 dependencies = [
  "hex",
  "serde",
@@ -3496,7 +3496,7 @@ dependencies = [
 
 [[package]]
 name = "witness-gateway"
-version = "0.8.6"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3531,7 +3531,7 @@ dependencies = [
 
 [[package]]
 name = "witness-node"
-version = "0.8.6"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3539,6 +3539,7 @@ dependencies = [
  "ed25519-dalek",
  "governor",
  "hex",
+ "libc",
  "serde",
  "serde_json",
  "tokio",

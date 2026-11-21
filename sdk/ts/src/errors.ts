@@ -25,9 +25,11 @@ export type VerificationFailureReason =
   | 'bad-signature'
   | 'invalid-config'
   | 'wrong-network'
+  | 'wrong-epoch'
   | 'hash-mismatch'
-  | 'index-size-mismatch'
-  | 'ambiguous-signature-encoding';
+  | 'invalid-key-history'
+  | 'epoch-compromised'
+  | 'invalid-proof';
 
 /** Base class for all SDK errors. */
 export class WitnessError extends Error {

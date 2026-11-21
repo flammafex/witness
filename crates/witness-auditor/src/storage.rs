@@ -16,7 +16,7 @@ use sqlx::{
     Row,
 };
 use std::str::FromStr;
-use witness_core::{SignedAttestation, SignedTreeHead, TreeHead};
+use witness_core::SignedTreeHead;
 
 /// Why an audit run failed.  Stored as a string so adding new variants is
 /// not a schema migration.
@@ -73,8 +73,9 @@ impl Storage {
     /// auditor's positive ack: this STH happened, this is the chain we're
     /// committing to.
     pub async fn record_sth(&self, gateway_url: &str, sth: &SignedTreeHead) -> Result<()> {
-        let signed_json = serde_json::to_string(&sth.signed_attestation)
-            .context("serializing signed attestation")?;
+        // Keep the SQL schema; the former signed attestation column now stores
+        // the complete v2 checkpoint, including its key epoch.
+        let signed_json = serde_json::to_string(sth).context("serializing signed tree head")?;
         let now = unix_now() as i64;
 
         sqlx::query(
@@ -103,7 +104,7 @@ impl Storage {
     pub async fn latest_sth(&self, gateway_url: &str) -> Result<Option<SignedTreeHead>> {
         let row = sqlx::query(
             r#"
-            SELECT network_id, tree_size, timestamp, root_hash, signed_attestation_json
+            SELECT signed_attestation_json
             FROM audited_sths
             WHERE gateway_url = ?1
             ORDER BY tree_size DESC
@@ -130,7 +131,7 @@ impl Storage {
     ) -> Result<Option<SignedTreeHead>> {
         let row = sqlx::query(
             r#"
-            SELECT network_id, tree_size, timestamp, root_hash, signed_attestation_json
+            SELECT signed_attestation_json
             FROM audited_sths
             WHERE gateway_url = ?1 AND tree_size = ?2
             "#,
@@ -174,8 +175,7 @@ impl Storage {
     pub async fn recent_sths(&self, limit: usize) -> Result<Vec<(String, SignedTreeHead, u64)>> {
         let rows = sqlx::query(
             r#"
-            SELECT gateway_url, network_id, tree_size, timestamp,
-                   root_hash, signed_attestation_json, audited_at
+            SELECT gateway_url, signed_attestation_json, audited_at
             FROM audited_sths
             ORDER BY audited_at DESC
             LIMIT ?1
@@ -222,25 +222,8 @@ impl Storage {
     }
 
     fn row_to_sth(row: sqlx::sqlite::SqliteRow) -> Result<SignedTreeHead> {
-        let network_id: String = row.get("network_id");
-        let tree_size: i64 = row.get("tree_size");
-        let timestamp: i64 = row.get("timestamp");
-        let root_vec: Vec<u8> = row.get("root_hash");
-        let root_hash: [u8; 32] = root_vec
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("invalid root_hash length"))?;
         let signed_json: String = row.get("signed_attestation_json");
-        let signed_attestation: SignedAttestation = serde_json::from_str(&signed_json)?;
-
-        Ok(SignedTreeHead {
-            tree_head: TreeHead {
-                network_id,
-                tree_size: tree_size as u64,
-                timestamp: timestamp as u64,
-                root_hash,
-            },
-            signed_attestation,
-        })
+        serde_json::from_str(&signed_json).context("deserializing v2 signed tree head")
     }
 }
 

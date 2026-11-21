@@ -33,8 +33,9 @@ use witness_core::{
         merkle_tree_hash as core_merkle_tree_hash, verify_consistency as merkle_verify_consistency,
         verify_inclusion as merkle_verify_inclusion,
     },
-    Attestation, AttestationSignatures, NetworkVerificationConfig, ProofBundle,
-    ProofVerificationConfig, SignedAttestation, SignedTreeHead, TreeHead, WitnessError,
+    Attestation, KeyHistory, KeyTransitionBody, LogInclusionProof, NetworkVerificationConfig,
+    ProofBundle, SignedAttestation, SignedTreeHead, TreeHead, VerifiedKeyHistory, WitnessError,
+    WitnessSignature,
 };
 
 // ---------------------------------------------------------------------------
@@ -87,6 +88,10 @@ fn map_error(e: &WitnessError) -> (String, String) {
         WitnessError::InvalidPublicKey(_) => "bad-signature",
         WitnessError::InvalidVerificationConfig(_) => "invalid-config",
         WitnessError::NetworkIdMismatch { .. } => "wrong-network",
+        WitnessError::KeyEpochMismatch { .. } | WitnessError::UnknownKeyEpoch(_) => "wrong-epoch",
+        WitnessError::EpochCompromised { .. } => "epoch-compromised",
+        WitnessError::InvalidKeyHistory(_) => "invalid-key-history",
+        WitnessError::InvalidProof(_) => "invalid-proof",
         WitnessError::WitnessNotFound(_) => "unknown-witness",
         WitnessError::DuplicateSigner(_) => "duplicate-signer",
         _ => "bad-signature",
@@ -144,11 +149,27 @@ fn hex_vec(json: &str) -> Result<Vec<[u8; 32]>, String> {
     arr.iter().map(|s| hex_to_32(s)).collect()
 }
 
+macro_rules! input {
+    ($ptr:expr, $len:expr, $reason:literal) => {
+        match serde_json::from_str(&unsafe { read_str($ptr, $len) }) {
+            Ok(value) => value,
+            Err(error) => return set_err($reason, &error.to_string()),
+        }
+    };
+}
+
+fn set_verified<T: serde::Serialize>(result: witness_core::Result<T>) -> i32 {
+    match result {
+        Ok(value) => set_ok(&value),
+        Err(error) => set_witness_err(&error),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Attestation verification
 // ---------------------------------------------------------------------------
 
-/// `verify_signed_attestation(signed_json, config_json) -> {"ok": count}`
+/// `verify_signed_attestation(signed_json, config_json) -> {"ok": ReceiptVerification}`
 #[no_mangle]
 pub extern "C" fn verify_signed_attestation(
     signed_ptr: *const u8,
@@ -160,14 +181,14 @@ pub extern "C" fn verify_signed_attestation(
     let config_json = unsafe { read_str(config_ptr, config_len) };
     let signed: SignedAttestation = match serde_json::from_str(&signed_json) {
         Ok(v) => v,
-        Err(e) => return set_err("ambiguous-signature-encoding", &e.to_string()),
+        Err(e) => return set_err("bad-signature", &e.to_string()),
     };
     let config: NetworkVerificationConfig = match serde_json::from_str(&config_json) {
         Ok(v) => v,
-        Err(e) => return set_err("bad-signature", &e.to_string()),
+        Err(e) => return set_err("invalid-config", &e.to_string()),
     };
     match witness_core::verify_signed_attestation(&signed, &config) {
-        Ok(count) => set_ok(&count),
+        Ok(result) => set_ok(&result),
         Err(e) => set_witness_err(&e),
     }
 }
@@ -196,60 +217,114 @@ pub extern "C" fn verify_signed_tree_head(
     }
 }
 
-/// `verify_log_consistency(proof_json, config_json) -> {"ok": true}`
+/// `verify_log_consistency(proof_json, old_config_json, new_config_json) -> {"ok": true}`
 #[no_mangle]
 pub extern "C" fn verify_log_consistency(
     proof_ptr: *const u8,
     proof_len: usize,
+    old_config_ptr: *const u8,
+    old_config_len: usize,
+    new_config_ptr: *const u8,
+    new_config_len: usize,
+) -> i32 {
+    let proof = input!(proof_ptr, proof_len, "invalid-proof");
+    let old = input!(old_config_ptr, old_config_len, "invalid-config");
+    let new = input!(new_config_ptr, new_config_len, "invalid-config");
+    set_verified(witness_core::verify_log_consistency_with(&proof, &old, &new).map(|()| true))
+}
+
+/// `verify_log_inclusion(proof_json, attestation_json, config_json) -> {"ok": count}`
+#[no_mangle]
+pub extern "C" fn verify_log_inclusion(
+    proof_ptr: *const u8,
+    proof_len: usize,
+    attestation_ptr: *const u8,
+    attestation_len: usize,
     config_ptr: *const u8,
     config_len: usize,
 ) -> i32 {
-    let proof_json = unsafe { read_str(proof_ptr, proof_len) };
-    let config_json = unsafe { read_str(config_ptr, config_len) };
-    let proof: witness_core::LogConsistencyProof = match serde_json::from_str(&proof_json) {
-        Ok(v) => v,
-        Err(e) => return set_err("bad-signature", &e.to_string()),
-    };
-    let config: NetworkVerificationConfig = match serde_json::from_str(&config_json) {
-        Ok(v) => v,
-        Err(e) => return set_err("bad-signature", &e.to_string()),
-    };
-    match witness_core::verify_log_consistency(&proof, &config) {
-        Ok(()) => set_ok(&true),
-        Err(e) => set_witness_err(&e),
-    }
+    let proof: LogInclusionProof = input!(proof_ptr, proof_len, "invalid-proof");
+    let attestation: Attestation = input!(attestation_ptr, attestation_len, "invalid-proof");
+    let config = input!(config_ptr, config_len, "invalid-config");
+    set_verified(witness_core::verify_log_inclusion(
+        &proof,
+        witness_core::receipt_leaf(&attestation),
+        &config,
+    ))
 }
 
-/// `verify_proof_bundle(bundle_json, network_json, peers_json) -> {"ok": ProofBundleVerification}`
+fn authenticated_history(
+    raw: &KeyHistory,
+    pin: &NetworkVerificationConfig,
+) -> Result<VerifiedKeyHistory, i32> {
+    raw.verify(pin)
+        .map_err(|error| set_err("invalid-key-history", &error.to_string()))
+}
+
+/// Verify key history and export authenticated configurations and retirements.
+#[no_mangle]
+pub extern "C" fn verify_key_history(
+    history_ptr: *const u8,
+    history_len: usize,
+    pin_ptr: *const u8,
+    pin_len: usize,
+) -> i32 {
+    let raw: KeyHistory = input!(history_ptr, history_len, "invalid-key-history");
+    let pin = input!(pin_ptr, pin_len, "invalid-config");
+    let history = match authenticated_history(&raw, &pin) {
+        Ok(history) => history,
+        Err(status) => return status,
+    };
+    let epochs: Vec<_> = std::iter::once(&raw.genesis.key_epoch)
+        .chain(raw.transitions.iter().map(|t| &t.body.to.key_epoch))
+        .map(|&epoch| {
+            serde_json::json!({
+                "config": history.config_for_epoch(epoch),
+                "retirement": history.retirement(epoch),
+            })
+        })
+        .collect();
+    set_ok(&serde_json::json!({ "current": history.current(), "epochs": epochs }))
+}
+
+/// Verify a receipt against the key history authenticated by the supplied pin.
+#[no_mangle]
+pub extern "C" fn verify_receipt_with_history(
+    receipt_ptr: *const u8,
+    receipt_len: usize,
+    history_ptr: *const u8,
+    history_len: usize,
+    pin_ptr: *const u8,
+    pin_len: usize,
+) -> i32 {
+    let signed = input!(receipt_ptr, receipt_len, "bad-signature");
+    let raw = input!(history_ptr, history_len, "invalid-key-history");
+    let pin = input!(pin_ptr, pin_len, "invalid-config");
+    let history = match authenticated_history(&raw, &pin) {
+        Ok(history) => history,
+        Err(status) => return status,
+    };
+    set_verified(witness_core::verify_receipt_with_history(&signed, &history))
+}
+
+/// Verify a bundle and authenticate the supplied history against a pin.
 #[no_mangle]
 pub extern "C" fn verify_proof_bundle(
     bundle_ptr: *const u8,
     bundle_len: usize,
-    network_ptr: *const u8,
-    network_len: usize,
-    peers_ptr: *const u8,
-    peers_len: usize,
+    history_ptr: *const u8,
+    history_len: usize,
+    pin_ptr: *const u8,
+    pin_len: usize,
 ) -> i32 {
-    let bundle_json = unsafe { read_str(bundle_ptr, bundle_len) };
-    let network_json = unsafe { read_str(network_ptr, network_len) };
-    let peers_json = unsafe { read_str(peers_ptr, peers_len) };
-    let bundle: ProofBundle = match serde_json::from_str(&bundle_json) {
-        Ok(v) => v,
-        Err(e) => return set_err("bad-signature", &e.to_string()),
+    let bundle: ProofBundle = input!(bundle_ptr, bundle_len, "invalid-proof");
+    let raw = input!(history_ptr, history_len, "invalid-key-history");
+    let pin = input!(pin_ptr, pin_len, "invalid-config");
+    let history = match authenticated_history(&raw, &pin) {
+        Ok(history) => history,
+        Err(status) => return status,
     };
-    let network: NetworkVerificationConfig = match serde_json::from_str(&network_json) {
-        Ok(v) => v,
-        Err(e) => return set_err("bad-signature", &e.to_string()),
-    };
-    let peers: Vec<NetworkVerificationConfig> = match serde_json::from_str(&peers_json) {
-        Ok(v) => v,
-        Err(e) => return set_err("bad-signature", &e.to_string()),
-    };
-    let config = ProofVerificationConfig { network, peers };
-    match witness_core::verify_proof_bundle(&bundle, &config) {
-        Ok(result) => set_ok(&result),
-        Err(e) => set_witness_err(&e),
-    }
+    set_verified(witness_core::verify_proof_bundle(&bundle, &history))
 }
 
 // ---------------------------------------------------------------------------
@@ -345,30 +420,48 @@ pub extern "C" fn merkle_tree_hash(leaves_ptr: *const u8, leaves_len: usize) -> 
     set_ok(&hex::encode(core_merkle_tree_hash(&leaves)))
 }
 
-/// `tree_head_digest(tree_head_json) -> {"ok": "<hex>"}` — STH signing digest.
+/// Encode the canonical checkpoint record and its signed message.
 #[no_mangle]
-pub extern "C" fn tree_head_digest(th_ptr: *const u8, th_len: usize) -> i32 {
-    let th_json = unsafe { read_str(th_ptr, th_len) };
-    let th: TreeHead = match serde_json::from_str(&th_json) {
-        Ok(v) => v,
-        Err(e) => return set_err("bad-signature", &e.to_string()),
-    };
-    set_ok(&hex::encode(th.signing_digest()))
+pub extern "C" fn checkpoint_encoding(ptr: *const u8, len: usize, signed_at: u64) -> i32 {
+    let head: TreeHead = input!(ptr, len, "bad-signature");
+    set_ok(&(
+        hex::encode(head.to_bytes()),
+        hex::encode(witness_core::checkpoint_message(&head, signed_at)),
+    ))
 }
 
-// ---------------------------------------------------------------------------
-// §3.5 discriminating decode
-// ---------------------------------------------------------------------------/// `decode_attestation_signatures(json) -> {"ok": <decoded>}` or `{"err": ...}`.
-///
-/// Uses `witness-core`'s strict `AttestationSignatures` decoder (spec §3.5):
-/// a `signatures` array ⇒ Ed25519 multi-signature; legacy aggregate keys or
-/// anything else is a `DecodeError`.
+/// Encode the canonical receipt signing message and log leaf.
+#[no_mangle]
+pub extern "C" fn receipt_encoding(ptr: *const u8, len: usize, signed_at: u64) -> i32 {
+    let attestation: Attestation = input!(ptr, len, "bad-signature");
+    set_ok(&(
+        hex::encode(witness_core::receipt_message(&attestation, signed_at)),
+        hex::encode(witness_core::receipt_leaf(&attestation)),
+    ))
+}
+
+/// Encode the canonical key transition body and signed message.
+#[no_mangle]
+pub extern "C" fn key_transition_encoding(ptr: *const u8, len: usize, signed_at: u64) -> i32 {
+    let body: KeyTransitionBody = input!(ptr, len, "invalid-key-history");
+    set_verified(body.to_bytes().and_then(|bytes| {
+        Ok((
+            hex::encode(bytes),
+            hex::encode(witness_core::key_transition_message(&body, signed_at)?),
+        ))
+    }))
+}
+
+/// Compute the canonical key-set digest.
+#[no_mangle]
+pub extern "C" fn key_set_digest(ptr: *const u8, len: usize) -> i32 {
+    let config = input!(ptr, len, "invalid-config");
+    set_verified(witness_core::key_set_digest(&config).map(hex::encode))
+}
+
+/// Decode the flat v2 signature list for conformance tests.
 #[no_mangle]
 pub extern "C" fn decode_attestation_signatures(json_ptr: *const u8, json_len: usize) -> i32 {
-    let json = unsafe { read_str(json_ptr, json_len) };
-    let decoded: AttestationSignatures = match serde_json::from_str(&json) {
-        Ok(v) => v,
-        Err(e) => return set_err("ambiguous-signature-encoding", &e.to_string()),
-    };
+    let decoded: Vec<WitnessSignature> = input!(json_ptr, json_len, "bad-signature");
     set_ok(&decoded)
 }

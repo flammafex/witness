@@ -22,20 +22,29 @@ const MIN_SAFE_BIGINT = -MAX_SAFE_BIGINT;
 const INTEGER_TOKEN = /^(-?)(0|[1-9]\d*)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/;
 const INTEGER_TOO_LARGE = Symbol('integer-too-large');
 const U64_WIRE_KEYS = new Set([
-  'anchor_period',
   'attestation_count',
-  'batch_id',
-  'batch_period',
-  'first_size',
+  'effective_at',
+  'existed_no_later_than',
+  'from_epoch',
+  'from_tree_size',
   'id',
+  'key_epoch',
   'leaf_index',
+  'log_leaf_index',
+  'log_tree_size',
+  'max_skew_secs',
   'next_attempt_at',
   'period_end',
   'period_start',
-  'second_size',
   'sequence',
+  'signed_at',
+  'signed_at_earliest',
+  'signed_at_latest',
   'timestamp',
   'tree_size',
+]);
+const NULLABLE_U64_WIRE_KEYS = new Set([
+  'log_leaf_index', 'log_tree_size', 'next_attempt_at', 'signed_at_latest',
 ]);
 
 type ExactInteger = bigint | null | typeof INTEGER_TOO_LARGE;
@@ -143,9 +152,8 @@ function validateU64WireFields(value: unknown): void {
 
   for (const [key, item] of Object.entries(value)) {
     if (U64_WIRE_KEYS.has(key)) {
-      // `next_attempt_at` is the only nullable u64 in the public wire DTOs.
-      if (item === null && key === 'next_attempt_at') continue;
-      // Network and peer identifiers are also named `id`; those wire fields
+      if (item === null && NULLABLE_U64_WIRE_KEYS.has(key)) continue;
+      // Network and witness identifiers are also named `id`; those fields
       // are strings, while `AttestationBatch.id` is the numeric u64 variant.
       if (key === 'id' && typeof item === 'string') continue;
       if (typeof item === 'bigint') {
@@ -161,10 +169,7 @@ function validateU64WireFields(value: unknown): void {
       }
     }
 
-    // External-anchor provider data is an opaque serde_json::Value. Its
-    // numbers are not Witness u64 fields and must not be interpreted by this
-    // structural check.
-    if (key !== 'proof') validateU64WireFields(item);
+    validateU64WireFields(item);
   }
 }
 

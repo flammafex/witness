@@ -5,7 +5,53 @@ All notable changes to Witness should be recorded here.
 This project is pre-1.0. Minor versions may include breaking changes until a
 stable API policy is published.
 
-## Unreleased
+## Unreleased (v0.10 — protocol v2)
+
+Breaking: nothing signed or stored by earlier versions verifies or loads. See
+`docs/migration-0.10.md` and `docs/architecture/protocol-v2.md`.
+
+### Added
+
+- **Signer-attested time (security).** Each signature binds the signer's own
+  clock reading (`signed_at`). Verification counts a signature only if
+  `signed_at` is within `time_policy.max_skew_secs` of the receipt timestamp
+  and reports `signed_at_latest` ("existed no later than"), which dishonest
+  signers can only make later. Signers refuse to sign after a wall-clock step
+  and, with `require_clock_sync` on Linux, while the kernel clock is
+  unsynchronized; `/health` reports clock status.
+- **Stateful checkpoint signing (security).** New signer endpoints
+  `POST /v1/checkpoint` and `GET /v1/checkpoint/state`. Signers durably store
+  the last checkpoint they signed and refuse rollbacks, forks, and checkpoints
+  without a valid consistency proof. The gateway retries once from the
+  signer's reported size.
+- **Key epochs and transitions (security).** Receipts and checkpoints carry
+  `key_epoch`. Key changes are `KeyTransition` documents signed by both the old
+  and new key sets and bound to the old set's digest, served at
+  `GET /v1/key-history` and verified by clients against their pinned key file.
+  Receipts from a compromise-retired epoch are accepted only with log inclusion
+  at the transition's final checkpoint. `witness-node sign-key-transition`,
+  `witness keys verify`, `witness keys digest`.
+
+### Changed
+
+- Signing messages are domain-separated per object kind (receipt, checkpoint,
+  key transition).
+- Log and batch leaves commit to the full receipt record (`receipt_leaf`).
+- `threshold` must be a majority of signers.
+- `ProofBundle` carries an authenticated log inclusion proof instead of an
+  unauthenticated per-batch path; verification fails if a present proof fails.
+- Flat `signatures` lists on receipts and checkpoints; `signed_at` per
+  signature.
+- Gateway refuses to start if the job signing window exceeds the network's
+  `max_skew_secs` or `network.json`'s epoch differs from the key history.
+
+### Removed
+
+- Federation and external-anchor code, types, config keys, and database
+  tables; `/v1/anchors/:hash`; `/v1/proof/:hash`; `witness anchors`;
+  `--peer-config`.
+
+## v0.9
 
 v0.8.6 is the pre-pivot pin tag. Downstream consumers should pin it before
 upgrading to the v0.9 line.

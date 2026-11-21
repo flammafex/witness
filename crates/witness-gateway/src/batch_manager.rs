@@ -1,17 +1,19 @@
 use anyhow::Context;
+use futures_util::{stream::FuturesUnordered, StreamExt};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time;
 use witness_core::{
-    log::TreeHead, merkle::merkle_tree_hash, signature_scheme::AttestationSignatures,
-    AttestationBatch, MerkleTree, NetworkConfig, SignedAttestation, SignedTreeHead,
+    merkle::{consistency_path, merkle_tree_hash},
+    receipt_leaf, AttestationBatch, CheckpointSignRequest, NetworkConfig, SignResponse,
+    SignedTreeHead, TreeHead, VerifiedKeyHistory, WitnessSignature,
 };
 
 use crate::epoch::epoch_secs;
 use crate::metrics;
-use crate::server::collect_signatures_until_threshold;
 use crate::storage::Storage;
-use crate::traits::WitnessClientTrait;
+use crate::traits::{CheckpointError, WitnessClientTrait};
 
 /// Manages periodic batch closure and log checkpointing.
 pub struct BatchManager {
@@ -20,6 +22,7 @@ pub struct BatchManager {
     witness_client: Arc<dyn WitnessClientTrait>,
     batch_period: Duration,
     last_batch_close_time: tokio::sync::Mutex<u64>,
+    key_history: Option<Arc<VerifiedKeyHistory>>,
 }
 
 impl BatchManager {
@@ -35,7 +38,13 @@ impl BatchManager {
             witness_client,
             batch_period,
             last_batch_close_time: tokio::sync::Mutex::new(epoch_secs()),
+            key_history: None,
         }
+    }
+
+    pub fn with_key_history(mut self, history: Arc<VerifiedKeyHistory>) -> Self {
+        self.key_history = Some(history);
+        self
     }
 
     /// Start the batch manager background task with an immediate first tick.
@@ -100,7 +109,15 @@ impl BatchManager {
         let attestations: Vec<_> = candidates
             .into_iter()
             .filter(|attestation| {
-                match witness_core::verify_signed_attestation(attestation, &verification_config) {
+                let verification = match &self.key_history {
+                    Some(history) => {
+                        witness_core::verify_receipt_with_history(attestation, history)
+                    }
+                    None => {
+                        witness_core::verify_signed_attestation(attestation, &verification_config)
+                    }
+                };
+                match verification {
                     Ok(_) => true,
                     Err(error) => {
                         tracing::error!(
@@ -125,11 +142,12 @@ impl BatchManager {
             now
         );
 
-        // Build merkle tree from attestation hashes
-        let leaves: Vec<[u8; 32]> = attestations.iter().map(|a| a.attestation.hash).collect();
-
-        let merkle_tree = MerkleTree::new(leaves.clone());
-        let merkle_root = merkle_tree.root();
+        let hashes: Vec<_> = attestations.iter().map(|a| a.attestation.hash).collect();
+        let leaves: Vec<_> = attestations
+            .iter()
+            .map(|a| receipt_leaf(&a.attestation))
+            .collect();
+        let merkle_root = merkle_tree_hash(&leaves);
 
         // Create batch
         let batch = AttestationBatch {
@@ -142,7 +160,7 @@ impl BatchManager {
         };
 
         // Store batch
-        let batch_id = self.storage.store_batch(&batch, &leaves).await?;
+        let batch_id = self.storage.store_batch(&batch, &hashes).await?;
 
         // Record metrics
         metrics::record_batch();
@@ -166,8 +184,12 @@ impl BatchManager {
         if tree_size == 0 {
             return Ok(());
         }
-        let latest = self.storage.get_latest_sth(&self.config.id).await?;
-        if latest.is_some_and(|sth| sth.tree_head.tree_size >= tree_size) {
+        let from_tree_size = self
+            .storage
+            .get_latest_sth(&self.config.id)
+            .await?
+            .map_or(0, |sth| sth.tree_size());
+        if from_tree_size >= tree_size {
             return Ok(());
         }
         let (leaves, batch_id) = self
@@ -175,7 +197,7 @@ impl BatchManager {
             .get_log_leaves_with_batch_id(&self.config.id)
             .await?;
         let batch_id = batch_id.context("Nonempty closed log has no leaves")?;
-        self.sign_and_store_sth(&leaves, batch_id, epoch_secs())
+        self.sign_and_store_sth(&leaves, batch_id, from_tree_size, epoch_secs())
             .await
     }
 
@@ -184,52 +206,28 @@ impl BatchManager {
         &self,
         leaves: &[[u8; 32]],
         batch_id: i64,
+        from_tree_size: u64,
         timestamp: u64,
     ) -> anyhow::Result<()> {
         let tree_head = TreeHead {
             network_id: self.config.id.clone(),
+            key_epoch: self.config.key_epoch,
             tree_size: leaves.len() as u64,
             timestamp,
             root_hash: merkle_tree_hash(leaves),
         };
-        let attestation = tree_head.to_attestation();
-
-        let responses = collect_signatures_until_threshold(
-            &self.config.witnesses,
-            &attestation,
-            &self.witness_client,
-            self.config.threshold,
-        )
-        .await;
-
-        if responses.len() < self.config.threshold {
-            anyhow::bail!(
-                "STH signing got {} of {} required signatures",
-                responses.len(),
-                self.config.threshold
-            );
-        }
-
-        let signed_attestation = SignedAttestation {
-            attestation,
-            signatures: AttestationSignatures {
-                signatures: responses
-                    .into_iter()
-                    .map(|response| witness_core::WitnessSignature {
-                        witness_id: response.witness_id,
-                        signature: response.signature,
-                    })
-                    .collect(),
-            },
-        };
+        let verification_config = self.config.verification_config()?;
+        let signatures = self
+            .collect_checkpoint_signatures(&tree_head, from_tree_size, leaves)
+            .await?;
 
         let sth = SignedTreeHead {
             tree_head,
-            signed_attestation,
+            signatures,
         };
 
         // Defence in depth: verify the full STH as a client would before storing it.
-        witness_core::verify_signed_tree_head(&sth, &self.config.verification_config()?)?;
+        witness_core::verify_signed_tree_head(&sth, &verification_config)?;
         if self.storage.store_sth(&sth, batch_id).await? {
             tracing::info!(
                 batch_id,
@@ -241,6 +239,115 @@ impl BatchManager {
 
         Ok(())
     }
+
+    async fn collect_checkpoint_signatures(
+        &self,
+        tree_head: &TreeHead,
+        from_tree_size: u64,
+        leaves: &[[u8; 32]],
+    ) -> anyhow::Result<Vec<WitnessSignature>> {
+        let initial_request = checkpoint_request(tree_head, from_tree_size, leaves)?;
+        let mut requests: FuturesUnordered<_> = self
+            .config
+            .witnesses
+            .iter()
+            .map(|witness| {
+                let initial_request = &initial_request;
+                async move {
+                    let response = self
+                        .witness_client
+                        .request_checkpoint_signature(witness, initial_request)
+                        .await;
+                    let response = match response {
+                        Err(CheckpointError::StateMismatch(state))
+                            if state.network_id == tree_head.network_id
+                                && state.tree_size <= tree_head.tree_size =>
+                        {
+                            match checkpoint_request(tree_head, state.tree_size, leaves) {
+                                Ok(retry) => {
+                                    self.witness_client
+                                        .request_checkpoint_signature(witness, &retry)
+                                        .await
+                                }
+                                Err(error) => Err(error.into()),
+                            }
+                        }
+                        response => response,
+                    };
+                    (witness, response)
+                }
+            })
+            .collect();
+
+        let mut signatures = Vec::with_capacity(self.config.threshold);
+        let mut accepted_ids = HashSet::new();
+        while let Some((witness, response)) = requests.next().await {
+            let SignResponse {
+                witness_id,
+                signed_at,
+                signature,
+            } = match response {
+                Ok(response) => response,
+                Err(CheckpointError::Refused) => {
+                    tracing::error!(witness = %witness.id, tree_size = tree_head.tree_size,
+                        "Witness refused checkpoint (HTTP 422): possible fork, rollback, or inconsistent log");
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!(witness = %witness.id, "Checkpoint signature request failed: {error}");
+                    continue;
+                }
+            };
+            if witness_id != witness.id || accepted_ids.contains(&witness_id) {
+                tracing::warn!(witness = %witness.id, "Rejected mismatched or duplicate checkpoint signature");
+                continue;
+            }
+            if signed_at.abs_diff(tree_head.timestamp) > self.config.time_policy.max_skew_secs {
+                tracing::warn!(witness = %witness.id, "Rejected checkpoint signature outside allowed time skew");
+                continue;
+            }
+
+            let signature = WitnessSignature {
+                witness_id,
+                signed_at,
+                signature,
+            };
+            let verified = witness_core::decode_public_key(&witness.pubkey).and_then(|key| {
+                witness_core::verify_checkpoint_signature(tree_head, &signature, &key)
+            });
+            if let Err(error) = verified {
+                tracing::warn!(witness = %witness.id, "Rejected invalid checkpoint signature: {error}");
+                continue;
+            }
+            accepted_ids.insert(signature.witness_id.clone());
+            metrics::record_signatures(&signature.witness_id);
+            signatures.push(signature);
+            if signatures.len() == self.config.threshold {
+                break;
+            }
+        }
+
+        signatures.sort_by(|a, b| a.witness_id.cmp(&b.witness_id));
+        Ok(signatures)
+    }
+}
+
+fn checkpoint_request(
+    tree_head: &TreeHead,
+    from_tree_size: u64,
+    leaves: &[[u8; 32]],
+) -> anyhow::Result<CheckpointSignRequest> {
+    let consistency_proof = if from_tree_size == 0 {
+        Vec::new()
+    } else {
+        consistency_path(usize::try_from(from_tree_size)?, leaves)
+            .context("checkpoint consistency proof bounds")?
+    };
+    Ok(CheckpointSignRequest {
+        tree_head: tree_head.clone(),
+        from_tree_size,
+        consistency_proof,
+    })
 }
 
 #[cfg(test)]
@@ -252,8 +359,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Mutex;
     use witness_core::{
-        encode_public_key, generate_keypair, sign_attestation, Attestation, SignResponse,
-        SignatureScheme, WitnessInfo, WitnessSignature,
+        encode_public_key, generate_keypair, sign_checkpoint, Attestation, SignatureScheme,
+        SignedAttestation, WitnessInfo,
     };
 
     /// Per-witness response script for the [`MockWitnessClient`]. Real
@@ -268,7 +375,7 @@ mod tests {
     /// Deterministic [`WitnessClientTrait`] fake. A witness with no queued
     /// action (or an exhausted queue) fails the request, matching the
     /// fail-closed behavior of the real client. `calls` counts every
-    /// `request_signature` invocation regardless of outcome.
+    /// `request_checkpoint_signature` invocation regardless of outcome.
     struct MockWitnessClient {
         actions: Mutex<HashMap<String, VecDeque<Action>>>,
         calls: AtomicUsize,
@@ -287,9 +394,17 @@ mod tests {
     impl WitnessClientTrait for MockWitnessClient {
         async fn request_signature(
             &self,
-            witness: &WitnessInfo,
-            attestation: &Attestation,
+            _witness: &WitnessInfo,
+            _attestation: &Attestation,
         ) -> anyhow::Result<SignResponse> {
+            anyhow::bail!("unexpected receipt signing request")
+        }
+
+        async fn request_checkpoint_signature(
+            &self,
+            witness: &WitnessInfo,
+            request: &CheckpointSignRequest,
+        ) -> Result<SignResponse, CheckpointError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let action = self
                 .actions
@@ -298,16 +413,19 @@ mod tests {
                 .get_mut(&witness.id)
                 .and_then(VecDeque::pop_front)
                 .unwrap_or(Action::Error);
+            let signed_at = request.tree_head.timestamp;
             match action {
                 Action::Valid(key) => Ok(SignResponse {
                     witness_id: witness.id.clone(),
-                    signature: sign_attestation(attestation, &key),
+                    signed_at,
+                    signature: sign_checkpoint(&request.tree_head, signed_at, &key),
                 }),
                 Action::Invalid => Ok(SignResponse {
                     witness_id: witness.id.clone(),
+                    signed_at,
                     signature: vec![0; 64],
                 }),
-                Action::Error => anyhow::bail!("mock witness unavailable"),
+                Action::Error => Err(anyhow::anyhow!("mock witness unavailable").into()),
             }
         }
     }
@@ -325,12 +443,11 @@ mod tests {
             .collect();
         Arc::new(NetworkConfig {
             id: "network".to_string(),
+            key_epoch: 7,
             witnesses,
             threshold,
             signature_scheme: SignatureScheme::Ed25519,
-            federation: Default::default(),
-            external_anchors: Default::default(),
-            federation_peers: vec![],
+            time_policy: Default::default(),
         })
     }
 
@@ -338,25 +455,30 @@ mod tests {
     /// unbatched attestations, close them into one batch, and return the
     /// storage plus the batch id. Uses the same fixture writer as the
     /// storage unit tests (`store_attestation` is test-only).
-    async fn storage_with_log(config: &NetworkConfig, leaves: &[[u8; 32]]) -> (Arc<Storage>, i64) {
+    async fn storage_with_log(
+        config: &NetworkConfig,
+        hashes: &[[u8; 32]],
+    ) -> (Arc<Storage>, i64, Vec<[u8; 32]>) {
         let storage = Arc::new(Storage::new("sqlite::memory:").await.unwrap());
         storage.migrate().await.unwrap();
 
-        for (index, leaf) in leaves.iter().enumerate() {
+        let mut leaves = Vec::new();
+        for (index, hash) in hashes.iter().enumerate() {
             let attestation = Attestation {
-                hash: *leaf,
+                hash: *hash,
                 timestamp: 1,
                 network_id: config.id.clone(),
                 sequence: index as u64 + 1,
+                key_epoch: config.key_epoch,
             };
+            leaves.push(receipt_leaf(&attestation));
             let signed = SignedAttestation {
                 attestation,
-                signatures: AttestationSignatures {
-                    signatures: vec![WitnessSignature {
-                        witness_id: "w1".to_string(),
-                        signature: vec![0u8; 64],
-                    }],
-                },
+                signatures: vec![WitnessSignature {
+                    witness_id: "w1".to_string(),
+                    signed_at: 123,
+                    signature: vec![0u8; 64],
+                }],
             };
             storage
                 .store_attestation(&signed, Some("confirmed"))
@@ -367,13 +489,13 @@ mod tests {
         let batch = AttestationBatch {
             id: 0,
             network_id: config.id.clone(),
-            merkle_root: MerkleTree::new(leaves.to_vec()).root(),
+            merkle_root: merkle_tree_hash(&leaves),
             period_start: 1,
             period_end: 2,
             attestation_count: leaves.len() as u64,
         };
-        let batch_id = storage.store_batch(&batch, leaves).await.unwrap();
-        (storage, batch_id)
+        let batch_id = storage.store_batch(&batch, hashes).await.unwrap();
+        (storage, batch_id, leaves)
     }
 
     #[tokio::test]
@@ -383,7 +505,7 @@ mod tests {
         let (key3, _) = generate_keypair();
         let config = ed25519_config(&[key1.clone(), key2.clone(), key3.clone()], 3);
         let leaves = [[1u8; 32], [2u8; 32], [3u8; 32]];
-        let (storage, batch_id) = storage_with_log(&config, &leaves).await;
+        let (storage, batch_id, leaves) = storage_with_log(&config, &leaves).await;
 
         let client = Arc::new(MockWitnessClient::new(HashMap::from([
             (
@@ -406,7 +528,7 @@ mod tests {
             Duration::from_secs(60),
         );
 
-        bm.sign_and_store_sth(&leaves, batch_id, 12345)
+        bm.sign_and_store_sth(&leaves, batch_id, 0, 12345)
             .await
             .unwrap();
 
@@ -418,12 +540,10 @@ mod tests {
         assert_eq!(sth.tree_head.tree_size, leaves.len() as u64);
         assert_eq!(sth.tree_head.root_hash, merkle_tree_hash(&leaves));
         assert_eq!(sth.tree_head.timestamp, 12345);
+        assert_eq!(sth.tree_head.key_epoch, config.key_epoch);
         assert!(
-            witness_core::verify_signed_attestation(
-                &sth.signed_attestation,
-                &config.verification_config().unwrap(),
-            )
-            .is_ok(),
+            witness_core::verify_signed_tree_head(&sth, &config.verification_config().unwrap(),)
+                .is_ok(),
             "persisted Ed25519 STH must pass the client-facing verifier"
         );
     }
@@ -435,7 +555,7 @@ mod tests {
         let (key3, _) = generate_keypair();
         let config = ed25519_config(&[key1.clone(), key2.clone(), key3.clone()], 3);
         let leaves = [[1u8; 32], [2u8; 32], [3u8; 32]];
-        let (storage, batch_id) = storage_with_log(&config, &leaves).await;
+        let (storage, batch_id, leaves) = storage_with_log(&config, &leaves).await;
 
         // Only one of three witnesses returns a valid signature.
         let client = Arc::new(MockWitnessClient::new(HashMap::from([
@@ -454,7 +574,7 @@ mod tests {
         );
 
         assert!(bm
-            .sign_and_store_sth(&leaves, batch_id, 12345)
+            .sign_and_store_sth(&leaves, batch_id, 0, 12345)
             .await
             .is_err());
         assert!(
@@ -470,7 +590,7 @@ mod tests {
         let (key3, _) = generate_keypair();
         let config = ed25519_config(&[key1.clone(), key2.clone(), key3.clone()], 3);
         let leaves = [[1u8; 32], [2u8; 32], [3u8; 32]];
-        let (storage, batch_id) = storage_with_log(&config, &leaves).await;
+        let (storage, batch_id, leaves) = storage_with_log(&config, &leaves).await;
 
         // All witnesses "succeed" but return non-signature garbage, which
         // cannot satisfy the threshold.
@@ -487,7 +607,7 @@ mod tests {
         );
 
         assert!(bm
-            .sign_and_store_sth(&leaves, batch_id, 12345)
+            .sign_and_store_sth(&leaves, batch_id, 0, 12345)
             .await
             .is_err());
         assert!(

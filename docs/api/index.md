@@ -1,28 +1,12 @@
 # API reference
 
-The Witness gateway exposes a client-facing JSON HTTP API. Hashes and
-signatures are lowercase hexadecimal strings without a `0x` prefix in the
-documented wire format. See the [HTTP API](http-api.md) for the route and
-schema reference.
+- [HTTP API](http-api.md) — gateway routes and job lifecycle.
+- [CLI usage](cli.md) — commands for submitting and verifying receipts.
+- [Configuration endpoints](configuration.md) — public verification keys and key history.
+- [Proof format](proof-format.md) — receipt, checkpoint, and inclusion proof fields.
+- [Error handling](error-handling.md) — HTTP responses and verification failures.
 
-## Pages
-
-- [HTTP API](http-api.md) — client-facing routes and methods.
-- [CLI](cli.md) — commands that call the HTTP API.
-- [Configuration](configuration.md) — informational and verification config
-  surfaces.
-- [Proof format](proof-format.md) — bundle and signature JSON shapes.
-- [Error handling](error-handling.md) — status codes and verdict semantics.
-
-## Common rules
-
-- The path and query hash form is a 32-byte SHA-256 value encoded as 64 hex
-  characters.
-- `GET /v1/config` is informational and does not contain witness public keys.
-- `GET /v1/network` is secret-free verification material; it excludes witness
-  endpoints, bearer tokens, inbound federation secrets, and anchor-provider
-  configuration.
-- `POST /v1/verify` returns the gateway's opinion. Prefer local verification
-  against a reviewed configuration for a trust-minimizing verdict.
-- Operator routes such as federation ingress, admin, and metrics are not part
-  of this client-facing reference.
+Machine-readable contracts: [OpenAPI](../openapi.yaml) and
+[AsyncAPI](../asyncapi.yaml). For the bytes each signer signs, see
+[Protocol v2](../architecture/protocol-v2.md). Operators should use the
+[deployment guide](../operators/index.md) for private routes and credentials.

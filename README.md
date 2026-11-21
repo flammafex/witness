@@ -4,25 +4,39 @@
 separate signing servers (for example, 2 of 3).**
 
 You submit a SHA-256 hash of a file, never the file itself. The gateway assigns
-a timestamp and sequence number, asks your signing servers to sign that record,
-and returns a receipt once enough of them have signed it. Each receipt carries
-one ordinary Ed25519 signature per participating signer. No account is needed.
+a timestamp label and sequence number and asks your signing servers to sign
+that record. Each signer adds an ordinary Ed25519 signature **and its own
+clock reading**. You get a receipt once a majority of signers have signed. No
+account is needed.
 
-Receipt hashes are also added to a Merkle log, and the log's signed checkpoints
-let an auditor detect if the history it has already seen is rewritten.
+Receipts are also added to a Merkle log. Signers sign a new log checkpoint
+only if it extends the last one they signed, so to get two different histories
+signed the gateway needs some signers to sign both: at least `2m - N` of them
+for a threshold of `m` of `N` (just one for 2 of 3; more with a higher
+threshold).
 
-**What a valid receipt proves:** at least the configured number of the signing
-keys you trust signed this exact hash, timestamp, network ID, and sequence
-number. **What it does not prove on its own:** that the timestamp is exact UTC
-(signers accept a gateway-proposed time within their clock tolerance, 300 s by
-default), that the keys are controlled by independent people, that the
-submitter possessed the file, or that every observer sees the same log. See
-[Security Model](#security-model).
+**What a valid receipt proves:** a majority of the signing keys you trust
+signed this exact hash, gateway timestamp, network ID, sequence number, and key
+epoch, and — if at least one of those signers is honest — the hash existed no
+later than the latest signer clock reading. **What it does not prove on its
+own:** that the keys are controlled by independent people, that the signers'
+clocks are right, that the submitter possessed the file, or that the receipt
+was logged (check that with `--require-log-inclusion`). See
+[Security Model](#security-model) and [Protocol v2](docs/architecture/protocol-v2.md).
 
 ## Features
 
-- **Multi-signer receipts:** a receipt is valid only with the minimum number of
-  distinct valid signatures; forging one requires that many signing keys.
+- **Multi-signer receipts:** a receipt is valid only with a majority of
+  distinct valid signatures; forging or backdating one requires that many
+  signing keys.
+- **Signer-attested time:** each signature includes the signer's clock
+  reading; signers refuse to sign when their clock has jumped or (on Linux,
+  optionally) is unsynchronized.
+- **Checkpoints signers won't fork:** each signer remembers the last log
+  checkpoint it signed and requires proof that a new one extends it.
+- **Verifiable key changes:** receipts name their key epoch; key changes are
+  signed by both the old and new key sets and verified from your pinned key
+  file.
 - **Self-hosted:** gateway, signers, storage, and verification all run on
   infrastructure you control.
 - **No account, no content upload:** clients submit a SHA-256 hash only.
@@ -47,7 +61,8 @@ submitter possessed the file, or that every observer sees the same log. See
 - [Testing Guide](TESTING.md): local, unit, integration, and manual test workflows.
 - [Contributing](CONTRIBUTING.md): development checks and security-sensitive change guidance.
 - [Changelog](CHANGELOG.md): release notes and compatibility changes.
-- [Migration to v0.9](docs/migration-0.9.md): terminology mapping, removed surfaces, and the frozen wire contract.
+- [Migration to v0.10](docs/migration-0.10.md): protocol v2 (signer-attested time, checkpoint signing, key epochs).
+- [Protocol v2](docs/architecture/protocol-v2.md): exact signed messages and verification rules.
 
 ## Documentation site
 
@@ -149,8 +164,11 @@ witness config
 | `POST` | `/v1/attestations` | Atomically reserve or retrieve an attestation job |
 | `GET` | `/v1/attestations/:hash` | Read a stable job snapshot |
 | `POST` | `/v1/verify` | Verify a signed attestation |
-| `GET` | `/v1/proof/:hash` | Get merkle inclusion proof and exact batch `tree_size` (light client) |
-| `GET` | `/v1/anchors/:hash` | Historical anchor records (read-only; no new anchors are produced in v0.9) |
+| `GET` | `/v1/bundle/:hash` | Receipt plus inclusion proof under the latest signed checkpoint (once logged) |
+| `GET` | `/v1/log/sth` | Latest signed checkpoint |
+| `GET` | `/v1/log/proof?hash=&tree_size=` | Inclusion proof for a receipt |
+| `GET` | `/v1/log/consistency?first=&second=` | Consistency proof between two checkpoints |
+| `GET` | `/v1/key-history` | Signed key transitions (verify against your pinned key file) |
 | `GET` | `/v1/config` | Get informational network configuration summary |
 | `GET` | `/v1/network` | Get secret-free verification configuration |
 | `GET` | `/ws/events` | WebSocket for confirmed attestation events (requires `WITNESS_WS_AUTH_TOKEN`; disabled with 503 when unset) |
@@ -243,8 +261,10 @@ even when active-job capacity is full.
 ```json
 {
   "id": "my-network",
+  "key_epoch": 1,
   "threshold": 2,
   "signature_scheme": "ed25519",
+  "time_policy": {"max_skew_secs": 300},
   "witnesses": [
     {"id": "signer-1", "pubkey": "...", "endpoint": "http://localhost:3001", "auth_token": "<random-secret>"},
     {"id": "signer-2", "pubkey": "...", "endpoint": "http://localhost:3002", "auth_token": "<random-secret>"},
@@ -253,13 +273,13 @@ even when active-job capacity is full.
 }
 ```
 
-`threshold` (the configured **required signer count**) is the number of distinct
-verified signatures a receipt must carry, and `witnesses` is the signer list;
-both key names are part of the frozen configuration shape and keep their old
-spelling. `network.json` carries signer `auth_token`s in plaintext, so treat it
-as an operational secret. The legacy `federation` and `external_anchors` keys
-are still accepted by the parser but have no effect as of v0.9; in particular,
-`federation.batch_period` no longer controls batching.
+`threshold` is the minimum number of distinct valid signatures a receipt must
+carry, and `witnesses` is the signer list. `network.json` carries signer `auth_token`s in plaintext, so treat it
+as an operational secret. `threshold` must be more than half of the signers.
+`key_epoch` names the current key set (see
+[key management](docs/operators/key-management.md)), and
+`time_policy.max_skew_secs` is the furthest a signer's clock reading may be
+from the gateway's timestamp label for its signature to count.
 
 Give clients and auditors a copy of the **public** part (the `GET /v1/network`
 output, or `network.json` with tokens removed) through a channel other than the
@@ -273,19 +293,10 @@ verification time means trusting the gateway's key list.
 - Multiple signatures stored (N × 64 bytes)
 - Best for: low latency, few signers
 
-Only Ed25519 multisignatures are supported. The `signature_scheme` value must be
-`ed25519`; legacy BLS configurations and BLS aggregate receipts are unsupported
-and rejected. See the [signature model](docs/concepts/threshold-signatures.md)
-for why this is a counted multi-signature and not a single aggregate signature.
-
-### Removed in v0.9: External Anchoring
-
-The external anchor providers (Internet Archive, Trillian, DNS TXT, Ethereum)
-are being removed in v0.9. Anchoring added a second, weaker availability story
-on top of the actual product guarantee—an m-of-N co-signed receipt—and
-transitively pulled in gas wallets, provider credentials, and provider-specific
-SSRF handling. Existing anchor proofs remain readable; no new anchors are
-produced. See the [migration note](docs/migration-0.9.md).
+Only Ed25519 is supported. The `signature_scheme` value must be `ed25519`. See
+the [signature model](docs/concepts/threshold-signatures.md): a receipt carries
+several ordinary signatures plus a minimum count, not a single aggregate
+signature.
 
 ### Admin Dashboard Auth
 
@@ -336,7 +347,7 @@ Compose file is a disposable demo, not a custody boundary.
    │ Signer 1│   │ Signer 2│  │ Signer 3│   │ Signer 4│
    │  DC A   │   │  DC B   │  │  DC C   │   │  DC A   │
    └─────────┘   └─────────┘  └─────────┘   └─────────┘
-                     required signer count: 3-of-4
+                     threshold: 3 of 4 (majority)
 ```
 
 Clients and auditors verify receipts against a pinned, secret-free
@@ -344,8 +355,11 @@ Clients and auditors verify receipts against a pinned, secret-free
 
 ### Production Checklist
 
-- [ ] 4-7 signers per network, on independent hosts
-- [ ] Required signer count above 50% (for example, 4-of-7)
+- [ ] 3-7 signers per network, run by separate people on separate hosts
+- [ ] Threshold a majority (enforced; for example 4 of 7)
+- [ ] Independent, synchronized time sources per signer; `require_clock_sync: true` on Linux signers
+- [ ] Each signer's `checkpoint_state_path` on persistent, backed-up storage
+- [ ] Public key file (and later the key history) distributed to clients outside the gateway
 - [ ] TLS on all endpoints
 - [ ] Signer bearer tokens high-entropy and deployment-specific
 - [ ] Database backups configured
@@ -374,7 +388,9 @@ locally.
 |--------|------------|
 | Single signer compromise | m-of-N co-signing: the receipt needs the required signer count |
 | Signature forgery | Ed25519 cryptographic security |
-| Large timestamp manipulation | Each signer rejects times outside its clock tolerance (default ±300 s) |
+| Backdating | Each signer signs its own clock reading; the "existed no later than" bound is the latest counted reading, so all counted signers must collude to move it earlier |
+| Gateway showing different log histories | Signers only sign checkpoints that extend their last one; needs `2m - N` signers to sign both histories (1 for 2 of 3) |
+| Signing key compromise | Signed key transitions; old-epoch receipts need log inclusion at the last trusted checkpoint |
 | Receipt for a different file | CLI/SDK verification checks the receipt hash against the expected hash |
 | Gateway serving false keys | Verify against a pinned public-key file, not the gateway's current list |
 | Content exposure | Only hashes submitted |
@@ -384,16 +400,17 @@ locally.
 
 - **Gateway compromise:** limited by separate signers and local verification,
   not eliminated. The gateway chooses the timestamp and sequence.
-- **Timestamp accuracy:** honest signers accept any gateway-proposed time within
-  their tolerance, and signers sharing a wrong clock source can all accept a
-  wrong time. A receipt time is accurate only to roughly the tolerance plus the
-  signers' own clock error.
-- **Shared history:** the auditor detects rewrites of the history *it* has seen;
-  it cannot detect a different, consistent history shown to someone else. There
-  is no consensus protocol and no Byzantine fault tolerance.
-- **Key custody and rotation:** you run the signers, so you own key protection.
-  There is no authenticated key-rotation record yet; keep old public-key files
-  to verify old receipts.
+- **Timestamp accuracy:** the time bound is only as good as the honest
+  signer's clock. Signers that share a wrong time source can all sign a wrong
+  time; use independent time sources.
+- **Log completeness:** the gateway can leave a receipt out of the log or stop
+  publishing checkpoints. Require inclusion when it matters, and run the
+  auditor. A signer that loses its checkpoint state file weakens fork
+  protection until it signs again.
+- **Key custody:** you run the signers, so you own key protection. After a
+  compromise, clients must re-pin the new key file out of band.
+- No consensus protocol and no Byzantine fault tolerance beyond the majority
+  assumption.
 
 ## Performance
 

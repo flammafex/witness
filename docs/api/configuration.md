@@ -1,54 +1,17 @@
 # Configuration endpoints
 
-Witness has two public configuration surfaces with different purposes.
+| Endpoint | Response | How to use it |
+| --- | --- | --- |
+| `GET /v1/config` | `id`, `key_epoch`, `threshold`, `signature_scheme`, `witness_count` | Display or discovery only. |
+| `GET /v1/network` | `NetworkVerificationConfig`: `id`, `key_epoch`, `witnesses` (`id`, `pubkey`), `threshold`, `signature_scheme`, `time_policy` | Current public verification settings. Obtain or check them independently before trusting them as a pin. |
+| `GET /v1/key-history` | `KeyHistory`: `genesis` verification config and ordered `transitions` | Check the signed history against an independent pin. With no configured history file, the gateway serves its current config as `genesis` with no transitions. |
 
-## Informational configuration
+The public verification config contains no signer endpoints, bearer
+tokens, or private keys. Do not publish the operator's `network.json`.
+Ed25519 is the supported signature scheme. The threshold must be a
+majority, and `time_policy.max_skew_secs` must be between 1 and 3600.
 
-```text
-GET /v1/config
-```
-
-The response is `NetworkConfigPublic`:
-
-```json
-{
-  "id": "home",
-  "threshold": 2,
-  "signature_scheme": "ed25519",
-  "witness_count": 3
-}
-```
-
-It reports network identity, threshold, signature scheme, and count only. It
-does not include witness public keys and cannot verify signatures.
-
-## Verification configuration
-
-```text
-GET /v1/network
-```
-
-The response is a secret-free `NetworkVerificationConfig` containing:
-
-- `id`;
-- `witnesses`, each with `id` and `pubkey`;
-- `threshold`;
-- `signature_scheme`, which is `ed25519`; and
-- public federation policy (`enabled`, `peer_networks`, and
-  `cross_anchor_threshold`).
-
-It excludes witness endpoints, bearer tokens, inbound federation secrets, and
-external-anchor provider configuration. Peer gateway URLs used for public
-federation discovery may be present in `peer_networks`.
-
-Ed25519 multisignatures are the only supported signature representation. Legacy
-BLS configurations and BLS aggregate receipts are unsupported and rejected;
-they are not converted during configuration or receipt loading.
-
-## Trust boundary
-
-`/v1/network` is suitable as an input format, not an automatic independent
-trust decision. If a gateway may be untrusted, pin or independently review the
-configuration before using it as the public-key trust anchor. Operator
-`network.json` files are accepted by the CLI as a superset for offline loading,
-but can contain secrets and should be protected.
+`witness keys verify --network-config pinned-network.json` verifies the
+gateway's history against your pin. Supply `--key-history history.json`
+to read a saved copy instead. See [Key management](../operators/key-management.md)
+for planned key changes and what to do after compromise.

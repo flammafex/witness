@@ -16,10 +16,11 @@ custody.
    ```
 
 3. Poll the hash with `witness status <hash>` until the job is `confirmed`.
-4. Save a confirmed job response, extract `.signed_attestation` with `jq`, and
-   run `witness verify` on that signed object.
-5. Preserve the artifact, job response, signed attestation, network verification
-   configuration, and relevant operational notes together.
+4. Save the confirmed job response and
+   [verify it against the file and an independent key pin](timestamp-a-file.md).
+   Record the "existed no later than" time, not the gateway timestamp.
+5. Preserve the file, receipt, public-key pin, any needed signed key history,
+   and your custody notes together.
 
 ## Caveats
 

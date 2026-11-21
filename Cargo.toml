@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.8.6"
+version = "0.10.0"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["The Carpocratian Church of Commonaltity and Equality, Inc."]
@@ -22,8 +22,8 @@ description = "Self-hosted m-of-N co-signed timestamp receipt service"
 
 [workspace.dependencies]
 # Core dependencies
-witness-core = { path = "crates/witness-core", version = "0.8.6" }
-witness-client = { path = "crates/witness-client", version = "0.8.6" }
+witness-core = { path = "crates/witness-core", version = "0.10.0" }
+witness-client = { path = "crates/witness-client", version = "0.10.0" }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
@@ -69,6 +69,7 @@ thiserror = "1.0"
 hex = "0.4"
 url = "2"
 base64 = "0.21"
+libc = "0.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

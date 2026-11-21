@@ -26,11 +26,6 @@ pub fn record_batch() {
     counter!("witness_batches_total").increment(1);
 }
 
-/// Record an external anchor
-pub fn record_anchor(provider: &str) {
-    counter!("witness_external_anchors_total", "provider" => provider.to_string()).increment(1);
-}
-
 /// Update the 24h attestation gauge
 pub fn set_attestations_24h(count: u64) {
     gauge!("witness_attestations_24h").set(count as f64);

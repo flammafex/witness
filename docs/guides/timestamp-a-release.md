@@ -1,8 +1,8 @@
 # Timestamp a release
 
 Use a release artifact's final bytes as the timestamp subject. This can provide
-evidence that a particular archive or binary matched a digest at the recorded
-time; it does not replace software signing or a provenance system.
+evidence that the archive or binary's hash existed no later than the
+reported time. It does not replace software signing or a provenance system.
 
 ## Create the artifact and submit it
 
@@ -12,31 +12,27 @@ Do not timestamp a file that may still change. Then submit the final artifact:
 witness attest --file product-1.2.3.tar.gz --save release-job.json
 ```
 
-Poll using the SHA-256 hash printed by the command:
+Set `HASH` to the SHA-256 hash printed by the command and poll:
 
 ```bash
-witness status <64-character-sha256-hex>
+witness status "$HASH"
 ```
 
-Once confirmed, save a current response and verify the nested signed result:
+Once confirmed, save and verify the job:
 
 ```bash
-witness attest --hash <64-character-sha256-hex> --save release-confirmed.json
-jq '.signed_attestation' release-confirmed.json > release-attestation.json
-witness verify release-attestation.json \
+witness attest --hash "$HASH" --save release-confirmed.json
+witness verify release-confirmed.json \
   --network-config pinned-network.json --data product-1.2.3.tar.gz
 ```
 
-`pinned-network.json` is the operator's public signer-key file, obtained once
-through a channel you trust.
-
-Replace the placeholder with the artifact's actual digest.
+Obtain `pinned-network.json` independently of the gateway.
 
 ## Preserve the evidence
 
-Keep the exact artifact, digest, confirmed job response, signed attestation, and
-the verification configuration used by your release process. If you later use a
-proof bundle or external anchor, retain those outputs as separate evidence.
+Keep the exact artifact, digest, receipt, public-key pin, and any needed key
+history. If you need to prove log inclusion, retain a
+[verified proof bundle](../verification/verify-a-proof.md).
 
 ## Caveats
 

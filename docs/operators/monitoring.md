@@ -7,7 +7,8 @@ append-only.
 
 ## Health and metrics
 
-Use `/health` for a load-balancer health check:
+Use the gateway's `/health` for liveness and poll each signer's `/health`
+for `clock: "ok"` (HTTP 200) or `"unhealthy"` (HTTP 503):
 
 ```bash
 curl -f https://gateway.example.com/health
@@ -45,10 +46,10 @@ pre-confirmation reservation or submission-timing feed.
 
 ## Independent STH auditing
 
-Run `witness-auditor` with a separately obtained and reviewed
-`NetworkVerificationConfig` pin. `check` performs one cycle and `watch` keeps
-polling; both require the pin and validate every STH and consistency proof
-against it:
+Run `witness-auditor` with a separately obtained public-key pin.
+`check` performs one cycle and `watch` keeps polling.
+Both authenticate key history against the pin and check the signatures of
+each checkpoint using its own epoch's keys:
 
 ```bash
 witness-auditor --gateway https://gateway.example.com \
@@ -61,7 +62,9 @@ The auditor never uses the target gateway's `/v1/network` response as its trust
 anchor. Keep its SQLite database on persistent storage, preferably in a
 separate failure domain from the gateway. Use `status` and `history` to inspect
 accepted checkpoints and recorded anomalies; those read-only commands do not
-require a network pin.
+require a network pin. Alert on stalled publication when you expect new
+receipts, and require inclusion for receipts that must be logged. The
+auditor cannot prove the log is complete.
 
 ## Common operational symptoms
 
@@ -78,16 +81,15 @@ latency. An unreachable or slow witness can delay threshold collection even
 though collection stops once the configured threshold is reached.
 
 After a prolonged witness outage, inspect the age of pending/retryable jobs and
-the configured signing window. Their reservation timestamps do not move. Once
+the configured signing window. Job timestamps do not change. Once
 the window expires, the stable terminal result is
 `last_error: "signing_deadline_exceeded"`; do not expect a refreshed timestamp.
-The expired job remains canonical for its hash, so a duplicate submission
-returns the same failed job rather than creating a replacement tuple.
+Submitting the same hash returns the failed job.
 
-External anchoring was removed in v0.9. Any `external_anchors` block in a
-configuration is inert: it produces no outbound provider traffic, so there is
-no provider-specific SSRF path to review, and no anchor driver to monitor.
-Historical anchor proof rows remain readable through `/v1/anchors/{hash}`.
+If a signer becomes unhealthy, verify its time source and kernel sync status
+where applicable. It pauses after a wall-clock jump. Do not delete a
+checkpoint state file to clear a checkpoint error; first investigate whether
+the gateway and signer agree on the log history.
 
 ## Logs
 
@@ -109,12 +111,11 @@ been exposed:
 
 1. Restrict the affected service and preserve relevant logs and configuration
    safely.
-2. Determine which network, witness, route, or external provider was affected.
+2. Determine which network, signer, or route was affected.
 3. Check attestations, signed tree heads, consistency proofs, and independent
    verification for anomalous behavior.
 4. Restore only from a known-good database/configuration backup when required.
 5. Update the reviewed configuration and restart services deliberately.
 
-Witness does not document a universal revoke mechanism. Operators must use the
-credential and deployment controls available in their own environment and
-review the resulting network configuration with clients.
+For signing-key compromise, follow [Key management](key-management.md) and
+make sure clients obtain and pin the replacement key file independently.

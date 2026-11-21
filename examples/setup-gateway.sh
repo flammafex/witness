@@ -4,6 +4,14 @@
 # Creates 2 independent networks with 3 witnesses each
 
 set -e
+umask 077
+
+write_config() {
+    local dest=$1 tmp
+    tmp=$(mktemp "${dest}.XXXXXX")
+    cat > "$tmp"
+    mv -f "$tmp" "$dest"
+}
 
 echo "╔═══════════════════════════════════════════════╗"
 echo "║  Dual-Gateway Setup (2 Networks)              ║"
@@ -40,13 +48,16 @@ for i in 1 2 3; do
     eval "G1_W${i}_PORT=$PORT"
 
     # Create witness config
-    cat > "examples/gateway1/witness$i.json" <<EOF
+    install -d -m 0700 "examples/gateway1/witness$i-private"
+    write_config "examples/gateway1/witness$i.json" <<EOF
 {
   "id": "gateway1-witness-$i",
   "private_key": "$PRIVKEY",
   "port": $PORT,
   "host": "127.0.0.1",
   "network_id": "gateway1-network",
+  "key_epoch": 1,
+  "checkpoint_state_path": "witness$i-private/checkpoint.json",
   "max_clock_skew": 300,
   "signing_auth_token": "$AUTH_TOKEN"
 }
@@ -72,13 +83,16 @@ for i in 1 2 3; do
     eval "G2_W${i}_PORT=$PORT"
 
     # Create witness config
-    cat > "examples/gateway2/witness$i.json" <<EOF
+    install -d -m 0700 "examples/gateway2/witness$i-private"
+    write_config "examples/gateway2/witness$i.json" <<EOF
 {
   "id": "gateway2-witness-$i",
   "private_key": "$PRIVKEY",
   "port": $PORT,
   "host": "127.0.0.1",
   "network_id": "gateway2-network",
+  "key_epoch": 1,
+  "checkpoint_state_path": "witness$i-private/checkpoint.json",
   "max_clock_skew": 300,
   "signing_auth_token": "$AUTH_TOKEN"
 }
@@ -89,9 +103,11 @@ echo
 echo "Creating network configurations..."
 
 # Gateway 1 network config
-cat > "examples/gateway1/network.json" <<EOF
+write_config "examples/gateway1/network.json" <<EOF
 {
   "id": "gateway1-network",
+  "key_epoch": 1,
+  "time_policy": {"max_skew_secs": 300},
   "threshold": 2,
   "witnesses": [
     {
@@ -112,15 +128,16 @@ cat > "examples/gateway1/network.json" <<EOF
       "endpoint": "http://127.0.0.1:$G1_W3_PORT",
       "auth_token": "$G1_W3_AUTH_TOKEN"
     }
-  ],
-  "federation_peers": []
+  ]
 }
 EOF
 
 # Gateway 2 network config
-cat > "examples/gateway2/network.json" <<EOF
+write_config "examples/gateway2/network.json" <<EOF
 {
   "id": "gateway2-network",
+  "key_epoch": 1,
+  "time_policy": {"max_skew_secs": 300},
   "threshold": 2,
   "witnesses": [
     {
@@ -141,8 +158,7 @@ cat > "examples/gateway2/network.json" <<EOF
       "endpoint": "http://127.0.0.1:$G2_W3_PORT",
       "auth_token": "$G2_W3_AUTH_TOKEN"
     }
-  ],
-  "federation_peers": []
+  ]
 }
 EOF
 

@@ -12,27 +12,26 @@ After producing the final archive or binary, submit it locally by file:
 witness attest --file package.tar.gz --save package-job.json
 ```
 
-Poll with `witness status <hash>`. After confirmation, save the confirmed job,
-extract `.signed_attestation`, and verify it:
+Set `HASH` to the SHA-256 hash printed by `attest` and poll with
+`witness status "$HASH"`. After confirmation, save and verify the job:
 
 ```bash
-witness attest --hash <hash> --save package-confirmed.json
-jq '.signed_attestation' package-confirmed.json > package-attestation.json
-witness verify package-attestation.json \
+witness attest --hash "$HASH" --save package-confirmed.json
+witness verify package-confirmed.json \
   --network-config pinned-network.json --data package.tar.gz
 ```
 
-Use the actual 64-character SHA-256 hash in place of `<hash>`.
-`pinned-network.json` is the operator's public signer-key file, obtained once
-through a channel you trust (see
+`pinned-network.json` is the public signer-key file you obtained
+independently of the gateway (see
 [receipt signature verification](../verification/threshold-signature-verification.md)).
 
 ## What this establishes
 
-Verification establishes that at least the minimum number of the pinned
-signing keys signed the record for that digest, with a gateway-assigned
-timestamp accepted within the signers' clock tolerance. It does not establish who built or published the
-artifact, whether the build was reproducible, or whether the artifact is safe.
+Verification shows that enough trusted keys signed the record for that digest.
+The artifact hash existed no later than the reported signer time if at least
+one counted signer was honest and its clock was right. It does not establish
+who built or published the artifact, whether the build was reproducible, or
+whether the artifact is safe.
 Publish the digest and signature/provenance material according to the package
 ecosystem's existing controls.
 

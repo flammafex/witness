@@ -7,10 +7,9 @@
 import type {
   AttestationJobResponse,
   AttestationJobStatus,
-  ExternalAnchorProof,
+  KeyHistory,
   LogConsistencyProof,
-  LogInclusionProofResponse,
-  MerkleProofResponse,
+  LogInclusionProof,
   NetworkConfigPublic,
   NetworkVerificationConfig,
   ProofBundle,
@@ -220,15 +219,17 @@ export class WitnessClient {
    */
   async createAttestation(hash: Uint8Array): Promise<AttestationJobResponse> {
     WitnessClient.assertHash(hash);
-    return this.request<AttestationJobResponse>(
+    const expectedHash = toHex(hash);
+    const job = await this.request<AttestationJobResponse>(
       this.url('/v1/attestations'),
       {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: stringifyWitnessJson({ hash: toHex(hash) }),
+        body: stringifyWitnessJson({ hash: expectedHash }),
       },
       false,
     );
+    return WitnessClient.checkJob(job, expectedHash);
   }
 
   // ========================================================================
@@ -250,6 +251,10 @@ export class WitnessClient {
       true,
       options,
     );
+    return WitnessClient.checkJob(job, expectedHash);
+  }
+
+  private static checkJob(job: AttestationJobResponse, expectedHash: string): AttestationJobResponse {
     const attestation = job?.attestation;
     if (typeof attestation?.hash !== 'string' || attestation.hash.toLowerCase() !== expectedHash) {
       throw new ResponseMismatchError('job attestation hash does not match the requested hash');
@@ -263,7 +268,8 @@ export class WitnessClient {
         signed.hash.toLowerCase() !== expectedHash ||
         signed.timestamp !== attestation.timestamp ||
         signed.network_id !== attestation.network_id ||
-        signed.sequence !== attestation.sequence
+        signed.sequence !== attestation.sequence ||
+        signed.key_epoch !== attestation.key_epoch
       ) {
         throw new ResponseMismatchError('signed attestation does not match the job attestation');
       }
@@ -375,35 +381,19 @@ export class WitnessClient {
   }
 
   /** Fetch a self-contained `ProofBundle` for a hash. */
-  async getBundle(hash: Uint8Array): Promise<ProofBundle> {
+  async bundle(hash: Uint8Array): Promise<ProofBundle> {
     WitnessClient.assertHash(hash);
-    return this.request<ProofBundle>(this.url(`/v1/bundle/${toHex(hash)}`), { method: 'GET' }, true);
-  }
-
-  /** Fetch a Merkle inclusion proof for a hash. */
-  async getProof(hash: Uint8Array): Promise<MerkleProofResponse> {
-    WitnessClient.assertHash(hash);
-    return this.request<MerkleProofResponse>(
-      this.url(`/v1/proof/${toHex(hash)}`),
+    const expectedHash = toHex(hash);
+    const bundle = await this.request<ProofBundle>(
+      this.url(`/v1/bundle/${expectedHash}`),
       { method: 'GET' },
       true,
     );
-  }
-
-  /**
-   * Fetch external anchor proofs for a hash.
-   *
-   * An unknown attestation throws `NotFoundError` (404); a known but unbatched
-   * attestation returns an empty list (200 with `[]`). The SDK does **not**
-   * normalize 404 to empty.
-   */
-  async getAnchors(hash: Uint8Array): Promise<ExternalAnchorProof[]> {
-    WitnessClient.assertHash(hash);
-    return this.request<ExternalAnchorProof[]>(
-      this.url(`/v1/anchors/${toHex(hash)}`),
-      { method: 'GET' },
-      true,
-    );
+    const actualHash = bundle?.signed_attestation?.attestation?.hash;
+    if (typeof actualHash !== 'string' || actualHash.toLowerCase() !== expectedHash) {
+      throw new ResponseMismatchError('bundle receipt hash does not match the requested hash');
+    }
+    return bundle;
   }
 
   /** Check gateway health (`{"status":"ok"}`). */
@@ -431,16 +421,12 @@ export class WitnessClient {
 
   /** Fetch the secret-free `NetworkVerificationConfig` (`GET /v1/network`). */
   async network(): Promise<NetworkVerificationConfig> {
-    return this.networkFrom(this.gatewayUrl);
+    return this.request<NetworkVerificationConfig>(this.url('/v1/network'), { method: 'GET' }, true);
   }
 
-  /**
-   * Fetch a `NetworkVerificationConfig` from an arbitrary gateway URL — used to fetch peer
-   * network configs for cross-anchor (Federated) verification.
-   */
-  async networkFrom(gatewayUrl: string): Promise<NetworkVerificationConfig> {
-    const base = gatewayUrl.replace(/\/+$/, '');
-    return this.request<NetworkVerificationConfig>(`${base}/v1/network`, { method: 'GET' }, true);
+  /** Fetch unverified key history. Authenticate it against a trusted pin before use. */
+  async keyHistory(): Promise<KeyHistory> {
+    return this.request<KeyHistory>(this.url('/v1/key-history'), { method: 'GET' }, true);
   }
 
   // ========================================================================
@@ -473,13 +459,17 @@ export class WitnessClient {
   }
 
   /** RFC 9162 inclusion proof for `hash` against the STH at `treeSize`. */
-  async logProof(hash: Uint8Array, treeSize: U64): Promise<LogInclusionProofResponse> {
+  async logProof(hash: Uint8Array, treeSize: U64): Promise<LogInclusionProof> {
     WitnessClient.assertHash(hash);
-    return this.request<LogInclusionProofResponse>(
+    const proof = await this.request<LogInclusionProof>(
       this.url(`/v1/log/proof?hash=${toHex(hash)}&tree_size=${formatU64(treeSize, 'treeSize')}`),
       { method: 'GET' },
       true,
     );
+    if (toBigIntU64(proof.tree_size) !== toBigIntU64(treeSize)) {
+      throw new ResponseMismatchError('log proof is not for the requested tree size');
+    }
+    return proof;
   }
 
   // ========================================================================

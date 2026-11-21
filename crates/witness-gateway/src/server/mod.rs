@@ -23,19 +23,13 @@ use std::time::Duration;
 use tokio::sync::broadcast;
 use tower_http::cors::CorsLayer;
 use witness_core::{
-    Attestation, AttestationEvent, NetworkConfig, NetworkVerificationConfig, SignResponse,
-    WitnessInfo,
+    AttestationEvent, KeyHistory, NetworkConfig, NetworkVerificationConfig, VerifiedKeyHistory,
 };
 
 use crate::admin::{admin_router, AdminState};
-use crate::metrics;
 use crate::real_ip::real_ip;
 use crate::storage::Storage;
-use crate::traits::WitnessClientTrait;
 
-pub use federation_auth::FederationAuthStore;
-
-mod federation_auth;
 mod routes;
 mod ws;
 
@@ -137,6 +131,8 @@ struct MetricsState {
 struct CoreState {
     config: Arc<NetworkConfig>,
     verification_config: Arc<NetworkVerificationConfig>,
+    key_history: Arc<KeyHistory>,
+    verified_key_history: Arc<VerifiedKeyHistory>,
     storage: Arc<Storage>,
     event_tx: broadcast::Sender<AttestationEvent>,
     ws_auth_token: Option<Arc<str>>,
@@ -206,6 +202,7 @@ pub struct GatewayServer {
     global_rate_limit_per_minute: u32,
     event_sender: Option<broadcast::Sender<AttestationEvent>>,
     read_rate_limits: ReadRateLimits,
+    key_history: Option<(Arc<KeyHistory>, Arc<VerifiedKeyHistory>)>,
 }
 
 impl GatewayServer {
@@ -252,6 +249,7 @@ impl GatewayServer {
             global_rate_limit_per_minute,
             event_sender: None,
             read_rate_limits: ReadRateLimits::default(),
+            key_history: None,
         }
     }
 
@@ -268,6 +266,25 @@ impl GatewayServer {
         self
     }
 
+    /// Check the full history against the operational config before serving it.
+    pub fn with_key_history(mut self, history: KeyHistory) -> anyhow::Result<Self> {
+        let verified = history.verify(&self.config.verification_config()?)?;
+        anyhow::ensure!(
+            verified.current().key_epoch == self.config.key_epoch,
+            "key history current epoch {} differs from network.json key_epoch {}",
+            verified.current().key_epoch,
+            self.config.key_epoch
+        );
+        self.key_history = Some((Arc::new(history), Arc::new(verified)));
+        Ok(self)
+    }
+
+    pub fn verified_key_history(&self) -> Option<Arc<VerifiedKeyHistory>> {
+        self.key_history
+            .as_ref()
+            .map(|(_, verified)| verified.clone())
+    }
+
     pub async fn run(
         self,
         host: &str,
@@ -281,9 +298,19 @@ impl GatewayServer {
             .clone()
             .unwrap_or_else(|| broadcast::channel(256).0);
         let verification_config = Arc::new(self.config.verification_config()?);
+        let (key_history, verified_key_history) = match self.key_history {
+            Some(history) => history,
+            None => {
+                let history = KeyHistory::single((*verification_config).clone());
+                let verified = history.verify(&verification_config)?;
+                (Arc::new(history), Arc::new(verified))
+            }
+        };
         let core_state = CoreState {
             config: self.config.clone(),
             verification_config,
+            key_history,
+            verified_key_history,
             storage: self.storage.clone(),
             event_tx: event_tx.clone(),
             ws_auth_token: self.ws_auth_token.clone(),
@@ -332,12 +359,11 @@ impl GatewayServer {
         let read_routes = Router::new()
             .route("/v1/config", get(self::routes::config_handler))
             .route("/v1/network", get(self::routes::network_config_handler))
+            .route("/v1/key-history", get(self::routes::key_history_handler))
             .route(
                 "/v1/attestations/:hash",
                 get(self::routes::get_attestation_handler),
             )
-            .route("/v1/anchors/:hash", get(self::routes::get_anchors_handler))
-            .route("/v1/proof/:hash", get(self::routes::get_proof_handler))
             .route(
                 "/v1/bundle/:hash",
                 get(self::routes::get_proof_bundle_handler),
@@ -578,68 +604,6 @@ fn admin_unauthorized_response() -> Response {
         HeaderValue::from_static(r#"Basic realm="witness-admin", charset="UTF-8""#),
     );
     response
-}
-
-// Collect a quorum of verified, distinct responses for batch/STH signing.
-pub(crate) async fn collect_signatures_until_threshold(
-    witnesses: &[WitnessInfo],
-    attestation: &Attestation,
-    client: &Arc<dyn WitnessClientTrait>,
-    threshold: usize,
-) -> Vec<SignResponse> {
-    if threshold == 0 {
-        return Vec::new();
-    }
-
-    let mut set = tokio::task::JoinSet::new();
-
-    for witness in witnesses {
-        let witness = witness.clone();
-        let attestation = attestation.clone();
-        let client = client.clone();
-        set.spawn(async move {
-            let response = client.request_signature(&witness, &attestation).await;
-            (witness, response)
-        });
-    }
-
-    let mut responses = Vec::new();
-    let mut accepted_ids = std::collections::HashSet::new();
-    while let Some(result) = set.join_next().await {
-        let Ok((witness, response)) = result else {
-            continue;
-        };
-        let response = match response {
-            Ok(response) => response,
-            Err(error) => {
-                tracing::warn!(witness = %witness.id, "Batch signature request failed: {error}");
-                continue;
-            }
-        };
-
-        // The requested witness comes directly from the trusted config. An
-        // ID mismatch is rejected even if it names another configured witness.
-        if response.witness_id != witness.id || accepted_ids.contains(&response.witness_id) {
-            tracing::warn!(witness = %witness.id, "Rejected mismatched or duplicate batch signature response");
-            continue;
-        }
-        let verified = witness_core::decode_public_key(&witness.pubkey).and_then(|public_key| {
-            witness_core::verify_signature(attestation, &response.signature, &public_key)
-        });
-        if let Err(error) = verified {
-            tracing::warn!(witness = %witness.id, "Rejected invalid batch signature: {error}");
-            continue;
-        }
-
-        accepted_ids.insert(response.witness_id.clone());
-        metrics::record_signatures(&response.witness_id);
-        responses.push(response);
-        if responses.len() == threshold {
-            set.abort_all();
-            break;
-        }
-    }
-    responses
 }
 
 #[cfg(test)]

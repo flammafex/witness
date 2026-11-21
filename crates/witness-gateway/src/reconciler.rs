@@ -5,8 +5,7 @@ use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use witness_core::{
-    signature_scheme::AttestationSignatures, Attestation, AttestationEvent, NetworkConfig,
-    SignResponse, SignedAttestation, WitnessSignature,
+    Attestation, AttestationEvent, NetworkConfig, SignedAttestation, WitnessSignature,
 };
 
 use crate::epoch::epoch_secs;
@@ -127,13 +126,7 @@ impl AttestationWorker {
                     .context("invalid verification configuration")?;
                 let verification =
                     witness_core::verify_signed_attestation(&signed, &verification_config)
-                        .context("final threshold verification failed")
-                        .and_then(|verified| {
-                            if verified < self.config.threshold {
-                                anyhow::bail!("final result below configured threshold");
-                            }
-                            Ok(())
-                        });
+                        .context("final threshold verification failed");
                 if let Err(error) = verification {
                     return self.reschedule_claim(&claim, &error.to_string()).await;
                 }
@@ -184,6 +177,9 @@ impl AttestationWorker {
             .context("invalid network configuration")?;
         if claim.attestation.network_id != self.config.id {
             anyhow::bail!("persisted tuple belongs to a different network");
+        }
+        if claim.attestation.key_epoch != self.config.key_epoch {
+            anyhow::bail!("persisted tuple belongs to a different key epoch");
         }
         self.attempt_deadline()?;
 
@@ -253,22 +249,31 @@ impl AttestationWorker {
                     }
                 };
 
-                if response.witness_id != witness.id
-                    || !accepted_ids.insert(response.witness_id.clone())
-                {
+                if response.witness_id != witness.id || accepted_ids.contains(&response.witness_id) {
                     tracing::warn!(witness = %witness.id, "Rejected mismatched or duplicate witness response");
                     continue;
                 }
-                if self
-                    .verify_individual_response(attestation, &witness, &response)
-                    .is_err()
-                {
-                    tracing::warn!(witness = %witness.id, "Rejected invalid witness signature");
+                if response.signed_at.abs_diff(attestation.timestamp) > self.config.time_policy.max_skew_secs {
+                    tracing::warn!(witness = %witness.id, "Rejected receipt signature outside allowed time skew");
                     continue;
                 }
 
-                crate::metrics::record_signatures(&response.witness_id);
-                responses.push(response);
+                let signature = WitnessSignature {
+                    witness_id: response.witness_id,
+                    signed_at: response.signed_at,
+                    signature: response.signature,
+                };
+                let verified = witness_core::decode_public_key(&witness.pubkey).and_then(|key| {
+                    witness_core::verify_receipt_signature(attestation, &signature, &key)
+                });
+                if let Err(error) = verified {
+                    tracing::warn!(witness = %witness.id, "Rejected invalid receipt signature: {error}");
+                    continue;
+                }
+
+                accepted_ids.insert(signature.witness_id.clone());
+                crate::metrics::record_signatures(&signature.witness_id);
+                responses.push(signature);
                 if responses.len() == self.config.threshold {
                     break;
                 }
@@ -291,27 +296,8 @@ impl AttestationWorker {
         responses.sort_by(|left, right| left.witness_id.cmp(&right.witness_id));
         Ok(SignedAttestation {
             attestation: attestation.clone(),
-            signatures: AttestationSignatures {
-                signatures: responses
-                    .into_iter()
-                    .map(|response| WitnessSignature {
-                        witness_id: response.witness_id,
-                        signature: response.signature,
-                    })
-                    .collect(),
-            },
+            signatures: responses,
         })
-    }
-
-    fn verify_individual_response(
-        &self,
-        attestation: &Attestation,
-        witness: &witness_core::WitnessInfo,
-        response: &SignResponse,
-    ) -> Result<()> {
-        let public_key = witness_core::decode_public_key(&witness.pubkey)?;
-        witness_core::verify_signature(attestation, &response.signature, &public_key)?;
-        Ok(())
     }
 }
 
@@ -370,6 +356,7 @@ impl Reconciler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::traits::CheckpointError;
     use async_trait::async_trait;
     use ed25519_dalek::SigningKey;
     use std::collections::{HashMap, VecDeque};
@@ -377,7 +364,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use tokio::sync::Mutex;
     use witness_core::{
-        encode_public_key, generate_keypair, sign_attestation, SignatureScheme, WitnessInfo,
+        encode_public_key, generate_keypair, sign_receipt, CheckpointSignRequest, SignResponse,
+        SignatureScheme, WitnessInfo,
     };
 
     struct ManualClock(AtomicU64);
@@ -416,6 +404,7 @@ mod tests {
     #[derive(Clone)]
     enum Action {
         Valid(Arc<SigningKey>),
+        OutsideSkew(Arc<SigningKey>),
         Invalid,
         Mismatched(Arc<SigningKey>),
         Error,
@@ -454,15 +443,28 @@ mod tests {
             match action {
                 Action::Valid(key) => Ok(SignResponse {
                     witness_id: witness.id.clone(),
-                    signature: sign_attestation(attestation, &key),
+                    signed_at: attestation.timestamp,
+                    signature: sign_receipt(attestation, attestation.timestamp, &key),
                 }),
+                Action::OutsideSkew(key) => {
+                    let signed_at = attestation.timestamp
+                        + witness_core::TimePolicy::default().max_skew_secs
+                        + 1;
+                    Ok(SignResponse {
+                        witness_id: witness.id.clone(),
+                        signed_at,
+                        signature: sign_receipt(attestation, signed_at, &key),
+                    })
+                }
                 Action::Invalid => Ok(SignResponse {
                     witness_id: witness.id.clone(),
+                    signed_at: attestation.timestamp,
                     signature: vec![0; 64],
                 }),
                 Action::Mismatched(key) => Ok(SignResponse {
                     witness_id: format!("{}-other", witness.id),
-                    signature: sign_attestation(attestation, &key),
+                    signed_at: attestation.timestamp,
+                    signature: sign_receipt(attestation, attestation.timestamp, &key),
                 }),
                 Action::Error => anyhow::bail!("mock witness unavailable"),
                 Action::Hang => {
@@ -470,6 +472,14 @@ mod tests {
                     std::future::pending::<Result<SignResponse>>().await
                 }
             }
+        }
+
+        async fn request_checkpoint_signature(
+            &self,
+            _witness: &WitnessInfo,
+            _request: &CheckpointSignRequest,
+        ) -> Result<SignResponse, CheckpointError> {
+            Err(anyhow::anyhow!("unexpected checkpoint request").into())
         }
     }
 
@@ -491,7 +501,9 @@ mod tests {
             let public_key = witness_actions
                 .iter()
                 .find_map(|action| match action {
-                    Action::Valid(key) | Action::Mismatched(key) => Some(key.verifying_key()),
+                    Action::Valid(key) | Action::Mismatched(key) | Action::OutsideSkew(key) => {
+                        Some(key.verifying_key())
+                    }
                     _ => None,
                 })
                 .unwrap_or_else(|| generate_keypair().1);
@@ -505,12 +517,11 @@ mod tests {
         }
         let config = Arc::new(NetworkConfig {
             id: "network".to_string(),
+            key_epoch: 1,
             witnesses,
             threshold,
             signature_scheme: SignatureScheme::Ed25519,
-            federation: Default::default(),
-            external_anchors: Default::default(),
-            federation_peers: vec![],
+            time_policy: Default::default(),
         });
         let clock = Arc::new(ManualClock::new(100));
         let client = Arc::new(MockWitnessClient {
@@ -538,7 +549,7 @@ mod tests {
         )
         .await;
         let hash = [1u8; 32];
-        let reserved = storage.reserve_job(&hash, "network", 100).await.unwrap();
+        let reserved = storage.reserve_job(&hash, "network", 1, 100).await.unwrap();
         let worker = AttestationWorker::new(config, storage.clone(), client.clone())
             .with_clock(clock.clone())
             .with_lease_secs(30)
@@ -556,7 +567,7 @@ mod tests {
         assert_eq!(worker.run_once().await.unwrap(), RunOutcome::Confirmed);
         let confirmed = storage.get_job(&hash).await.unwrap().unwrap();
         let signed = confirmed.signed_attestation.unwrap();
-        let AttestationSignatures { signatures } = signed.signatures;
+        let signatures = signed.signatures;
         assert_eq!(
             signatures
                 .iter()
@@ -572,6 +583,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn authentic_signature_outside_skew_does_not_count_toward_receipt_quorum() {
+        let (key1, _) = generate_keypair();
+        let (key2, _) = generate_keypair();
+        let key2 = Arc::new(key2);
+        let (storage, clock, client, config) = setup_worker(
+            vec![
+                vec![
+                    Action::Valid(Arc::new(key1.clone())),
+                    Action::Valid(Arc::new(key1)),
+                ],
+                vec![Action::OutsideSkew(key2.clone()), Action::Valid(key2)],
+            ],
+            2,
+        )
+        .await;
+        let hash = [11; 32];
+        storage
+            .reserve_job(&hash, &config.id, config.key_epoch, clock.now())
+            .await
+            .unwrap();
+        let worker =
+            AttestationWorker::new(config, storage.clone(), client).with_clock(clock.clone());
+
+        assert_eq!(worker.run_once().await.unwrap(), RunOutcome::RetryScheduled);
+        assert!(storage.get_attestation(&hash).await.unwrap().is_none());
+        clock.set(102);
+        assert_eq!(worker.run_once().await.unwrap(), RunOutcome::Confirmed);
+        let receipt = storage.get_attestation(&hash).await.unwrap().unwrap();
+        assert!(receipt.signatures.iter().all(|sig| sig.signed_at == 100));
+    }
+
+    #[tokio::test]
     async fn pending_job_is_recovered_by_a_new_worker_instance() {
         let (key, _) = generate_keypair();
         let key = Arc::new(key);
@@ -580,7 +623,7 @@ mod tests {
         let mut config = config;
         Arc::make_mut(&mut config).witnesses[0].pubkey = encode_public_key(&key.verifying_key());
         let hash = [2u8; 32];
-        storage.reserve_job(&hash, "network", 100).await.unwrap();
+        storage.reserve_job(&hash, "network", 1, 100).await.unwrap();
         let first = AttestationWorker::new(config.clone(), storage.clone(), first_client)
             .with_clock(clock.clone());
         assert_eq!(first.run_once().await.unwrap(), RunOutcome::RetryScheduled);
@@ -619,7 +662,7 @@ mod tests {
         {
             let storage = Arc::new(Storage::new(&url).await.unwrap());
             storage.migrate().await.unwrap();
-            storage.reserve_job(&hash, "network", 100).await.unwrap();
+            storage.reserve_job(&hash, "network", 1, 100).await.unwrap();
             let worker = AttestationWorker::new(config.clone(), storage, first_client)
                 .with_clock(clock.clone());
             assert_eq!(worker.run_once().await.unwrap(), RunOutcome::RetryScheduled);
@@ -659,7 +702,7 @@ mod tests {
             setup_worker(vec![vec![Action::Hang]], 1).await;
         Arc::make_mut(&mut config).witnesses[0].pubkey = encode_public_key(&key.verifying_key());
         let hash = [10u8; 32];
-        let reserved = storage.reserve_job(&hash, "network", 100).await.unwrap();
+        let reserved = storage.reserve_job(&hash, "network", 1, 100).await.unwrap();
         let worker =
             AttestationWorker::new(config.clone(), storage.clone(), hanging_client.clone())
                 .with_clock(clock.clone())
@@ -694,7 +737,7 @@ mod tests {
         let (storage, clock, client, mut config) = setup_worker(vec![vec![Action::Error]], 1).await;
         Arc::make_mut(&mut config).witnesses[0].pubkey = "not-a-public-key".to_string();
         let hash = [3u8; 32];
-        storage.reserve_job(&hash, "network", 100).await.unwrap();
+        storage.reserve_job(&hash, "network", 1, 100).await.unwrap();
         let worker = AttestationWorker::new(config, storage.clone(), client).with_clock(clock);
 
         assert_eq!(worker.run_once().await.unwrap(), RunOutcome::Failed);
@@ -714,10 +757,10 @@ mod tests {
             vec![Action::Valid(Arc::new(key1))],
             vec![Action::Valid(Arc::new(key2))],
         ];
-        actions.extend((0..20).map(|_| vec![Action::Hang]));
+        actions.push(vec![Action::Hang]);
         let (storage, clock, client, config) = setup_worker(actions, 2).await;
         storage
-            .reserve_job(&[4u8; 32], "network", 100)
+            .reserve_job(&[4u8; 32], "network", 1, 100)
             .await
             .unwrap();
         let worker = AttestationWorker::new(config, storage, client.clone())
@@ -740,7 +783,7 @@ mod tests {
         Arc::make_mut(&mut config).witnesses[0].pubkey =
             encode_public_key(&public_key).to_ascii_uppercase();
         storage
-            .reserve_job(&[5u8; 32], "network", 100)
+            .reserve_job(&[5u8; 32], "network", 1, 100)
             .await
             .unwrap();
         let worker = AttestationWorker::new(config, storage, client).with_clock(clock);
@@ -751,14 +794,14 @@ mod tests {
                 vec![Action::Valid(Arc::new(key.clone()))],
                 vec![Action::Valid(Arc::new(key))],
             ],
-            1,
+            2,
         )
         .await;
         Arc::make_mut(&mut config).witnesses[0].pubkey = encode_public_key(&public_key);
         Arc::make_mut(&mut config).witnesses[1].pubkey =
             encode_public_key(&public_key).to_ascii_uppercase();
         let hash = [6u8; 32];
-        storage.reserve_job(&hash, "network", 100).await.unwrap();
+        storage.reserve_job(&hash, "network", 1, 100).await.unwrap();
         let worker = AttestationWorker::new(config, storage.clone(), client).with_clock(clock);
         assert_eq!(worker.run_once().await.unwrap(), RunOutcome::Failed);
         assert_eq!(
@@ -773,7 +816,7 @@ mod tests {
         let (storage, clock, client, config) =
             setup_worker(vec![vec![Action::Mismatched(Arc::new(key))]], 1).await;
         let hash = [7u8; 32];
-        storage.reserve_job(&hash, "network", 100).await.unwrap();
+        storage.reserve_job(&hash, "network", 1, 100).await.unwrap();
         let worker = AttestationWorker::new(config, storage.clone(), client).with_clock(clock);
         assert_eq!(worker.run_once().await.unwrap(), RunOutcome::RetryScheduled);
         assert!(storage

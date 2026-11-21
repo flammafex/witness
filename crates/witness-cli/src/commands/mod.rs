@@ -1,5 +1,5 @@
-pub mod anchors;
 pub mod get;
+pub mod keys;
 pub mod log;
 pub mod timestamp;
 pub mod verify;
@@ -7,7 +7,22 @@ pub mod verify_proof;
 
 mod verification_config;
 
-pub use verification_config::VerificationTrust;
+pub use verification_config::{HistorySource, VerificationTrust};
+
+fn print_time_bound(timestamp: u64, anchored: bool) {
+    let time = i64::try_from(timestamp)
+        .ok()
+        .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+        .filter(|date| (0..=9999).contains(&chrono::Datelike::year(date)))
+        .map(|date| date.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_else(|| format!("{timestamp} Unix seconds (outside RFC3339 range)"));
+    let basis = if anchored {
+        "authenticated key transition; old signer clocks are not trusted"
+    } else {
+        "latest signer clock, if at least one counted signer is honest"
+    };
+    println!("Existed no later than: {time} ({basis})");
+}
 
 fn decode_hash(hash_hex: &str) -> anyhow::Result<[u8; 32]> {
     use anyhow::Context;

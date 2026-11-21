@@ -18,13 +18,15 @@ Per-subcommand implementations for the `witness` CLI. Each module formats user i
 
 ### `verify` — `verify.rs`
 
-- **Args**: positional attestation JSON file, `--output`.
-- **Route**: `GET /v1/network` (fetch secret-free `NetworkVerificationConfig`) via `WitnessClient::network()`; the signed attestation itself is read from the local file.
+- **Args**: attestation JSON file, `--network-config` or `--trust-gateway`,
+  optional `--key-history`, `--data` or `--hash`, and `--output`.
+- **Routes**: `/v1/network` only with explicit gateway trust; `/v1/key-history`
+  whenever no history file is supplied, including for the pinned epoch.
 - **Behavior**: parses either a direct `SignedAttestation` or an
   `AttestationJobResponse` with `status=confirmed` and a matching nested signed
   object; rejects malformed and nonconfirmed snapshots. It then **locally**
-  verifies via `witness_core::verify_signed_attestation(&attestation, &config)`;
-  prints valid/invalid verdict with `verified vs threshold` signature counts.
+  verifies against the pin or authenticated history; prints the verdict,
+  signature counts, key epoch and bound from counted signer clocks.
   Exit code 1 on invalid in both text and JSON output.
 
 ### `config` — inline in `main.rs`
@@ -32,32 +34,32 @@ Per-subcommand implementations for the `witness` CLI. Each module formats user i
 - **Route**: `GET /v1/config` via `WitnessClient::get_config()`.
 - **Behavior**: pretty-prints the gateway's configuration as JSON.
 
-### `anchors` — `anchors.rs`
+### `keys` — `keys.rs`
 
-- **Args**: positional `hash`, `--output`.
-- **Route**: `GET /v1/anchors/{hash}` via `WitnessClient::get_batch_anchors(hash)`.
-- **Behavior**: lists `ExternalAnchorProof`s for the attestation, with provider-specific rendering (`InternetArchive` → archive URL/merkle root; `Trillian`/`DnsTxt`/`Blockchain` → raw proof JSON). Empty list prints a "not yet anchored" explanation.
+- **Verify**: authenticates key history from `--key-history` or `/v1/key-history`
+  against `--network-config` and displays verified epochs and current epoch.
+- **Digest**: prints the hex `key_set_digest` of `--network-config`.
 
 ### `log sth` — `log.rs`
 
 - **Args**: `--output`, `--verify`.
-- **Routes**: `GET /v1/log/sth` via `WitnessClient::get_latest_sth()`; with `--verify`, also `GET /v1/network` and `witness_core::verify_signed_tree_head(&sth, &config)` (prints threshold signature validity count).
+- **Route**: `GET /v1/log/sth` via `WitnessClient::sth()`; with `--verify`, use
+  the pinned config or authenticated history to verify the checkpoint's epoch.
 - **Behavior**: displays the gateway's latest `SignedTreeHead` (tree size, timestamp, network, root hash).
 
 ### `log consistency` — `log.rs`
 
 - **Args**: `--first <tree_size>`, `--second <tree_size>` (must match published STHs), `--output`, `--verify`.
-- **Routes**: `GET /v1/log/consistency?first={}&second={}` via `WitnessClient::get_log_consistency(first, second)`; with `--verify`, also `GET /v1/network` and `witness_core::verify_log_consistency(&proof, &config)` (RFC 9162 consistency verification).
+- **Route**: `GET /v1/log/consistency?first={}&second={}` via `WitnessClient::consistency`;
+  with `--verify`, use `verify_log_consistency_with` and each checkpoint's epoch config.
 - **Behavior**: fetches and displays the RFC 9162 consistency proof linking the two tree sizes (old/new roots + proof hashes).
 
 ### `verify-proof` — `verify_proof.rs`
 
-- **Args**: `--bundle <file>` xor `--hash`; `--network-config <file>` or `--online` (mutually exclusive intent); repeatable `--peer-config <file>`; `--output`.
-- **Routes**: bundle from `GET /v1/bundle/{hash}` (or a local file); home config from `GET /v1/network` (or `--network-config` file); in `--online` mode, missing peer configs referenced by `bundle.cross_anchors` are fetched from each peer's gateway via `GET /v1/network` (`WitnessClient::network_from`).
-- **Behavior**: checks that a fetched bundle's attestation hash equals the
-  requested `--hash`, then assembles `ProofVerificationConfig { network, peers }`
-  and **locally** runs `witness_core::verify_proof_bundle(&bundle, &config)` —
-  verifying threshold signatures, structural Merkle consistency, cross-anchors,
-  and reporting external-anchor presence and an assurance `level`. Failing
-  verification exits 1. Supports fully offline verification from files and an
-  explicit online configuration-fetch mode.
+- **Args**: `--bundle <file>` or `--hash`; `--network-config` or `--trust-gateway`;
+  optional `--key-history`, `--require-log-inclusion`, and `--output`.
+- **Routes**: `/v1/bundle/{hash}` for a fetched bundle; `/v1/log/sth` and
+  `/v1/log/proof` for required evidence missing from the bundle.
+- **Behavior**: binds fetched bundles to the expected hash and verifies the
+  receipt and any inclusion evidence locally. For compromised receipts the
+  inclusion proof must match the final checkpoint in trusted key history.

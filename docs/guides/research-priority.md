@@ -16,15 +16,16 @@ existed, or that the timestamp is globally authoritative.
    witness attest --file research-snapshot.zip --save priority-job.json
    ```
 
-4. Poll with `witness status <hash>` and, after confirmation, extract and verify
-   the signed attestation.
-5. Preserve the snapshot, digest, confirmed response, signed attestation, and
-   reviewed verification configuration in the research record.
+4. Poll with `witness status "$HASH"` using the hash printed by `attest`.
+   After confirmation, [verify against the file](timestamp-a-file.md) and
+   record the reported "existed no later than" bound.
+5. Preserve the snapshot, digest, receipt, independent public-key pin, and
+   any needed signed key history in the research record.
 
 ## Caveats
 
 The hash commits to bytes only. It does not establish identity, authorship,
 novelty, consent, scientific validity, or priority against systems you did not
-query. A predictable public dataset may be reconstructed from its hash, and
+query. A hash can confirm a guess about a predictable public dataset, and
 gateway operators can see network metadata. Check institutional, publisher, and
 funding requirements separately.

@@ -1,7 +1,7 @@
 //! `witness-client` — a typed client SDK for the Witness timestamping network.
 //!
 //! This crate covers the full attestation lifecycle (submit, poll, fetch
-//! proofs/bundles/anchors), the transparency-log read surface, optional
+//! receipts and proof bundles), the transparency-log read surface, optional
 //! WebSocket push events, and **local** verification.
 //!
 //! # Local verification is the default
@@ -15,11 +15,9 @@
 //!
 //! # Trust anchors are caller-controlled
 //!
-//! Authenticated verification accepts a caller-supplied [`NetworkVerificationConfig`]
-//! (and peer configs). Using keys fetched via [`WitnessClient::network`] or
-//! [`WitnessClient::network_from`] means explicitly trusting the gateway, never
-//! a silent default inside a `verify` call. Prefer an independently pinned
-//! verification config.
+//! Authenticate fetched key history against an independently pinned
+//! [`NetworkVerificationConfig`]. Using keys fetched via [`WitnessClient::network`]
+//! as the pin means explicitly trusting the gateway.
 //!
 //! # Pre-1.0 disclaimer
 //!
@@ -35,15 +33,15 @@ mod ws;
 pub use client::{PollConfig, WitnessClient, WitnessClientBuilder};
 pub use error::{Error, Result};
 pub use verify::{
-    verify, verify_consistency, verify_for_hash, verify_log_inclusion, verify_log_inclusion_path,
-    verify_proof_bundle, verify_sth,
+    verify, verify_consistency, verify_consistency_with, verify_for_hash, verify_log_inclusion,
+    verify_proof_bundle, verify_sth, verify_with_history,
 };
 
 // Re-export the wire types used across the public surface for convenience.
 pub use witness_core::types::{AttestationJobResponse, AttestationJobStatus};
 pub use witness_core::{
-    Attestation, AttestationEvent, ExternalAnchorProof, LogConsistencyProof,
-    LogInclusionProofResponse, MerkleProofResponse, NetworkConfigPublic, NetworkVerificationConfig,
-    ProofBundle, ProofBundleVerification, ProofVerificationConfig, SignedAttestation,
-    SignedTreeHead, VerifyResponse,
+    receipt_leaf, Attestation, AttestationEvent, KeyHistory, LogConsistencyProof,
+    LogInclusionProof, NetworkConfigPublic, NetworkVerificationConfig, ProofBundle,
+    ProofBundleVerification, ReceiptVerification, SignedAttestation, SignedTreeHead,
+    VerifiedKeyHistory, VerifyResponse,
 };

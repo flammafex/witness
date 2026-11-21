@@ -11,8 +11,8 @@ system.
   a global limit (`WITNESS_GLOBAL_RATE_LIMIT_PER_MINUTE`, default 600).
 - Gateway read endpoints are limited per client IP by two token-bucket classes
   (see below).
-- A witness node's `/v1/sign` endpoint is limited to 60 requests per IP per
-  minute, after bearer authentication.
+- A signing server applies a shared limit of 60 requests per IP per minute
+  to `/v1/sign` and `/v1/checkpoint`, after bearer authentication.
 
 ### Read-endpoint limits (`GET /v1/*`)
 
@@ -24,7 +24,7 @@ aggressively than they read config, proofs, or the log:
 | --- | --- | --- |
 | `WITNESS_RATE_LIMIT_ATTESTATION_POLL_RPS` | `20` | sustained requests/second for `GET /v1/attestations/{hash}` |
 | `WITNESS_RATE_LIMIT_ATTESTATION_POLL_BURST` | `40` | burst capacity for `GET /v1/attestations/{hash}` |
-| `WITNESS_RATE_LIMIT_READ_RPS` | `5` | sustained requests/second for other `/v1` GET routes (config, network, anchors, proof, bundle, and `log/sth`, `log/sth/{size}`, `log/consistency`, `log/proof`) |
+| `WITNESS_RATE_LIMIT_READ_RPS` | `5` | sustained requests/second for other gateway `/v1` GET routes (config, network, key history, bundles, and log endpoints) |
 | `WITNESS_RATE_LIMIT_READ_BURST` | `10` | burst capacity for those other `/v1` GET routes |
 
 Setting a class's `RPS` to `0` disables limiting for that class (its burst value

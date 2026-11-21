@@ -7,9 +7,15 @@ formal audit.
 
 Witness aims to provide:
 
-- evidence that a SHA-256 hash existed at or before a stated time, carried in a
-  receipt co-signed by a configured set of independent signing servers and valid
-  when the required signer count of distinct signatures verifies
+- evidence that a SHA-256 hash existed no later than a stated time: a receipt
+  carrying at least a majority of distinct signer signatures, each binding that
+  signer's own clock reading; backdating requires every counted signer to
+  collude
+- a log whose checkpoints signers only sign when they extend the checkpoint
+  each signer last signed, so getting two conflicting histories signed requires
+  at least `2m - N` signers (threshold `m` of `N`) to sign both
+- verifiable key changes (key epochs), with old receipts handled according to
+  whether the old keys were retired routinely or after compromise
 - content privacy by accepting hashes instead of user content
 - public verification of attestations against a network configuration
 - secret-free distribution of the public verification configuration
@@ -30,6 +36,9 @@ Witness does not currently provide:
   strings, application identifiers, or reverse-proxy logs
 - protection from timestamp spam beyond configured admission controls
 - tamper-evident operator logs outside the signed tree-head/proof model
+- log completeness: the gateway can leave a receipt out of the log; clients
+  that need logging must check inclusion (`--require-log-inclusion`)
+- an accurate clock where every signer shares the same wrong time source
 - external durability from third-party systems: anchor providers and federation
   cross-anchoring were removed in v0.9
 
@@ -74,6 +83,9 @@ Important assets include:
 - Operators back up gateway databases and configuration before upgrades.
 - Operators ensure the configured signing servers are actually independent —
   the protocol cannot detect three keys on one host.
+- Each signer keeps its checkpoint state file; a signer that loses it accepts
+  the next checkpoint as a fresh start.
+- Signers use independent, synchronized time sources.
 
 ## Threats and Mitigations
 
@@ -89,14 +101,41 @@ Residual risk: the compromised signer can still sign misleading data, and a
 colluding set that reaches the required count can produce an accepted receipt.
 The signer count is an operator-chosen trust assumption, not agreement.
 
+After a key compromise, operators publish a `compromise` key transition naming
+the last trusted log checkpoint. Receipts from the compromised epoch are then
+accepted only with an inclusion proof at that checkpoint. Whoever holds the
+compromised keys can also sign transitions, so clients must re-pin the new key
+file out of band.
+
+### Backdating and clock manipulation
+
+The gateway proposes a timestamp; each signer refuses if it is outside its
+tolerance and signs its own clock reading (`signed_at`). Verifiers report the
+latest counted `signed_at` as the "existed no later than" bound, which a
+dishonest signer can only make later. Signers refuse to sign after detecting a
+wall-clock step and, with `require_clock_sync` on Linux, while the kernel
+reports the clock unsynchronized.
+
+Residual risk: a consistently wrong time source shared by all counted signers
+shifts the bound undetectably; `m` colluding signers can backdate.
+
 ### Gateway omission, equivocation, and database compromise
 
-A gateway may omit records, expose metadata, or present inconsistent views.
-Gateway SQLite state is persistent operational data, not automatically a
-tamper-evident log. Clients should verify attestations and proof bundles;
-auditors should independently verify signed tree-head and consistency-proof
-chains against a locally pinned configuration. There is no longer a federation
-cross-anchor layer that could add a second network's view of the same batch.
+A gateway may omit records, expose metadata, or try to present different log
+histories to different people. Signers keep the last checkpoint they signed
+and sign a new one only with a valid consistency proof from it, and the
+threshold must be a majority, so two conflicting histories can both be signed
+only if at least `2m - N` signers sign both (dishonest or with lost state).
+**For 2 of 3 that is a single signer**: one dishonest signer plus a different
+honest signer on each side is enough, and the honest signers cannot tell
+because signers do not compare state. Higher thresholds raise the number. Log
+leaves commit to the full receipt record (hash, timestamp, sequence, network,
+epoch), so an inclusion proof shows that exact receipt was logged.
+
+Residual risk: the gateway can omit a receipt from the log or stop publishing
+checkpoints. Clients that need logging should require an inclusion proof, and
+the auditor should watch for a log that stops growing. Gateway SQLite state is
+operational data, not itself tamper-evident.
 
 ### Metadata exposure
 
@@ -170,10 +209,7 @@ WebSocket events, and WASM JSON inputs. Generated Rust `u64` fields are
 `number | bigint`; safe integers remain numbers while larger exact values
 through `u64::MAX` remain exact bigints. Unsafe JavaScript numbers and invalid
 u64 values are rejected. This prevents precision loss from changing a signed
-attestation or log position before local verification. The explicit
-`AttestationSignatures` decoder rejects partial and ambiguous multi-signature
-shapes and rejects legacy BLS aggregate receipts rather than relying on
-implicit JSON-schema coercion.
+attestation, `signed_at`, or log position before local verification.
 
 Hash values emitted or echoed by the SDK are canonical lowercase hex. This is a
 representation guarantee, not a substitute for cryptographic verification.
@@ -195,9 +231,13 @@ admission controls and should not rely on these limits alone.
 
 ## Current High-Priority Gaps
 
-- external cryptographic and protocol audit
-- signed release artifacts and image provenance
-- public API schemas and versioned test vectors
-- an operator-facing rule for choosing signer count and signer independence
-- confirmation that every deployed configuration has actually dropped the inert
-  federation and anchor keys
+- external cryptographic and protocol audit of protocol v2
+- signed release artifacts (binary archives are checksummed but unsigned)
+- signers do not compare checkpoint state with each other, so with 2 of 3 a
+  single dishonest signer can help produce two conflicting histories;
+  signer-to-signer state exchange (gossip) or independent checkpoint witnesses
+  outside the signer set would close this
+- detection of a frozen log (the auditor sees no growth but cannot tell whether
+  submissions were withheld)
+- checkpoint and proof serving reads the full leaf list, which will not scale to
+  large logs

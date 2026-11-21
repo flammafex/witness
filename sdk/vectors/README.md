@@ -8,20 +8,22 @@ is tested against these vectors in CI; **100% parity is a release gate**
 The vectors are generated deterministically by
 `crates/witness-core/src/bin/gen_vectors.rs` and verified by the integration
 test `crates/witness-core/tests/golden_vectors.rs`. They pin the wire and
-crypto parameters in spec §3 (the source of truth is the Rust code).
+crypto parameters in [Protocol v2](../../docs/architecture/protocol-v2.md).
 
 ## Files
 
 | File | Category (spec §4.1) |
 |------|----------------------|
-| `to_bytes.json` | `Attestation::to_bytes()` — empty, multibyte (CJK/emoji), length-prefix-boundary `network_id`s |
-| `ed25519.json` | Ed25519 sign/verify — accepted + rejected (wrong key, tampered message, duplicate signer, unknown witness, below-threshold) |
+| `to_bytes.json` | Canonical receipt bytes, signing message and receipt leaf — empty, multibyte (CJK/emoji), length-prefix-boundary `network_id`s |
+| `ed25519.json` | Receipt verification — accepted and rejected cases, including tampering, invalid signers, insufficient signatures and excessive clock skew |
 | `merkle.json` | RFC 9162 roots/inclusion/consistency for tree sizes 0..=17 — rejected (tampered root, wrong index, wrong tree size, truncated path) |
-| `sth.json` | STH digest construction + Ed25519 threshold-signed STH |
-| `wire.json` | Ed25519 `AttestationSignatures`, hex adapters, enums, legacy aggregate/malformed payloads |
+| `sth.json` | Canonical checkpoint bytes, domain-separated message and threshold-signed STH |
+| `key_transition.json` | Key-set digest and canonical routine/compromise transition messages and signatures |
+| `wire.json` | Flat v2 signatures with signer time, hex adapters, enums, rejected legacy/malformed payloads |
 
 Every file carries a `version` field. Bump it (and regenerate) whenever the
-vector format or the pinned §3 parameters change.
+vector format or the pinned protocol parameters change. Version 4 covers
+Protocol v2.
 
 ## Regenerating
 
@@ -36,6 +38,7 @@ byte-for-byte reproducible. After regenerating, verify with:
 
 ```bash
 cargo test -p witness-core --test golden_vectors
+npm --prefix sdk/ts run test:conformance
 ```
 
 ## Verifying
@@ -50,11 +53,8 @@ Per spec §3.9, any change to the pinned wire/crypto parameters is a breaking
 change: bump the minor version, **regenerate these vectors**, and note it in
 `docs/release` + `CHANGELOG.md`.
 
-## Strict discrimination (spec §3.5)
+## Signature list decoding
 
-`wire.json` includes legacy aggregate payloads (`signature` and/or `signers`),
-including payloads carrying both the multi-sig and aggregate keys. These are
-rejected by the Rust `AttestationSignatures` decoder in
-`signature_scheme.rs` and recorded in the `malformed[]` array. The TS SDK
-implements the same explicit decoder, so Rust and TS agree that only the
-Ed25519 multi-signature shape is valid.
+`wire.json` includes legacy aggregate and nested v1 payloads, malformed
+hex, and signatures missing `signed_at` in `malformed[]`. The SDK decoder and
+the WASM-compiled Rust decoder accept only the flat v2 list.

@@ -8,21 +8,19 @@ use axum::{
 use witness_core::merkle::{consistency_path, inclusion_path};
 use witness_core::types::{AttestationJobResponse, AttestationJobStatus, CreateAttestationRequest};
 use witness_core::{
-    BatchInclusion, ExternalAnchorProof, LogConsistencyProof, LogInclusionProofResponse,
-    MerkleProof, MerkleProofResponse, MerkleTree, NetworkConfigPublic, ProofBundle, VerifyRequest,
-    VerifyResponse,
+    KeyHistory, LogConsistencyProof, LogInclusionProof, NetworkConfigPublic, ProofBundle,
+    SignedTreeHead, VerifyRequest, VerifyResponse,
 };
 
 // Types referenced only by the (feature-gated) `#[utoipa::path]` annotations.
 #[cfg(feature = "openapi")]
-use witness_core::{NetworkVerificationConfig, SignedTreeHead};
+use witness_core::NetworkVerificationConfig;
 
 use super::{AttestationState, CoreState, MetricsState};
 use crate::epoch::epoch_secs;
 use crate::error::AppError;
 use crate::metrics::RequestTimer;
 use crate::real_ip::real_ip;
-use crate::storage::Storage;
 
 /// Response body for `GET /health`.
 #[cfg(feature = "openapi")]
@@ -61,6 +59,7 @@ pub(super) async fn health_handler() -> impl IntoResponse {
 pub(super) async fn config_handler(State(state): State<CoreState>) -> impl IntoResponse {
     Json(NetworkConfigPublic {
         id: state.config.id.clone(),
+        key_epoch: state.config.key_epoch,
         threshold: state.config.threshold,
         signature_scheme: state.config.signature_scheme,
         witness_count: state.config.witnesses.len(),
@@ -70,7 +69,7 @@ pub(super) async fn config_handler(State(state): State<CoreState>) -> impl IntoR
 /// Return the secret-free public verification configuration for offline
 /// verification of attestations, STHs, and proof bundles.  This is an explicit
 /// projection of the operational [`NetworkConfig`] and never serializes
-/// endpoints, bearer tokens, inbound federation secrets, or anchor providers.
+/// endpoints or bearer tokens.
 #[cfg_attr(feature = "openapi", utoipa::path(
     get,
     path = "/v1/network",
@@ -82,25 +81,24 @@ pub(super) async fn network_config_handler(State(state): State<CoreState>) -> im
     Json((*state.verification_config).clone())
 }
 
+#[cfg_attr(feature = "openapi", utoipa::path(
+    get,
+    path = "/v1/key-history",
+    responses(
+        (status = 200, description = "Public key history; verify against a pinned configuration", body = KeyHistory),
+        (status = 429, description = "Rate limited")
+    )
+))]
+pub(super) async fn key_history_handler(State(state): State<CoreState>) -> Json<KeyHistory> {
+    Json((*state.key_history).clone())
+}
+
 /// Decode a hex-encoded SHA-256 hash from a path/query parameter into a
 /// fixed-size byte array, mapping malformed hex or wrong-length values to
 /// `AppError::InvalidHash`.
 pub(super) fn decode_hash(hash: &str) -> Result<[u8; 32], AppError> {
     let hash_bytes = hex::decode(hash).map_err(|_| AppError::InvalidHash)?;
     hash_bytes.try_into().map_err(|_| AppError::InvalidHash)
-}
-
-/// Rebuild the merkle tree over a batch's stored leaves and produce the
-/// inclusion proof for `merkle_index`.
-pub(super) async fn build_merkle_inclusion_proof(
-    storage: &Storage,
-    batch_id: i64,
-    merkle_index: usize,
-) -> Result<MerkleProof, AppError> {
-    let batch_hashes = storage.get_batch_attestation_hashes(batch_id).await?;
-    let tree = MerkleTree::new(batch_hashes);
-    tree.inclusion_proof(merkle_index)
-        .ok_or_else(|| AppError::Other(anyhow::anyhow!("Failed to generate merkle proof")))
 }
 
 #[cfg_attr(feature = "openapi", utoipa::path(
@@ -147,19 +145,22 @@ pub(super) async fn verify_handler(
         hex::encode(request.attestation.attestation.hash)
     );
 
-    match witness_core::verify_signed_attestation(&request.attestation, &state.verification_config)
-    {
-        Ok(verified_count) => {
+    let epoch = request.attestation.attestation.key_epoch;
+    let config = state.verified_key_history.config_for_epoch(epoch);
+    match witness_core::verify_receipt_with_history(
+        &request.attestation,
+        &state.verified_key_history,
+    ) {
+        Ok(verified) => {
             let message = format!(
-                "Valid: {} of {} signatures verified, {} required",
-                verified_count,
-                state.verification_config.witnesses.len(),
-                state.verification_config.threshold
+                "Valid: {} signatures verified, {} required",
+                verified.verified_signatures, verified.required_signatures
             );
             Ok(Json(VerifyResponse {
                 valid: true,
-                verified_signatures: verified_count,
-                required_signatures: state.verification_config.threshold,
+                verified_signatures: verified.verified_signatures,
+                required_signatures: verified.required_signatures,
+                signed_at_latest: Some(verified.signed_at_latest),
                 message,
             }))
         }
@@ -168,108 +169,18 @@ pub(super) async fn verify_handler(
             Ok(Json(VerifyResponse {
                 valid: false,
                 verified_signatures: 0,
-                required_signatures: state.verification_config.threshold,
+                required_signatures: config.unwrap_or(&state.verification_config).threshold,
+                signed_at_latest: None,
                 message: "Signature verification failed".to_string(),
             }))
         }
     }
 }
 
-#[cfg_attr(feature = "openapi", utoipa::path(
-    get,
-    path = "/v1/anchors/{hash}",
-    params(
-        ("hash" = String, Path, description = "Hex-encoded SHA-256 hash (64 lowercase hex chars)")
-    ),
-    responses(
-        (status = 200, description = "External anchor proofs (empty array if the attestation is known but not yet batched)", body = [ExternalAnchorProof]),
-        (status = 404, description = "Unknown attestation")
-    )
-))]
-pub(super) async fn get_anchors_handler(
-    State(state): State<CoreState>,
-    axum::extract::Path(hash): axum::extract::Path<String>,
-) -> Result<impl IntoResponse, AppError> {
-    tracing::debug!("Looking up external anchors for hash: {}", hash);
-
-    let hash_array = decode_hash(&hash)?;
-
-    let _attestation = state
-        .storage
-        .get_attestation(&hash_array)
-        .await?
-        .ok_or(AppError::NotFound)?;
-
-    let batch_id = state
-        .storage
-        .get_batch_id_for_attestation(&hash_array)
-        .await?;
-
-    match batch_id {
-        Some(batch_id) => {
-            let proofs: Vec<ExternalAnchorProof> =
-                state.storage.get_anchor_proofs(batch_id as u64).await?;
-            Ok(Json(proofs))
-        }
-        None => Ok(Json(Vec::<ExternalAnchorProof>::new())),
-    }
-}
-
-/// Response for merkle inclusion proof.
-#[cfg_attr(feature = "openapi", utoipa::path(
-    get,
-    path = "/v1/proof/{hash}",
-    params(
-        ("hash" = String, Path, description = "Hex-encoded SHA-256 hash (64 lowercase hex chars)")
-    ),
-    responses(
-        (status = 200, description = "Merkle inclusion proof", body = MerkleProofResponse),
-        (status = 404, description = "Attestation not confirmed or not yet batched")
-    )
-))]
-pub(super) async fn get_proof_handler(
-    State(state): State<CoreState>,
-    axum::extract::Path(hash): axum::extract::Path<String>,
-) -> Result<impl IntoResponse, AppError> {
-    tracing::debug!("Looking up merkle proof for hash: {}", hash);
-
-    let hash_array = decode_hash(&hash)?;
-    let canonical_hash = hex::encode(hash_array);
-    let job = state
-        .storage
-        .get_job(&hash_array)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    if job.status != AttestationJobStatus::Confirmed || job.signed_attestation.is_none() {
-        return Err(AppError::NotFound);
-    }
-
-    let batch_info = state
-        .storage
-        .get_attestation_batch_info(&canonical_hash)
-        .await?
-        .ok_or(AppError::NotBatched)?;
-
-    let (batch_id, merkle_index, merkle_root) = batch_info;
-
-    let proof = build_merkle_inclusion_proof(&state.storage, batch_id, merkle_index).await?;
-
-    Ok(Json(MerkleProofResponse {
-        hash: canonical_hash,
-        proof: proof.siblings.iter().map(hex::encode).collect(),
-        index: merkle_index,
-        tree_size: proof.tree_size,
-        merkle_root: hex::encode(merkle_root),
-        batch_id: batch_id as u64,
-    }))
-}
-
 /// Return a self-contained [`ProofBundle`] for a hash.
 ///
-/// The bundle includes the home network's threshold-signed attestation,
-/// merkle inclusion proof (if batched), peer cross-anchors, and external
-/// anchor proofs.  Clients can verify the bundle offline against the
-/// network configurations using [`witness_core::verify_proof_bundle`].
+/// The bundle includes the threshold-signed receipt and, when covered by a
+/// published checkpoint, its inclusion proof under the latest checkpoint.
 #[cfg_attr(feature = "openapi", utoipa::path(
     get,
     path = "/v1/bundle/{hash}",
@@ -288,50 +199,19 @@ pub(super) async fn get_proof_bundle_handler(
     tracing::debug!("Building proof bundle for hash: {}", hash);
 
     let hash_array = decode_hash(&hash)?;
-    let canonical_hash = hex::encode(hash_array);
-
-    let job = state
+    let signed_attestation = state
         .storage
-        .get_job(&hash_array)
+        .get_attestation(&hash_array)
         .await?
         .ok_or(AppError::NotFound)?;
-    let signed_attestation = job.signed_attestation.ok_or(AppError::NotFound)?;
-
-    let mut batch_inclusion = None;
-    let mut cross_anchors = Vec::new();
-    let mut external_anchors = Vec::new();
-
-    if let Some((batch_id, merkle_index, merkle_root)) = state
-        .storage
-        .get_attestation_batch_info(&canonical_hash)
-        .await?
-    {
-        let batch = state
-            .storage
-            .get_batch(batch_id)
-            .await?
-            .ok_or(AppError::NotFound)?;
-
-        let mut merkle_proof =
-            build_merkle_inclusion_proof(&state.storage, batch_id, merkle_index).await?;
-        // The on-disk merkle_root is authoritative; copy it onto the proof so
-        // verifiers don't depend on whatever the in-memory tree just computed.
-        merkle_proof.root = merkle_root;
-
-        batch_inclusion = Some(BatchInclusion {
-            batch: batch.clone(),
-            merkle_proof,
-        });
-
-        cross_anchors = state.storage.get_cross_anchors(batch_id).await?;
-        external_anchors = state.storage.get_anchor_proofs(batch_id as u64).await?;
-    }
+    let log_inclusion = match state.storage.get_latest_sth(&state.config.id).await? {
+        Some(sth) => build_log_inclusion(&state, &hash_array, sth).await?,
+        None => None,
+    };
 
     Ok(Json(ProofBundle {
         signed_attestation,
-        batch_inclusion,
-        cross_anchors,
-        external_anchors,
+        log_inclusion,
     }))
 }
 
@@ -339,14 +219,14 @@ pub(super) async fn get_proof_bundle_handler(
 // RFC 9162 Certificate Transparency v2 endpoints
 // ============================================================================
 
-/// Latest signed tree head for the gateway's home network.  Returns 404 if
-/// no batches have closed yet (the log is empty).
+/// Latest signed tree head for the gateway's home network. Returns 404 if
+/// no checkpoint has been published yet.
 #[cfg_attr(feature = "openapi", utoipa::path(
     get,
     path = "/v1/log/sth",
     responses(
         (status = 200, description = "Latest signed tree head", body = SignedTreeHead),
-        (status = 404, description = "Log is empty (no batches closed yet)")
+        (status = 404, description = "No checkpoint has been published yet")
     )
 ))]
 pub(super) async fn get_latest_sth_handler(
@@ -447,8 +327,8 @@ pub(super) struct LogProofQuery {
     tree_size: u64,
 }
 
-/// RFC 9162 §4.11 GetProofByHash: inclusion proof for `hash` against the
-/// STH at `tree_size`.
+/// RFC 9162 inclusion proof for the receipt identified by `hash`, against
+/// the signed checkpoint at `tree_size`.
 #[cfg_attr(feature = "openapi", utoipa::path(
     get,
     path = "/v1/log/proof",
@@ -457,7 +337,7 @@ pub(super) struct LogProofQuery {
         ("tree_size" = u64, Query, description = "Tree size to prove inclusion against")
     ),
     responses(
-        (status = 200, description = "Log inclusion proof", body = LogInclusionProofResponse),
+        (status = 200, description = "Log inclusion proof for the receipt leaf", body = LogInclusionProof),
         (status = 404, description = "Hash not in the log at this tree size")
     )
 ))]
@@ -466,37 +346,43 @@ pub(super) async fn get_log_proof_handler(
     axum::extract::Query(q): axum::extract::Query<LogProofQuery>,
 ) -> Result<impl IntoResponse, AppError> {
     let hash_array = decode_hash(&q.hash)?;
-
-    let leaf_index = state
-        .storage
-        .get_log_index(&state.config.id, &hash_array)
-        .await?
-        .ok_or(AppError::NotBatched)?;
-
-    if leaf_index >= q.tree_size {
-        // Leaf was added after the requested STH — can't prove inclusion.
-        return Err(AppError::NotFound);
-    }
-
     let sth = state
         .storage
         .get_sth(&state.config.id, q.tree_size)
         .await?
         .ok_or(AppError::NotFound)?;
 
+    let proof = build_log_inclusion(&state, &hash_array, sth)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    Ok(Json(proof))
+}
+
+async fn build_log_inclusion(
+    state: &CoreState,
+    hash: &[u8; 32],
+    sth: SignedTreeHead,
+) -> Result<Option<LogInclusionProof>, AppError> {
+    let tree_size = sth.tree_size();
+    let Some(leaf_index) = state.storage.get_log_index(&state.config.id, hash).await? else {
+        return Ok(None);
+    };
+    if leaf_index >= tree_size {
+        return Ok(None);
+    }
     let mut leaves = state.storage.get_log_leaves(&state.config.id).await?;
-    if (leaves.len() as u64) < q.tree_size {
+    if (leaves.len() as u64) < tree_size {
         return Err(AppError::InternalError);
     }
-    leaves.truncate(q.tree_size as usize);
+    leaves.truncate(tree_size as usize);
 
-    let path = inclusion_path(leaf_index as usize, &leaves)
+    let audit_path = inclusion_path(leaf_index as usize, &leaves)
         .ok_or_else(|| AppError::Other(anyhow::anyhow!("inclusion path generation failed")))?;
 
-    Ok(Json(LogInclusionProofResponse {
+    Ok(Some(LogInclusionProof {
         leaf_index,
-        tree_size: q.tree_size,
-        audit_path: path.iter().map(hex::encode).collect(),
+        tree_size,
+        audit_path,
         sth,
     }))
 }
@@ -544,7 +430,12 @@ pub(super) async fn create_attestation_handler(
     // attestations emit a WebSocket event (see AttestationWorker).
     let reservation = state
         .storage
-        .reserve_job(&hash, &state.config.id, epoch_secs())
+        .reserve_job(
+            &hash,
+            &state.config.id,
+            state.config.key_epoch,
+            epoch_secs(),
+        )
         .await?;
 
     let status = job_http_status(reservation.job.status);

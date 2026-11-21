@@ -40,6 +40,7 @@ for i in 1 2 3; do
     echo
 
     # Create witness config
+    install -d -m 0700 "examples/witness$i-private"
     write_config "examples/witness$i.json" <<EOF
 {
   "id": "witness-$i",
@@ -47,6 +48,8 @@ for i in 1 2 3; do
   "port": $((3000 + i)),
   "host": "127.0.0.1",
   "network_id": "example-network",
+  "key_epoch": 1,
+  "checkpoint_state_path": "witness$i-private/checkpoint.json",
   "max_clock_skew": 300,
   "signing_auth_token": "$AUTH_TOKEN"
 }
@@ -64,6 +67,8 @@ echo "Creating network configuration..."
 write_config "examples/network.json" <<EOF
 {
   "id": "example-network",
+  "key_epoch": 1,
+  "time_policy": {"max_skew_secs": 300},
   "threshold": 2,
   "witnesses": [
     {

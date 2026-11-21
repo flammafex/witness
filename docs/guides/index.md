@@ -2,7 +2,7 @@
 
 These guides describe workflows that are currently present in the repository.
 They are not a promise of API stability: Witness is pre-1.0, unaudited, and not
-Byzantine-fault-tolerant. Read the [threat model](../security/threat-model.md)
+Byzantine-fault-tolerant. Read the [threat model](../threat-model.md)
 before relying on an attestation for a high-stakes use case.
 
 ## Start here
@@ -28,5 +28,7 @@ set, local testing, and deployment references.
   decision matters.
 - Witness does not hide request metadata such as IP address, timing, or proxy
   logs.
-- A pending job is durable work, not a completed signature. Poll until the job
-  is `confirmed` before treating it as a signed attestation.
+- Poll until the job is `confirmed`, then verify the receipt. Use the reported
+  "existed no later than" bound rather than the gateway's timestamp.
+- If you need evidence that the receipt is in the log, save a
+  [verified bundle](../verification/verify-a-proof.md).

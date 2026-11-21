@@ -7,6 +7,12 @@ use std::{
     process::{Command, Output},
     sync::atomic::{AtomicUsize, Ordering},
 };
+use witness_core::{
+    encode_public_key, generate_keypair, hash_content, key_set_digest, merkle::merkle_tree_hash,
+    receipt_leaf, sign_checkpoint, sign_key_transition, sign_receipt, Attestation, KeyHistory,
+    KeySet, KeyTransition, KeyTransitionBody, LogCheckpointRef, NetworkVerificationConfig,
+    SignedAttestation, TransitionReason, TreeHead, VerificationWitnessInfo, WitnessSignature,
+};
 
 struct TestDir(PathBuf);
 
@@ -46,7 +52,89 @@ impl Drop for TestDir {
 }
 
 fn fixture() -> Value {
-    serde_json::from_str(include_str!("fixtures/verification.json")).unwrap()
+    let (old_key, old_public) = generate_keypair();
+    let (new_key, new_public) = generate_keypair();
+    let network = NetworkVerificationConfig {
+        id: "cli-test-network".into(),
+        key_epoch: 1,
+        witnesses: vec![VerificationWitnessInfo {
+            id: "w1".into(),
+            pubkey: encode_public_key(&old_public),
+        }],
+        threshold: 1,
+        signature_scheme: Default::default(),
+        time_policy: Default::default(),
+    };
+    let mut next = network.clone();
+    next.key_epoch = 2;
+    next.witnesses[0].pubkey = encode_public_key(&new_public);
+    let data = "Witness CLI verification fixture\n";
+    let attestation = Attestation {
+        hash: hash_content(data.as_bytes()),
+        timestamp: 1_700_000_001,
+        network_id: network.id.clone(),
+        sequence: 1,
+        key_epoch: 1,
+    };
+    let root = merkle_tree_hash(&[receipt_leaf(&attestation)]);
+    let mut signed = SignedAttestation::new(attestation);
+    signed.add_signature(
+        "w1".into(),
+        1_700_000_004,
+        sign_receipt(&signed.attestation, 1_700_000_004, &old_key),
+    );
+    let sth = |timestamp| {
+        let tree_head = TreeHead {
+            network_id: network.id.clone(),
+            key_epoch: 1,
+            timestamp,
+            tree_size: 1,
+            root_hash: root,
+        };
+        json!({"tree_head": tree_head, "signatures": [WitnessSignature {
+            witness_id: "w1".into(), signed_at: timestamp,
+            signature: sign_checkpoint(&tree_head, timestamp, &old_key),
+        }]})
+    };
+    let history = |reason| {
+        let body = KeyTransitionBody {
+            network_id: network.id.clone(),
+            from_epoch: 1,
+            from_key_set_digest: key_set_digest(&network).unwrap(),
+            to: KeySet {
+                key_epoch: 2,
+                witnesses: next.witnesses.clone(),
+                threshold: 1,
+            },
+            effective_at: 1_700_000_010,
+            reason,
+            final_checkpoint: (reason == TransitionReason::Compromise).then_some(
+                LogCheckpointRef {
+                    tree_size: 1,
+                    root_hash: root,
+                },
+            ),
+        };
+        let sign = |key| WitnessSignature {
+            witness_id: "w1".into(),
+            signed_at: 1_700_000_011,
+            signature: sign_key_transition(&body, 1_700_000_011, key).unwrap(),
+        };
+        KeyHistory {
+            genesis: network.clone(),
+            transitions: vec![KeyTransition {
+                old_signatures: vec![sign(&old_key)],
+                new_signatures: vec![sign(&new_key)],
+                body,
+            }],
+        }
+    };
+    json!({
+        "data": data, "network": network, "current": next, "signed": signed,
+        "sth": sth(1_700_000_005), "other_sth": sth(1_700_000_006),
+        "routine": history(TransitionReason::Routine),
+        "compromise": history(TransitionReason::Compromise),
+    })
 }
 
 fn witness(gateway: &str, args: &[&str]) -> Command {
@@ -95,7 +183,12 @@ fn verify_pins_the_config_and_binds_the_hash_or_data() {
         let json = json_output(&output, valid);
         assert_eq!(json["trust"], "pinned");
         assert_eq!(json["hash"], hash);
-        if !valid {
+        if valid {
+            assert_eq!(json["key_history"], "unchecked");
+            assert_eq!(json["signed_at_latest"], 1_700_000_004);
+            assert_eq!(json["existed_no_later_than"], 1_700_000_004);
+            assert_eq!(json["key_epoch"], 1);
+        } else {
             assert!(json["error"]
                 .as_str()
                 .unwrap()
@@ -119,8 +212,12 @@ async fn verify_discloses_gateway_trust_in_text_and_json() {
         .unwrap();
     assert!(text.status.success());
     assert!(String::from_utf8_lossy(&text.stderr).contains("Warning: trusting verification keys"));
+    assert!(String::from_utf8_lossy(&text.stderr).contains("Warning: key history unchecked"));
     assert!(String::from_utf8_lossy(&text.stdout)
         .contains(fixture["signed"]["attestation"]["hash"].as_str().unwrap()));
+    assert!(String::from_utf8_lossy(&text.stdout).contains(
+        "Existed no later than: 2023-11-14T22:13:24Z (latest signer clock, if at least one counted signer is honest)"
+    ));
 
     let mut command = witness(
         &gateway,
@@ -129,30 +226,25 @@ async fn verify_discloses_gateway_trust_in_text_and_json() {
     let output = tokio::task::spawn_blocking(move || command.output().unwrap())
         .await
         .unwrap();
-    assert_eq!(json_output(&output, true)["trust"], "gateway");
+    let json = json_output(&output, true);
+    assert_eq!(json["trust"], "gateway");
+    assert_eq!(json["key_history"], "unchecked");
     assert!(output.stderr.is_empty());
 }
 
 #[test]
-fn verify_proof_rejects_present_invalid_batch_paths_and_cross_anchors() {
+fn verify_proof_checks_included_evidence_offline() {
     let dir = TestDir::new();
     let fixture = fixture();
     let network = dir.json("network.json", &fixture["network"]);
-    let root = &fixture["sth"]["tree_head"]["root_hash"];
-    let valid_batch = json!({
-        "batch": {
-            "id": 1, "network_id": fixture["network"]["id"], "merkle_root": root,
-            "period_start": 1700000000, "period_end": 1700000002, "attestation_count": 1,
-        },
-        "merkle_proof": {
-            "leaf": fixture["signed"]["attestation"]["hash"],
-            "siblings": [], "leaf_index": 0, "tree_size": 1, "root": root,
-        },
+    let history = dir.json("history.json", &fixture["routine"]);
+    let inclusion = json!({
+        "leaf_index": 0, "tree_size": 1, "audit_path": [], "sth": fixture["sth"],
     });
 
     let proof_path = dir.json(
         "bundle.json",
-        &json!({"signed_attestation": fixture["signed"], "batch_inclusion": valid_batch}),
+        &json!({"signed_attestation": fixture["signed"], "log_inclusion": inclusion}),
     );
     let command = |format| {
         witness(
@@ -163,6 +255,9 @@ fn verify_proof_rejects_present_invalid_batch_paths_and_cross_anchors() {
                 &proof_path,
                 "--network-config",
                 &network,
+                "--key-history",
+                &history,
+                "--require-log-inclusion",
                 "--output",
                 format,
             ],
@@ -170,45 +265,285 @@ fn verify_proof_rejects_present_invalid_batch_paths_and_cross_anchors() {
         .output()
         .unwrap()
     };
-    assert_eq!(
-        json_output(&command("json"), true)["batch_inclusion_verified"],
-        true
-    );
+    let verified = json_output(&command("json"), true);
+    assert_eq!(verified["log_inclusion_verified"], true);
+    assert_eq!(verified["key_history"], "verified");
     let text = String::from_utf8(command("text").stdout).unwrap();
-    assert!(text.contains("Batch path: matches bundle root (not proof of publication)"));
+    assert!(text.contains("Log inclusion: verified at tree size 1"));
 
-    let mut invalid_batch = valid_batch.clone();
-    invalid_batch["merkle_proof"]["leaf_index"] = json!(1);
+    let mut invalid = inclusion;
+    invalid["leaf_index"] = json!(1);
     dir.json(
         "bundle.json",
-        &json!({"signed_attestation": fixture["signed"], "batch_inclusion": invalid_batch}),
-    );
-    assert_eq!(
-        json_output(&command("json"), false)["batch_inclusion_verified"],
-        false
-    );
-    let output = command("text");
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stdout).contains("INVALID: Batch inclusion path"));
-
-    dir.json(
-        "bundle.json",
-        &json!({
-            "signed_attestation": fixture["signed"],
-            "batch_inclusion": valid_batch,
-            "cross_anchors": [{
-                "batch": valid_batch["batch"],
-                "witnessing_network": "unknown-peer",
-                "witness_attestation": fixture["signed"],
-                "timestamp": 1700000003,
-            }],
-        }),
+        &json!({"signed_attestation": fixture["signed"], "log_inclusion": invalid}),
     );
     let json = json_output(&command("json"), false);
+    assert!(json["error"]
+        .as_str()
+        .unwrap()
+        .contains("invalid log inclusion path"));
+}
+
+#[tokio::test]
+async fn same_epoch_receipt_and_bundle_always_check_for_retirement() {
+    let dir = TestDir::new();
+    let f = fixture();
+    let pin = dir.json("pin.json", &f["network"]);
+    let receipt = dir.json("receipt.json", &f["signed"]);
+    let bundle = dir.json("bundle.json", &json!({"signed_attestation": f["signed"]}));
+    let unrelated = json!({"genesis": f["current"], "transitions": []});
+
+    for (history, status, expected_error) in [
+        (None, Some("unchecked"), None),
+        (Some(f["routine"].clone()), Some("verified"), None),
+        (
+            Some(f["compromise"].clone()),
+            Some("verified"),
+            Some("compromised"),
+        ),
+        (
+            Some(unrelated),
+            None,
+            Some("pinned config does not match key history"),
+        ),
+        (
+            Some(json!({"malformed": true})),
+            None,
+            Some("failed to decode gateway response"),
+        ),
+    ] {
+        let gateway = serve(Router::new().route(
+            "/v1/key-history",
+            get(move || async move {
+                match history {
+                    Some(history) => Json(history).into_response(),
+                    None => StatusCode::NOT_FOUND.into_response(),
+                }
+            }),
+        ))
+        .await;
+
+        for args in [
+            vec!["verify", &receipt],
+            vec!["verify-proof", "--bundle", &bundle],
+        ] {
+            let mut command = witness(&gateway, &args);
+            command.args(["--network-config", &pin, "--output", "json"]);
+            let output = tokio::task::spawn_blocking(move || command.output().unwrap())
+                .await
+                .unwrap();
+            let verdict = json_output(&output, expected_error.is_none());
+            assert_eq!(verdict["key_history"].as_str(), status);
+            if let Some(error) = expected_error {
+                assert!(
+                    verdict["error"].as_str().unwrap().contains(error),
+                    "{verdict}"
+                );
+            } else {
+                assert!(output.stderr.is_empty());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn log_checkpoints_check_key_history_at_same_epoch() {
+    let dir = TestDir::new();
+    let f = fixture();
+    let pin = dir.json("pin.json", &f["network"]);
+    for (history, expected_status) in [
+        (None, Some("unchecked")),
+        (Some(f["routine"].clone()), Some("verified")),
+        (Some(f["compromise"].clone()), None),
+    ] {
+        let sth = f["sth"].clone();
+        let proof = json!({"old_sth": sth, "new_sth": sth, "hashes": []});
+        let gateway = serve(
+            Router::new()
+                .route("/v1/log/sth", get(move || async move { Json(sth) }))
+                .route(
+                    "/v1/log/consistency",
+                    get(move || async move { Json(proof) }),
+                )
+                .route(
+                    "/v1/key-history",
+                    get(move || async move {
+                        match history {
+                            Some(history) => Json(history).into_response(),
+                            None => StatusCode::NOT_FOUND.into_response(),
+                        }
+                    }),
+                ),
+        )
+        .await;
+
+        for args in [
+            vec!["log", "sth"],
+            vec!["log", "consistency", "--first", "1", "--second", "1"],
+        ] {
+            let mut command = witness(&gateway, &args);
+            command.args(["--verify", "--network-config", &pin, "--output", "json"]);
+            let output = tokio::task::spawn_blocking(move || command.output().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                output.status.success(),
+                expected_status.is_some(),
+                "{output:?}"
+            );
+            if let Some(status) = expected_status {
+                let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(json["key_history"], status);
+            } else {
+                assert!(
+                    String::from_utf8_lossy(&output.stderr).contains("retired due to compromise")
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn verify_across_epochs_rejects_wrong_history_and_compromised_receipts() {
+    let dir = TestDir::new();
+    let f = fixture();
+    let pin = dir.json("pin.json", &f["current"]);
+    let receipt = dir.json("receipt.json", &f["signed"]);
+    for (history, expected_error) in [
+        (f["routine"].clone(), None),
+        (
+            json!({"genesis": f["network"], "transitions": []}),
+            Some("pinned config does not match key history"),
+        ),
+        (
+            f["compromise"].clone(),
+            Some("log anchoring at the final checkpoint"),
+        ),
+    ] {
+        let path = dir.json("history.json", &history);
+        let output = witness(
+            "not-a-url",
+            &[
+                "verify",
+                &receipt,
+                "--network-config",
+                &pin,
+                "--key-history",
+                &path,
+                "--output",
+                "json",
+            ],
+        )
+        .output()
+        .unwrap();
+        let result = json_output(&output, expected_error.is_none());
+        if let Some(error) = expected_error {
+            assert!(
+                result["error"].as_str().unwrap().contains(error),
+                "{result}"
+            );
+        } else {
+            assert_eq!(result["existed_no_later_than"], 1_700_000_004);
+        }
+    }
+}
+
+#[test]
+fn keys_verify_and_digest_use_the_pinned_configuration() {
+    let dir = TestDir::new();
+    let f = fixture();
+    let pin = dir.json("pin.json", &f["current"]);
+    let path = dir.json("history.json", &f["routine"]);
+    let output = witness(
+        "not-a-url",
+        &[
+            "keys",
+            "verify",
+            "--network-config",
+            &pin,
+            "--key-history",
+            &path,
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Verified epochs: 1, 2"));
+    assert!(text.contains("Current epoch: 2"));
+
+    let output = witness("not-a-url", &["keys", "digest", "--network-config", &pin])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let config = serde_json::from_value(f["current"].clone()).unwrap();
     assert_eq!(
-        json["cross_anchors_verified"],
-        json!([["unknown-peer", false]])
+        String::from_utf8(output.stdout).unwrap().trim(),
+        hex::encode(key_set_digest(&config).unwrap())
     );
+}
+
+#[tokio::test]
+async fn compromise_fetches_final_checkpoint_and_uses_transition_time() {
+    let dir = TestDir::new();
+    let f = fixture();
+    let pin = dir.json("pin.json", &f["current"]);
+    let bundle = dir.json("bundle.json", &json!({"signed_attestation": f["signed"]}));
+    let hash = f["signed"]["attestation"]["hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for present in [false, true] {
+        let history = f["compromise"].clone();
+        let hash = hash.clone();
+        let proof = json!({"leaf_index": 0, "tree_size": 1, "audit_path": [], "sth": f["sth"]});
+        let gateway = serve(
+            Router::new()
+                .route("/v1/key-history", get(move || async move { Json(history) }))
+                .route(
+                    "/v1/log/proof",
+                    get(
+                        move |Query(query): Query<HashMap<String, String>>| async move {
+                            assert_eq!(query.get("hash"), Some(&hash));
+                            assert_eq!(query.get("tree_size").map(String::as_str), Some("1"));
+                            if present {
+                                Json(proof).into_response()
+                            } else {
+                                StatusCode::NOT_FOUND.into_response()
+                            }
+                        },
+                    ),
+                ),
+        )
+        .await;
+        let mut command = witness(
+            &gateway,
+            &[
+                "verify-proof",
+                "--bundle",
+                &bundle,
+                "--network-config",
+                &pin,
+                "--output",
+                "json",
+            ],
+        );
+        let output = tokio::task::spawn_blocking(move || command.output().unwrap())
+            .await
+            .unwrap();
+        let result = json_output(&output, present);
+        assert_eq!(result["key_history"], "verified");
+        if present {
+            assert_eq!(result["anchored_by_key_transition"], true);
+            assert_eq!(result["signed_at_latest"], 1_700_000_004);
+            assert_eq!(result["existed_no_later_than"], 1_700_000_010);
+        } else {
+            assert!(result["error"]
+                .as_str()
+                .unwrap()
+                .contains("log anchoring at final checkpoint"));
+        }
+    }
 }
 
 #[tokio::test]
@@ -269,8 +604,10 @@ async fn verify_proof_requires_a_log_proof_against_the_fetched_head() {
             .unwrap();
         let valid = expected_error.is_none();
         let json = json_output(&output, valid);
-        assert_eq!(json["log_inclusion_verified"], valid);
-        assert_eq!(json["tree_size"], 1);
+        if valid {
+            assert_eq!(json["log_inclusion_verified"], true);
+            assert_eq!(json["log_tree_size"], 1);
+        }
         if let Some(message) = expected_error {
             assert!(json["error"].as_str().unwrap().contains(message), "{json}");
         }

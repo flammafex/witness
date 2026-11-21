@@ -14,13 +14,14 @@ import { fileURLToPath } from 'node:url';
 import { loadWitnessCore, type WitnessCoreModule } from '../src/wasm/loader';
 import { decodeAttestationSignatures, decodeHex } from '../src/decode';
 import { DecodeError } from '../src/errors';
-import type { MerkleProofResponse, NetworkVerificationConfig, SignedAttestation } from '../src/types.generated';
+import type { NetworkVerificationConfig, SignedAttestation } from '../src/types.generated';
 import { verifyForHash, WitnessVerifier } from '../src/verify/index';
+import { parseWitnessJson, stringifyWitnessJson as json } from '../src/json';
 
 const vectorsDir = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'vectors');
 
 function loadVector(name: string): any {
-  return JSON.parse(readFileSync(join(vectorsDir, name), 'utf8'));
+  return parseWitnessJson(readFileSync(join(vectorsDir, name), 'utf8'));
 }
 
 function loadSchema(): any {
@@ -52,10 +53,12 @@ function expectReject(result: { ok?: unknown; err?: unknown }, label: string): v
 describe('conformance: to_bytes (§4.1.1)', () => {
   it('matches every canonical-byte vector', () => {
     const v = loadVector('to_bytes.json');
-    expect(v.version).toBe(3);
+    expect(v.version).toBe(4);
     for (const vec of v.vectors) {
-      const result = core.attestationToBytes(JSON.stringify(vec.attestation));
+      const result = core.attestationToBytes(json(vec.attestation));
       expect(result, `case ${vec.name}`).toMatchObject({ ok: vec.to_bytes_hex });
+      expect(core.receiptEncoding(json(vec.attestation), vec.signed_at), vec.name)
+        .toMatchObject({ ok: [vec.receipt_message_hex, vec.receipt_leaf_hex] });
     }
   });
 });
@@ -65,6 +68,7 @@ describe('conformance: ed25519 (§4.1.2)', () => {
     const v = loadVector('ed25519.json');
     const config = {
       id: 'ed25519-net',
+      key_epoch: v.key_epoch,
       witnesses: v.witnesses,
       threshold: v.threshold,
       signature_scheme: 'ed25519',
@@ -72,13 +76,16 @@ describe('conformance: ed25519 (§4.1.2)', () => {
     for (const case_ of v.cases) {
       const signed = {
         attestation: case_.attestation,
-        signatures: { signatures: case_.signatures },
+        signatures: case_.signatures,
       };
       const result = core.verifySignedAttestation(
         JSON.stringify(signed),
         JSON.stringify(config),
       );
-      if (case_.expect === 'accept') expectAccept(result, case_.name);
+      if (case_.expect === 'accept') {
+        expectAccept(result, case_.name);
+        expect(result, case_.name).toMatchObject({ ok: { signed_at_latest: 1700000007 } });
+      }
       else expectReject(result, case_.name);
     }
   });
@@ -87,6 +94,7 @@ describe('conformance: ed25519 (§4.1.2)', () => {
     const v = loadVector('ed25519.json');
     const config: NetworkVerificationConfig = {
       id: 'ed25519-net',
+      key_epoch: v.key_epoch,
       witnesses: v.witnesses,
       threshold: v.threshold,
       signature_scheme: 'ed25519',
@@ -94,14 +102,14 @@ describe('conformance: ed25519 (§4.1.2)', () => {
     const valid = v.cases.find((entry: { name: string }) => entry.name === 'valid');
     const signed: SignedAttestation = {
       attestation: valid.attestation,
-      signatures: { signatures: valid.signatures },
+      signatures: valid.signatures,
     };
     const hash = signed.attestation.hash;
-    expect(verifyForHash(signed, decodeHex(hash), config)).toBe(v.threshold);
-    expect(new WitnessVerifier(config).verifyForHash(signed, hash.toUpperCase())).toBe(v.threshold);
+    expect(verifyForHash(signed, decodeHex(hash), config).verified_signatures).toBe(v.threshold);
+    expect(new WitnessVerifier(config).verifyForHash(signed, hash.toUpperCase()).verified_signatures).toBe(v.threshold);
 
     const wrongHash = '00'.repeat(32);
-    const unsigned = { ...signed, signatures: { signatures: [] } };
+    const unsigned = { ...signed, signatures: [] };
     expect(() => verifyForHash(signed, wrongHash, config)).toThrow(
       expect.objectContaining({ reason: 'hash-mismatch' }),
     );
@@ -166,15 +174,16 @@ describe('conformance: merkle (§4.1.4)', () => {
 });
 
 describe('conformance: sth (§4.1.5)', () => {
-  it('matches digest construction and threshold-signed STHs', () => {
+  it('matches canonical checkpoint messages and threshold-signed STHs', () => {
     const v = loadVector('sth.json');
-    for (const d of v.digests) {
-      const res = core.treeHeadDigest(JSON.stringify(d.tree_head));
-      expect(res, `digest ${d.name}`).toMatchObject({ ok: d.digest_hex });
+    for (const d of v.messages) {
+      const res = core.checkpointEncoding(json(d.tree_head), d.signed_at);
+      expect(res, d.name).toMatchObject({ ok: [d.to_bytes_hex, d.checkpoint_message_hex] });
     }
     const sec = v.ed25519;
     const config = {
       id: sec.sth.tree_head.network_id,
+      key_epoch: sec.sth.tree_head.key_epoch,
       witnesses: sec.witnesses,
       threshold: sec.threshold,
       signature_scheme: 'ed25519',
@@ -191,13 +200,13 @@ describe('conformance: sth (§4.1.5)', () => {
 });
 
 describe('conformance: wire (§4.1.6)', () => {
-  it('decodes the Ed25519 AttestationSignatures variant', () => {
+  it('decodes the flat signature list with signer clocks', () => {
     const v = loadVector('wire.json');
     const ms = decodeAttestationSignatures(v.multisig_json);
-    expect(ms.kind).toBe('multisig');
+    expect(ms.map((signature) => signature.signed_at)).toEqual([1700000003, 1700000005]);
   });
 
-  it('rejects malformed/ambiguous union payloads (TS decoder)', () => {
+  it('rejects malformed signature payloads (TS decoder)', () => {
     const v = loadVector('wire.json');
     for (const m of v.malformed) {
       expect(() => decodeAttestationSignatures(m.json), `malformed ${m.name}`).toThrow(DecodeError);
@@ -259,7 +268,7 @@ describe('conformance: finalized proof contracts', () => {
       freebird_token: { token_b64: 'legacy' },
     };
 
-    for (const name of ['CreateAttestationRequest', 'TimestampRequest']) {
+    for (const name of ['CreateAttestationRequest']) {
       const request = schema.definitions[name];
       expect(request.additionalProperties).toBe(false);
       expect(request.properties).not.toHaveProperty('freebird_token');
@@ -271,9 +280,9 @@ describe('conformance: finalized proof contracts', () => {
     }
   });
 
-  it('requires MerkleProofResponse.tree_size in the generated schema', () => {
+  it('requires LogInclusionProof.tree_size and includes epoch-aware proof types', () => {
     const schema = loadSchema();
-    const proof = schema.definitions.MerkleProofResponse;
+    const proof = schema.definitions.LogInclusionProof;
 
     expect(proof.required).toContain('tree_size');
     expect(proof.properties.tree_size).toMatchObject({
@@ -282,22 +291,35 @@ describe('conformance: finalized proof contracts', () => {
       type: 'integer',
     });
 
-    const typedProof: MerkleProofResponse = {
-      batch_id: 7,
-      hash: '00'.repeat(32),
-      index: 0,
-      merkle_root: '11'.repeat(32),
-      proof: [],
-      tree_size: 1,
-    };
-    expect(typedProof.tree_size).toBe(1);
+    expect(schema.definitions.Attestation.required).toContain('key_epoch');
+    expect(schema.definitions.ProofBundle.properties).toHaveProperty('log_inclusion');
+    expect(schema.definitions).not.toHaveProperty('VerificationLevel');
   });
+});
 
-  it('exposes MerkleConsistent and rejects the retired Batched level in schema', () => {
-    const schema = loadSchema();
-    const level = JSON.stringify(schema.definitions.VerificationLevel);
-
-    expect(level).toContain('MerkleConsistent');
-    expect(level).not.toContain('Batched');
+describe('conformance: key transitions', () => {
+  it('matches key set digest and signed transition bytes; authenticates both pins', () => {
+    const v = loadVector('key_transition.json');
+    expect(core.keySetDigest(json(v.genesis))).toEqual({ ok: v.key_set_digest_hex });
+    for (const vec of v.vectors) {
+      const transition = vec.transition;
+      const history = { genesis: v.genesis, transitions: [transition] };
+      const next = { ...v.genesis, ...transition.body.to };
+      expect(core.keyTransitionEncoding(json(transition.body), vec.signed_at), vec.name)
+        .toEqual({ ok: [vec.to_bytes_hex, vec.key_transition_message_hex] });
+      for (const pin of [v.genesis, next]) {
+        expect(core.verifyKeyHistory(json(history), json(pin)), vec.name).toMatchObject({
+          ok: { current: next, epochs: [
+            { config: v.genesis, retirement: { reason: vec.name } },
+            { config: next, retirement: null },
+          ] },
+        });
+      }
+      const wrongPin = { ...next, time_policy: { max_skew_secs: 1 } };
+      expectReject(core.verifyKeyHistory(json(history), json(wrongPin)), 'mismatched pin');
+      const invalid = structuredClone(history);
+      invalid.transitions[0].new_signatures[0].signed_at += 1;
+      expectReject(core.verifyKeyHistory(json(invalid), json(next)), 'bad transition signature');
+    }
   });
 });

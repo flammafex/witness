@@ -1,11 +1,11 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use ipnet::IpNet;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use witness_core::NetworkConfig;
+use witness_core::{KeyHistory, NetworkConfig};
 use witness_gateway::{
     admin::AdminState,
     batch_manager::BatchManager,
@@ -42,6 +42,10 @@ struct Args {
     /// Path to network configuration file
     #[arg(short, long, default_value = "network.json")]
     config: PathBuf,
+
+    /// Path to the authenticated public key history JSON file
+    #[arg(long, env = "WITNESS_KEY_HISTORY")]
+    key_history: Option<PathBuf>,
 
     /// HTTP port to listen on
     #[arg(short, long, default_value = "8080")]
@@ -124,6 +128,16 @@ struct Args {
     read_rate_limit_burst: u32,
 }
 
+fn validate_signing_window(policy: AttestationJobPolicy, config: &NetworkConfig) -> Result<()> {
+    anyhow::ensure!(
+        policy.signing_window_secs <= config.time_policy.max_skew_secs,
+        "WITNESS_JOB_SIGNING_WINDOW_SECS ({}) exceeds time_policy.max_skew_secs ({})",
+        policy.signing_window_secs,
+        config.time_policy.max_skew_secs
+    );
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // Initialize tracing
@@ -160,6 +174,7 @@ async fn main() -> Result<()> {
 
     // Validate configuration
     network_config.validate()?;
+    validate_signing_window(job_policy, &network_config)?;
 
     for witness in &network_config.witnesses {
         if witness.auth_token.as_deref().unwrap_or("").is_empty() {
@@ -191,18 +206,42 @@ async fn main() -> Result<()> {
     // and the HTTP server (WebSocket subscribers).
     let (event_tx, _) = tokio::sync::broadcast::channel(256);
 
+    let mut server = GatewayServer::new_with_global_limit(
+        network_config.clone(),
+        storage.clone(),
+        metrics_handle,
+        ws_auth_token,
+        args.metrics_token,
+        args.trusted_proxies.clone(),
+        args.global_rate_limit_per_minute.get(),
+    )
+    .with_event_sender(event_tx.clone())
+    .with_read_rate_limits(read_rate_limits);
+    if let Some(path) = args.key_history {
+        let file = std::fs::File::open(&path)
+            .with_context(|| format!("Failed to open key history {}", path.display()))?;
+        let history: KeyHistory = serde_json::from_reader(std::io::BufReader::new(file))
+            .with_context(|| format!("Failed to read key history {}", path.display()))?;
+        server = server
+            .with_key_history(history)
+            .with_context(|| format!("Invalid key history {}", path.display()))?;
+    }
+
     // Witness HTTP client shared between the leased attestation worker and
     // batch-manager STH signing.
     let witness_client = Arc::new(NodeClient::new());
 
     // Start periodic batch closure and log checkpointing.
-    let batch_manager = Arc::new(BatchManager::new(
+    let mut batch_manager = BatchManager::new(
         network_config.clone(),
         storage.clone(),
         witness_client.clone(),
         Duration::from_secs(args.batch_period_secs),
-    ));
-    batch_manager.start();
+    );
+    if let Some(history) = server.verified_key_history() {
+        batch_manager = batch_manager.with_key_history(history);
+    }
+    Arc::new(batch_manager).start();
 
     // Create admin state if admin UI is enabled
     let admin_api_key = if args.admin_ui {
@@ -264,19 +303,6 @@ async fn main() -> Result<()> {
         .with_event_tx(event_tx.clone());
         reconciler_handles.push(tokio::spawn(Reconciler::new(worker, cancel.clone()).run()));
     }
-
-    // Start server
-    let server = GatewayServer::new_with_global_limit(
-        network_config,
-        storage,
-        metrics_handle,
-        ws_auth_token,
-        args.metrics_token,
-        args.trusted_proxies.clone(),
-        args.global_rate_limit_per_minute.get(),
-    )
-    .with_event_sender(event_tx)
-    .with_read_rate_limits(read_rate_limits);
 
     tokio::spawn(async move {
         #[cfg(unix)]
@@ -344,6 +370,25 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use crate::is_non_loopback_host;
+
+    #[test]
+    fn startup_rejects_job_window_above_network_skew() {
+        let config = witness_core::NetworkConfig {
+            id: "network".to_string(),
+            key_epoch: 1,
+            witnesses: Vec::new(),
+            threshold: 1,
+            signature_scheme: witness_core::SignatureScheme::Ed25519,
+            time_policy: witness_core::TimePolicy { max_skew_secs: 60 },
+        };
+        let policy = super::AttestationJobPolicy::new(61, 1, 10).unwrap();
+        let error = super::validate_signing_window(policy, &config).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("exceeds time_policy.max_skew_secs"));
+        let policy = super::AttestationJobPolicy::new(60, 1, 10).unwrap();
+        super::validate_signing_window(policy, &config).unwrap();
+    }
 
     #[tokio::test]
     async fn cancellation_token_triggers_on_signal() {

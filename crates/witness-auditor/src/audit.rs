@@ -1,7 +1,8 @@
 use anyhow::Result;
 use tracing::{info, warn};
 use witness_core::{
-    verify_log_consistency, verify_signed_tree_head, NetworkVerificationConfig, SignedTreeHead,
+    verify_log_consistency_with, verify_signed_tree_head, NetworkVerificationConfig,
+    SignedTreeHead, TransitionReason, VerifiedKeyHistory, WitnessError,
 };
 
 use crate::client::GatewayClient;
@@ -55,7 +56,29 @@ impl Auditor {
             }
         };
 
-        if let Err(e) = verify_signed_tree_head(&latest, &self.pinned_config) {
+        let raw_history = match self.client.key_history().await {
+            Ok(history) => history,
+            Err(e) => {
+                return self
+                    .fail(&latest, FailureType::Fetch, format!("{e:#}"))
+                    .await
+            }
+        };
+        let history = match raw_history.verify(&self.pinned_config) {
+            Ok(history) => history,
+            Err(e) => {
+                return self
+                    .fail(
+                        &latest,
+                        FailureType::SthSignature,
+                        format!("Key history verification failed: {e}"),
+                    )
+                    .await;
+            }
+        };
+        if let Err(e) = checkpoint_config(&history, &latest)
+            .and_then(|cfg| verify_signed_tree_head(&latest, cfg))
+        {
             let detail = format!("STH signature verification failed: {}", e);
             warn!("{}", detail);
             self.storage
@@ -72,7 +95,7 @@ impl Auditor {
         let previous = self.storage.latest_sth(&self.gateway_url).await?;
 
         let result = if let Some(prev) = previous {
-            self.audit_with_previous(&prev, &latest).await?
+            self.audit_with_previous(&prev, &latest, &history).await?
         } else {
             self.accept_first_sth(&latest).await?
         };
@@ -80,10 +103,24 @@ impl Auditor {
         Ok(result)
     }
 
+    async fn fail(
+        &self,
+        latest: &SignedTreeHead,
+        kind: FailureType,
+        detail: String,
+    ) -> Result<TickResult> {
+        warn!("{}", detail);
+        self.storage
+            .record_failure(&self.gateway_url, kind, Some(latest.tree_size()), &detail)
+            .await?;
+        Ok(TickResult::Failed)
+    }
+
     async fn audit_with_previous(
         &self,
         prev: &SignedTreeHead,
         latest: &SignedTreeHead,
+        history: &VerifiedKeyHistory,
     ) -> Result<TickResult> {
         // 1. Tree size regression check
         if latest.tree_head.tree_size < prev.tree_head.tree_size {
@@ -173,7 +210,11 @@ impl Auditor {
             return Ok(TickResult::Failed);
         }
 
-        if let Err(e) = verify_log_consistency(&proof, &self.pinned_config) {
+        let verified = checkpoint_config(history, prev).and_then(|old| {
+            let new = checkpoint_config(history, latest)?;
+            verify_log_consistency_with(&proof, old, new)
+        });
+        if let Err(e) = verified {
             let detail = format!(
                 "Consistency proof {}→{} failed: {}",
                 prev.tree_head.tree_size, latest.tree_head.tree_size, e
@@ -214,4 +255,20 @@ impl Auditor {
 
         Ok(TickResult::NewSth(latest.clone()))
     }
+}
+
+fn checkpoint_config<'a>(
+    history: &'a VerifiedKeyHistory,
+    sth: &SignedTreeHead,
+) -> witness_core::Result<&'a NetworkVerificationConfig> {
+    let epoch = sth.tree_head.key_epoch;
+    if history
+        .retirement(epoch)
+        .is_some_and(|r| r.reason == TransitionReason::Compromise)
+    {
+        return Err(WitnessError::EpochCompromised { epoch });
+    }
+    history
+        .config_for_epoch(epoch)
+        .ok_or(WitnessError::UnknownKeyEpoch(epoch))
 }

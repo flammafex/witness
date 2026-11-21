@@ -2,7 +2,7 @@
 
 A typed, keyless client SDK for the [Witness](https://git.carpocratian.org/sibyl/witness)
 timestamping network. It covers the full attestation lifecycle (submit, poll,
-fetch proofs/bundles/anchors), the transparency-log read surface, optional
+fetch receipts and proof bundles), the transparency-log read surface, optional
 WebSocket push events, and — most importantly — **local** verification.
 
 `witness-cli` is built on this crate.
@@ -37,8 +37,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let hash = [0u8; 32]; // your SHA-256 content hash
     client.create_attestation(hash).await?;
     let signed = client.wait_for_confirmation(hash, Default::default()).await?;
-    let count = verify_for_hash(&signed, hash, &pinned)?;
-    println!("Verified {count} witness signatures for the submitted hash");
+    let verified = verify_for_hash(&signed, hash, &pinned)?;
+    println!("Verified {} signatures, latest signer clock: {}",
+        verified.verified_signatures, verified.signed_at_latest);
 
     Ok(())
 }
@@ -58,8 +59,8 @@ not client endpoint choice.
 | Area | Method |
 |---|---|
 | Write | `create_attestation(hash)` — idempotent on duplicate hash |
-| Read | `get_attestation(hash)`, `wait_for_confirmation(hash, poll)`, `get_bundle(hash)`, `get_proof(hash)`, `get_anchors(hash)`, `health()` |
-| Config | `public_config()` (informational), `network()`, `network_from(url)` (explicit gateway trust) |
+| Read | `get_attestation(hash)`, `wait_for_confirmation(hash, poll)`, `bundle(hash)`, `health()` |
+| Config | `public_config()` (informational), `network()` (explicit gateway trust), `key_history()` (unverified) |
 | Log | `sth()`, `sth_at_size(size)`, `consistency(first, second)`, `log_proof(hash, size)` |
 | Push (`ws` feature) | `subscribe_events(token)` |
 | Remote (non-authoritative) | `verify_remote(&signed)` — the gateway's opinion |
@@ -73,9 +74,8 @@ carrying the last observed status. Dropping the future stops polling.
 Submission, lookup, and polling reject a job for another hash or a nested receipt
 that doesn't match the job's attestation. None of these methods verify signatures.
 
-`get_anchors` distinguishes an *unknown attestation* (404 → `Error::NotFound`)
-from a *known but unbatched* one (200 with `[]`); it does **not** normalize 404
-to empty.
+`bundle` rejects a returned receipt for a different hash. `log_proof` uses a
+hash to locate the receipt, but the proof commits to the exact receipt record.
 
 `WitnessClientBuilder` configures the per-request timeout (default 30s) and
 `User-Agent`.
@@ -87,22 +87,25 @@ never re-implements any cryptography.
 
 | Function | Verifies | Returns |
 |---|---|---|
-| `verify_for_hash(&signed, hash, &config)` | threshold-signed attestation for the expected content hash | number of valid signatures |
-| `verify(&signed, &config)` | threshold-signed attestation, without comparing an expected hash | number of valid signatures |
-| `verify_proof_bundle(&bundle, &config)` | self-contained proof bundle (home network + batch + cross-anchors) | `ProofBundleVerification` (level: none/basic/merkle-consistent/federated) |
+| `verify_for_hash(&signed, hash, &config)` | threshold-signed attestation for the expected content hash | `ReceiptVerification` |
+| `verify(&signed, &config)` | threshold-signed attestation, without comparing an expected hash | `ReceiptVerification` |
+| `verify_with_history(&signed, &history)` | receipt from a non-compromised epoch in verified history | `ReceiptVerification` |
+| `verify_proof_bundle(&bundle, &history)` | receipt and any log inclusion evidence | `ProofBundleVerification` |
 | `verify_sth(&sth, &config)` | signed tree head | number of valid signatures |
 | `verify_consistency(&proof, &config)` | RFC 9162 consistency between two STHs | `()` |
-| `verify_log_inclusion(&proof, leaf, &config)` | RFC 9162 inclusion of the expected leaf against a signature-verified STH | number of valid STH signatures |
-| `verify_log_inclusion_path(&proof, leaf)` | only the path against the response's root; authenticates nothing | `()` |
+| `verify_consistency_with(&proof, &old, &new)` | consistency with independently trusted configs for both epochs | `()` |
+| `verify_log_inclusion(&proof, receipt_leaf(&attestation), &config)` | inclusion of the full receipt record under a verified STH | number of valid STH signatures |
 
-The old two-argument `verify_log_inclusion` was renamed to
-`verify_log_inclusion_path`; prefer the authenticated version. An authenticated
-inclusion check does not establish that the head is fresh or that it is consistent
-with a previously trusted head.
+Authenticate remote history with `client.key_history().await?.verify(&pinned)?`
+before using it. After a known compromise, obtain and pin the new config
+out of band; following the history from a compromised pin is not sufficient.
 
-`verify_proof_bundle` reports optional verification results individually. Check
-`batch_inclusion_verified` and `cross_anchors_verified` before relying on those
-layers. The bundle's batch path is structural evidence, not proof of publication.
+`ReceiptVerification` reports counts and the earliest and latest times over
+counted signatures. If at least one counted signer is honest, the latest time
+is an existence bound (subject to that signer's clock error). A supplied invalid
+inclusion proof fails verification. For a compromised epoch, bundle verification
+requires inclusion at the authenticated final checkpoint and reports the
+transition's effective time as `existed_no_later_than`.
 
 ## Error handling
 

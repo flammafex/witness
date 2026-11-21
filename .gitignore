@@ -11,6 +11,8 @@
 *.log
 *.pid
 *.db
+*.db-shm
+*.db-wal
 
 # Claude Code
 .claude/
@@ -23,6 +25,7 @@ CLAUDE.md
 *-single.json
 examples/network.json
 examples/witness*.json
+examples/witness*-private/
 
 # Local deepwork state
 .slim/deepwork/

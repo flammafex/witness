@@ -3,6 +3,7 @@
     {
       "attestation": {
         "hash": "abababababababababababababababababababababababababababababababab",
+        "key_epoch": 3,
         "network_id": "ed25519-net",
         "sequence": 7,
         "timestamp": 1700000000
@@ -11,11 +12,13 @@
       "name": "valid",
       "signatures": [
         {
-          "signature": "69d0812417ebbf12698f6cd2cedd54f6c97adf555072fdb7f2520fc0031ba0b5709c0a72c0a1e448e4aa31fa5f2d7dc39369e04408b316c5e80157052f659905",
+          "signature": "fdba7aa86fe23b53c6b01573ac354446b3ea789ec355884e184f41e8b8a71b8fc182907a3492fffbe0b3d32d85b59dff9700cb2cec1933892922a31ca2ade806",
+          "signed_at": 1700000007,
           "witness_id": "w1"
         },
         {
-          "signature": "c344597f84350740859c4532eaa9a6175d4a83a2451201150c97022b165d1c9cd67240ae80a85ffe9bb1c8511e13d58754a4c03880141b39136f7eb096c8850c",
+          "signature": "803a4a389b32a61a4918895d29f46c6f3f1ff7e1fc35dd68723fccecb2c29f7a0c98faeaebe0366116bd55fa9fd75535faac2b7625cbe7944268b596d8e8580e",
+          "signed_at": 1700000007,
           "witness_id": "w2"
         }
       ]
@@ -23,6 +26,7 @@
     {
       "attestation": {
         "hash": "abababababababababababababababababababababababababababababababab",
+        "key_epoch": 3,
         "network_id": "ed25519-net",
         "sequence": 7,
         "timestamp": 1700000000
@@ -31,7 +35,8 @@
       "name": "below_threshold",
       "signatures": [
         {
-          "signature": "69d0812417ebbf12698f6cd2cedd54f6c97adf555072fdb7f2520fc0031ba0b5709c0a72c0a1e448e4aa31fa5f2d7dc39369e04408b316c5e80157052f659905",
+          "signature": "fdba7aa86fe23b53c6b01573ac354446b3ea789ec355884e184f41e8b8a71b8fc182907a3492fffbe0b3d32d85b59dff9700cb2cec1933892922a31ca2ade806",
+          "signed_at": 1700000007,
           "witness_id": "w1"
         }
       ]
@@ -39,6 +44,7 @@
     {
       "attestation": {
         "hash": "abababababababababababababababababababababababababababababababab",
+        "key_epoch": 3,
         "network_id": "ed25519-net",
         "sequence": 7,
         "timestamp": 1700000000
@@ -47,11 +53,13 @@
       "name": "duplicate_signer",
       "signatures": [
         {
-          "signature": "69d0812417ebbf12698f6cd2cedd54f6c97adf555072fdb7f2520fc0031ba0b5709c0a72c0a1e448e4aa31fa5f2d7dc39369e04408b316c5e80157052f659905",
+          "signature": "fdba7aa86fe23b53c6b01573ac354446b3ea789ec355884e184f41e8b8a71b8fc182907a3492fffbe0b3d32d85b59dff9700cb2cec1933892922a31ca2ade806",
+          "signed_at": 1700000007,
           "witness_id": "w1"
         },
         {
-          "signature": "69d0812417ebbf12698f6cd2cedd54f6c97adf555072fdb7f2520fc0031ba0b5709c0a72c0a1e448e4aa31fa5f2d7dc39369e04408b316c5e80157052f659905",
+          "signature": "fdba7aa86fe23b53c6b01573ac354446b3ea789ec355884e184f41e8b8a71b8fc182907a3492fffbe0b3d32d85b59dff9700cb2cec1933892922a31ca2ade806",
+          "signed_at": 1700000007,
           "witness_id": "w1"
         }
       ]
@@ -59,6 +67,7 @@
     {
       "attestation": {
         "hash": "abababababababababababababababababababababababababababababababab",
+        "key_epoch": 3,
         "network_id": "ed25519-net",
         "sequence": 7,
         "timestamp": 1700000000
@@ -67,11 +76,13 @@
       "name": "unknown_witness",
       "signatures": [
         {
-          "signature": "69d0812417ebbf12698f6cd2cedd54f6c97adf555072fdb7f2520fc0031ba0b5709c0a72c0a1e448e4aa31fa5f2d7dc39369e04408b316c5e80157052f659905",
+          "signature": "fdba7aa86fe23b53c6b01573ac354446b3ea789ec355884e184f41e8b8a71b8fc182907a3492fffbe0b3d32d85b59dff9700cb2cec1933892922a31ca2ade806",
+          "signed_at": 1700000007,
           "witness_id": "w1"
         },
         {
-          "signature": "97de6ef1f1b65aaf1a0827bf431b0e4ca52e9aacd0539b73db0f57e408c50ca849a65c2a3835d3b7cefee3dfe59f83b85c33f61788e37e9a2682dcaca9247207",
+          "signature": "30b6a2f618db53531cc334305446969849783c7ae020f0192cfac65b8851e0dadf6fef16b3cd1c657af7f4c6ff70df9ae15f4e1454bbeee008f6b191cf98fb0e",
+          "signed_at": 1700000007,
           "witness_id": "ghost"
         }
       ]
@@ -79,6 +90,7 @@
     {
       "attestation": {
         "hash": "abababababababababababababababababababababababababababababababab",
+        "key_epoch": 3,
         "network_id": "ed25519-net",
         "sequence": 7,
         "timestamp": 1700000000
@@ -87,11 +99,13 @@
       "name": "wrong_key",
       "signatures": [
         {
-          "signature": "f7c69dbd5b877559cfbbcb46d6dd14c9c1df6a18bf6082b28271239bf853f39825bbcd995b6cc9eb69ffed45fe17f2b2be296f809f9be6625fcb5d41260bb407",
+          "signature": "f21a0b86486f9c67e1446013ff0264366fba5222a34fc6168b33156a3bdad5839929b6838d4b88088a1f55fe3dad073aeb6c4d1b11618760698a53210902030e",
+          "signed_at": 1700000007,
           "witness_id": "w1"
         },
         {
-          "signature": "c344597f84350740859c4532eaa9a6175d4a83a2451201150c97022b165d1c9cd67240ae80a85ffe9bb1c8511e13d58754a4c03880141b39136f7eb096c8850c",
+          "signature": "803a4a389b32a61a4918895d29f46c6f3f1ff7e1fc35dd68723fccecb2c29f7a0c98faeaebe0366116bd55fa9fd75535faac2b7625cbe7944268b596d8e8580e",
+          "signed_at": 1700000007,
           "witness_id": "w2"
         }
       ]
@@ -99,6 +113,7 @@
     {
       "attestation": {
         "hash": "abababababababababababababababababababababababababababababababab",
+        "key_epoch": 3,
         "network_id": "ed25519-net",
         "sequence": 999,
         "timestamp": 1700000000
@@ -107,31 +122,80 @@
       "name": "tampered_message",
       "signatures": [
         {
-          "signature": "69d0812417ebbf12698f6cd2cedd54f6c97adf555072fdb7f2520fc0031ba0b5709c0a72c0a1e448e4aa31fa5f2d7dc39369e04408b316c5e80157052f659905",
+          "signature": "fdba7aa86fe23b53c6b01573ac354446b3ea789ec355884e184f41e8b8a71b8fc182907a3492fffbe0b3d32d85b59dff9700cb2cec1933892922a31ca2ade806",
+          "signed_at": 1700000007,
           "witness_id": "w1"
         },
         {
-          "signature": "c344597f84350740859c4532eaa9a6175d4a83a2451201150c97022b165d1c9cd67240ae80a85ffe9bb1c8511e13d58754a4c03880141b39136f7eb096c8850c",
+          "signature": "803a4a389b32a61a4918895d29f46c6f3f1ff7e1fc35dd68723fccecb2c29f7a0c98faeaebe0366116bd55fa9fd75535faac2b7625cbe7944268b596d8e8580e",
+          "signed_at": 1700000007,
+          "witness_id": "w2"
+        }
+      ]
+    },
+    {
+      "attestation": {
+        "hash": "abababababababababababababababababababababababababababababababab",
+        "key_epoch": 3,
+        "network_id": "ed25519-net",
+        "sequence": 7,
+        "timestamp": 1700000000
+      },
+      "expect": "reject",
+      "name": "tampered_signed_at",
+      "signatures": [
+        {
+          "signature": "fdba7aa86fe23b53c6b01573ac354446b3ea789ec355884e184f41e8b8a71b8fc182907a3492fffbe0b3d32d85b59dff9700cb2cec1933892922a31ca2ade806",
+          "signed_at": 1700000007,
+          "witness_id": "w1"
+        },
+        {
+          "signature": "803a4a389b32a61a4918895d29f46c6f3f1ff7e1fc35dd68723fccecb2c29f7a0c98faeaebe0366116bd55fa9fd75535faac2b7625cbe7944268b596d8e8580e",
+          "signed_at": 1700000008,
+          "witness_id": "w2"
+        }
+      ]
+    },
+    {
+      "attestation": {
+        "hash": "abababababababababababababababababababababababababababababababab",
+        "key_epoch": 3,
+        "network_id": "ed25519-net",
+        "sequence": 7,
+        "timestamp": 1700000000
+      },
+      "expect": "reject",
+      "name": "outside_skew",
+      "signatures": [
+        {
+          "signature": "fdba7aa86fe23b53c6b01573ac354446b3ea789ec355884e184f41e8b8a71b8fc182907a3492fffbe0b3d32d85b59dff9700cb2cec1933892922a31ca2ade806",
+          "signed_at": 1700000007,
+          "witness_id": "w1"
+        },
+        {
+          "signature": "2f6f00ad01589019434b067c97df15fa2856084ee4021a81d4edd29ab014fcaf8af1e08b7e0401ed36842b4247fad18667937820dd49a69b3640ab816024630b",
+          "signed_at": 1700000301,
           "witness_id": "w2"
         }
       ]
     }
   ],
+  "key_epoch": 3,
   "threshold": 2,
-  "version": 3,
+  "time_policy": {
+    "max_skew_secs": 300
+  },
+  "version": 4,
   "witnesses": [
     {
-      "endpoint": "http://localhost",
       "id": "w1",
       "pubkey": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
     },
     {
-      "endpoint": "http://localhost",
       "id": "w2",
       "pubkey": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"
     },
     {
-      "endpoint": "http://localhost",
       "id": "w3",
       "pubkey": "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1"
     }

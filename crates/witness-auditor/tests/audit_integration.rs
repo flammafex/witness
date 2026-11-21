@@ -1,14 +1,16 @@
 use axum::{extract::State, routing::get, Json, Router};
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::SigningKey;
 use rand::rngs::OsRng;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use witness_core::log::LogConsistencyProof;
 use witness_core::{
+    key_set_digest,
     merkle::{consistency_path, merkle_tree_hash},
-    AttestationSignatures, NetworkConfig, NetworkVerificationConfig, SignatureScheme,
-    SignedAttestation, SignedTreeHead, TreeHead, WitnessInfo, WitnessSignature,
+    sign_checkpoint, sign_key_transition, KeyHistory, KeySet, KeyTransition, KeyTransitionBody,
+    NetworkConfig, NetworkVerificationConfig, SignatureScheme, SignedTreeHead, TransitionReason,
+    TreeHead, WitnessInfo, WitnessSignature,
 };
 
 use witness_auditor::audit::{Auditor, TickResult};
@@ -19,6 +21,7 @@ fn test_network() -> (NetworkConfig, SigningKey) {
     let pubkey = hex::encode(signing_key.verifying_key().as_bytes());
     let cfg = NetworkConfig {
         id: "test-net".to_string(),
+        key_epoch: 1,
         witnesses: vec![WitnessInfo {
             id: "w1".to_string(),
             pubkey,
@@ -27,9 +30,7 @@ fn test_network() -> (NetworkConfig, SigningKey) {
         }],
         threshold: 1,
         signature_scheme: SignatureScheme::Ed25519,
-        federation: Default::default(),
-        external_anchors: Default::default(),
-        federation_peers: vec![],
+        time_policy: Default::default(),
     };
     (cfg, signing_key)
 }
@@ -41,6 +42,7 @@ fn pinned_config(network: &NetworkConfig) -> NetworkVerificationConfig {
 fn make_head(network: &NetworkConfig, leaves: &[[u8; 32]], timestamp: u64) -> TreeHead {
     TreeHead {
         network_id: network.id.clone(),
+        key_epoch: network.key_epoch,
         tree_size: leaves.len() as u64,
         timestamp,
         root_hash: merkle_tree_hash(leaves),
@@ -48,20 +50,13 @@ fn make_head(network: &NetworkConfig, leaves: &[[u8; 32]], timestamp: u64) -> Tr
 }
 
 fn sign_sth(network: &NetworkConfig, key: &SigningKey, head: TreeHead) -> SignedTreeHead {
-    let attestation = head.to_attestation();
-    let signature = key.sign(&attestation.to_bytes()).to_bytes().to_vec();
-    let signed_attestation = SignedAttestation {
-        attestation,
-        signatures: AttestationSignatures {
-            signatures: vec![WitnessSignature {
-                witness_id: network.witnesses[0].id.clone(),
-                signature,
-            }],
-        },
-    };
     SignedTreeHead {
+        signatures: vec![WitnessSignature {
+            witness_id: network.witnesses[0].id.clone(),
+            signed_at: head.timestamp,
+            signature: sign_checkpoint(&head, head.timestamp, key),
+        }],
         tree_head: head,
-        signed_attestation,
     }
 }
 
@@ -73,8 +68,14 @@ struct ServerState {
 }
 
 async fn start_server(state: ServerState) -> String {
+    let history = KeyHistory::single(pinned_config(&state.network));
+    start_server_with_history(state, history).await
+}
+
+async fn start_server_with_history(state: ServerState, history: KeyHistory) -> String {
     let router = Router::new()
         .route("/v1/network", get(network_handler))
+        .route("/v1/key-history", get(move || async move { Json(history) }))
         .route("/v1/log/sth", get(sth_handler))
         .route("/v1/log/consistency", get(consistency_handler))
         .with_state(state);
@@ -152,7 +153,7 @@ async fn malicious_network_endpoint_cannot_change_pinned_verdict() {
         latest_sth: Arc::new(Mutex::new(sth)),
         consistency_proof: Arc::new(Mutex::new(None)),
     };
-    let url = start_server(state).await;
+    let url = start_server_with_history(state, KeyHistory::single(pinned_config(&network))).await;
     let auditor = Auditor::new(&url, in_mem_storage().await, pinned_config(&network));
 
     assert!(matches!(
@@ -244,6 +245,78 @@ async fn test_new_sth_verified() {
     assert!(
         matches!(result, TickResult::NewSth(ref s) if s.tree_head.tree_size == 7),
         "expected NewSth with tree_size 7"
+    );
+}
+
+#[tokio::test]
+async fn rotation_authenticates_both_checkpoint_epochs_and_flags_bad_signature() {
+    let (old, old_key) = test_network();
+    let (mut new, new_key) = test_network();
+    new.key_epoch = 2;
+    let genesis = pinned_config(&old);
+    let current = pinned_config(&new);
+    let body = KeyTransitionBody {
+        network_id: old.id.clone(),
+        from_epoch: old.key_epoch,
+        from_key_set_digest: key_set_digest(&genesis).unwrap(),
+        to: KeySet {
+            key_epoch: current.key_epoch,
+            witnesses: current.witnesses,
+            threshold: 1,
+        },
+        effective_at: 1500,
+        reason: TransitionReason::Routine,
+        final_checkpoint: None,
+    };
+    let sign_transition = |key| WitnessSignature {
+        witness_id: "w1".into(),
+        signed_at: 1500,
+        signature: sign_key_transition(&body, 1500, key).unwrap(),
+    };
+    let history = KeyHistory {
+        genesis: genesis.clone(),
+        transitions: vec![KeyTransition {
+            old_signatures: vec![sign_transition(&old_key)],
+            new_signatures: vec![sign_transition(&new_key)],
+            body,
+        }],
+    };
+    let leaves = [[1; 32], [2; 32]];
+    let old_sth = sign_sth(&old, &old_key, make_head(&old, &leaves[..1], 1000));
+    let new_sth = sign_sth(&new, &new_key, make_head(&new, &leaves, 2000));
+    let state = ServerState {
+        network: new,
+        latest_sth: Arc::new(Mutex::new(old_sth.clone())),
+        consistency_proof: Arc::new(Mutex::new(Some(LogConsistencyProof {
+            old_sth,
+            new_sth: new_sth.clone(),
+            hashes: consistency_path(1, &leaves).unwrap(),
+        }))),
+    };
+    let url = start_server_with_history(state.clone(), history).await;
+    let storage = in_mem_storage().await;
+    let auditor = Auditor::new(&url, storage.clone(), genesis);
+    assert!(matches!(
+        auditor.tick().await.unwrap(),
+        TickResult::NewSth(_)
+    ));
+    *state.latest_sth.lock().await = new_sth.clone();
+    assert!(matches!(
+        auditor.tick().await.unwrap(),
+        TickResult::NewSth(_)
+    ));
+    assert_eq!(
+        storage.latest_sth(&url).await.unwrap(),
+        Some(new_sth.clone())
+    );
+
+    let mut bad = new_sth;
+    bad.signatures[0].signature[0] ^= 1;
+    *state.latest_sth.lock().await = bad;
+    assert!(matches!(auditor.tick().await.unwrap(), TickResult::Failed));
+    assert_eq!(
+        storage.recent_failures(1).await.unwrap()[0].failure_type,
+        "sth_signature"
     );
 }
 
