@@ -1,39 +1,61 @@
 # OpenTimestamps
 
-OpenTimestamps is a hash-based timestamping system that aggregates commitments
-and anchors them to Bitcoin. A client can retain a proof that can later be
-resolved to a Bitcoin transaction and checked against the chain.
+OpenTimestamps (OTS) aggregates submitted hashes on calendar servers and
+commits the aggregate root to Bitcoin. A completed proof is a hash path from
+your digest to a Bitcoin block header.
 
-## What it does well
+## Status (checked 2026-11-21)
 
-- It offers a clear route from a document hash to evidence anchored in a public
-  blockchain.
-- It keeps document bytes out of the timestamp request.
-- It is a strong fit for users who want the long-term trust story to center on
-  a public chain rather than a particular timestamp operator.
+- Calendar server and client are open source and maintained on GitHub
+  ([server](https://github.com/opentimestamps/opentimestamps-server),
+  [client](https://github.com/opentimestamps/opentimestamps-client)).
+- A calendar returns a **pending** receipt immediately. It becomes a Bitcoin
+  proof only after the commitment is mined and the receipt is upgraded.
+- The client displays Bitcoin times rounded to the day because miners can set
+  block times inaccurately by hours or more
+  ([release notes](https://github.com/opentimestamps/opentimestamps-client/blob/master/release-notes.md)).
+  Consensus only requires a block time above the median of the previous 11
+  blocks and no more than two hours ahead of a node's clock
+  ([Bitcoin block headers](https://developer.bitcoin.org/reference/block_chain.html)).
 
-## Trust, privacy, and operational model
+## What it guarantees
 
-Long-term integrity depends on the Bitcoin chain and its consensus assumptions.
-Calendar services provide submission and aggregation, so availability and proof
-completion still involve service operations. Hash-only submission does not make
-predictable or public content secret, and network metadata remains outside the
-proof's privacy properties.
+- A completed proof can be checked with Bitcoin block headers alone, without
+  trusting the calendar.
+- The hash existed before the block was mined. The usable time bound is
+  coarse: hours, not seconds.
 
-The workflow generally separates quick submission from later blockchain
-anchoring. Confirmation time, chain availability, and any applicable fees are
-part of the operational model.
+## What it does not guarantee
 
-## Difference from Witness
+- A pending receipt is not yet evidence independent of the calendar.
+- No precise time, no statement about who submitted the hash, no ordering
+  finer than blocks.
 
-Witness returns a threshold-signed attestation from configured witness nodes and
-can later add RFC 9162 batch proofs, federation cross-anchors, and optional
-external anchors. Its fast result relies on enough independent witnesses not
-colluding; OpenTimestamps places its primary durability claim on Bitcoin. These
-are different trust choices, not a ranking of systems.
+## Compared with Witness v0.10
 
-## When to use it instead
+| | OpenTimestamps | Witness |
+| --- | --- | --- |
+| Trust | Bitcoin consensus (once complete) | Fewer than `m` of `N` chosen signers dishonest |
+| Time | Hours of slack | Seconds, if an honest signer's clock is right |
+| Latency to final evidence | Typically hours | Seconds (receipt); one batch period (log inclusion) |
+| Depends on operator keys | No (after completion) | Yes |
 
-Use OpenTimestamps when a public-chain-derived proof and reduced reliance on a
-timestamp federation matter more than immediate quorum evidence or operating a
-Witness network.
+## What Witness could borrow
+
+- **Narrow public anchoring**: periodically submit Witness checkpoint roots to
+  OTS calendars. Every receipt in the log then gains a second, operator-independent
+  existence bound (coarse) through its inclusion proof. v0.9 removed a broad
+  anchoring framework with four providers; a single OTS anchor of checkpoint
+  roots is a much smaller surface.
+- **Pending vs complete as explicit states**: if anchoring returns, keep the
+  pending/complete distinction visible in verification output.
+
+## When to use OpenTimestamps instead
+
+When evidence must not depend on any operator's keys and hours of time
+slack and delay are acceptable.
+
+## Sources
+
+- [OpenTimestamps server](https://github.com/opentimestamps/opentimestamps-server), [client](https://github.com/opentimestamps/opentimestamps-client), [client release notes](https://github.com/opentimestamps/opentimestamps-client/blob/master/release-notes.md)
+- [Bitcoin developer reference: block headers](https://developer.bitcoin.org/reference/block_chain.html)

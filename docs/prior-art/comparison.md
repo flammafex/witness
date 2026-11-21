@@ -1,61 +1,87 @@
-# Prior-art comparison
+# Comparison and candidate next steps
 
-This is a qualitative guide to choosing a starting point. It is not a benchmark,
-security audit, maturity ranking, or claim that any deployment has a particular
-availability or support level.
+Checked 2026-11-21. Witness column describes v0.10 (protocol v2).
 
-## What this comparison does well
+## Capability matrix
 
-It makes the primary design choice explicit: a timestamp token, a public-chain
-proof, a transparency log, an identity-backed software record, or a configured
-Witness quorum are related but not interchangeable outputs.
+| Capability | Witness v0.10 | RFC 3161 TSA | Qualified TSA (eIDAS) | OpenTimestamps | Rekor v2 | CT (static) | C2SP / Sigsum witnesses |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Primary output | Multi-signer receipt + log proof | Signed token (one TSA) | Signed token with legal presumption | Bitcoin-anchored proof | Log entry + inclusion proof | SCT + log proofs | Cosigned checkpoints |
+| Who must be trusted | Fewer than `m` of `N` operator-chosen signers dishonest | One TSA and its PKI | One supervised provider | Bitcoin consensus (after completion) | Log operator (+ separate TSA for time) | Log operators, monitors | Witness quorum chosen by client policy |
+| Time claim | Latest counted signer clock (no traceability) | TSA `genTime`, policy-defined accuracy | UTC-traceable, ≤1 s declared accuracy (EN 319 421) | Block time, hours of slack | None from log (separate TSA) | Log timestamps | Cosignature timestamps |
+| Standard format | No (own JSON) | Yes | Yes (EN 319 422 profile) | Own open format | Sigstore bundle | RFC 6962 / Static CT | C2SP signed-note |
+| Independent parties check the log | No (signers are operator-chosen; no gossip) | n/a | n/a | n/a | Witnessing not confirmed on public instance | Monitors; gossip never deployed | **Yes, by design** |
+| Split-view resistance | Needs `2m−N` signers to sign both | n/a | n/a | Chain consensus | Depends on witnessing | Weak without gossip/witnesses | Client quorum of witnesses |
+| Key rotation story | Signed transitions (old + new sets), compromise anchoring | Certificate revocation (CRL/OCSP) | Supervised revocation + trusted lists | n/a | TUF-distributed config | Log key in browser lists | Policy files |
+| Long-term renewal | No | Via ERS / re-timestamping | Via ERS / preservation services | Chain persists | No | No | No |
+| Post-quantum | No | Algorithm-dependent | Algorithm-dependent | No (Bitcoin ECDSA/Schnorr) | Planned (Sigstore PQC) | No | ML-DSA-44 recommended |
+| Self-hostable | Yes | Yes | Only as a supervised provider | Yes (calendar) | Yes | Yes | Yes |
+| Accountless | Yes | Usually | Usually contractual | Yes | No (OIDC for keyless signing) | n/a | n/a |
 
-## Trust, privacy, and operational model
+## Where Witness is genuinely different
 
-Compare the trust anchor before comparing features. A single authority, a public
-ledger, a log operator with monitors, and a threshold federation have different
-failure and recovery assumptions. Hash-only submission can limit content
-disclosure, but public or predictable hashes and request metadata still require
-careful review. Hosted and self-managed choices also move different key,
-availability, retention, and abuse-control responsibilities to the operator.
+- **Several signatures on one shared record**, with signer-attested times.
+  Backdating requires every counted signer to collude. RFC 3161 permits several
+  tokens from several TSAs, but each token carries its own time and you define
+  the acceptance rule yourself.
+- **Receipt signers are also stateful checkpoint signers.** That is the same
+  state machine as a C2SP witness, applied to the issuing set itself.
+- **Key transitions are part of the protocol**, including how to treat old
+  receipts after a compromise. Most timestamp systems leave this to PKI
+  revocation.
 
-## Difference from Witness
+## Where Witness is behind
 
-Witness is the row for a configured quorum that signs each attestation and can
-provide local, Merkle, federation, and external-anchor verification. The other
-rows are included because they may be a better fit for a particular trust,
-interoperability, or operational requirement—not because they are lesser
-versions of Witness.
+- **No outside check on the log.** C2SP/Sigsum witnesses, CT monitors and the
+  KEYTRANS architecture all say the same thing: a log's consistency with your
+  own past view is not enough; someone independent must compare views
+  ([KEYTRANS architecture §3.4](https://datatracker.ietf.org/doc/draft-ietf-keytrans-architecture/)).
+  Witness signers are chosen by the operator and never compare state.
+- **No interoperable format.** Neither RFC 3161 tokens nor C2SP checkpoints.
+- **No traceable time.** A receipt time is only as good as an honest signer's
+  clock. Qualified TSAs must keep UTC traceability, record loss of sync, and
+  stop issuing when out of bounds
+  ([ETSI EN 319 421 §7.7.2](https://www.etsi.org/deliver/etsi_en/319400_319499/319421/01.03.01_60/en_319421v010301p.pdf)).
+- **Log serving reads every leaf.** CT and Rekor moved to static tiles
+  (`tlog-tiles`, Static CT API) for this reason.
+- **No long-term evidence or post-quantum plan.** Ed25519 receipts have no
+  renewal path, unlike RFC 4998 evidence records.
 
-| Need | A relevant starting point | Why |
-| --- | --- | --- |
-| Standard signed timestamp token | [RFC 3161](rfc-3161.md) or a [trusted TSA](trusted-timestamping-authorities.md) | Interoperability and a conventional authority model |
-| Public-chain-derived hash proof | [OpenTimestamps](opentimestamps.md) or a direct [blockchain anchor](blockchains.md) | Chain-based durability and public verification |
-| Software provenance and identity | [Sigstore Rekor](sigstore-rekor.md) | Supply-chain transparency and identity-aware workflows |
-| Certificate issuance visibility | [Certificate Transparency](certificate-transparency.md) | Public logs and ecosystem monitoring for certificates |
-| Configured witness quorum with hash-only submission | Witness | Per-attestation threshold signatures and optional log/federation/anchor layers |
+## Candidate next steps
 
-## When to use an alternative instead
+The candidates are ranked by how much risk each removes for the effort.
+Effort is a rough size for this codebase.
 
-Use an alternative when its defining property is the requirement: RFC 3161 for
-standard TSA tokens, OpenTimestamps or a direct chain for public-chain evidence,
-Rekor for software provenance, or CT for certificate issuance transparency. Use
-Witness when its configured quorum and accountless hash workflow are the better
-match.
+| # | Step | Removes / adds | Borrowed from | Effort |
+| --- | --- | --- | --- | --- |
+| 1 | **Publish each signer's latest signed checkpoint** (unauthenticated read) and make the auditor fetch and compare them across signers | Detects split views produced by the `2m−N` overlap: honest signers on the two sides would show different roots at comparable sizes | C2SP tlog-witness "monitor retrieval" endpoint; KEYTRANS §3.4 | Small |
+| 2 | **Emit checkpoints as C2SP `tlog-checkpoint` signed notes** and accept cosignatures from external `tlog-witness` witnesses under a client k-of-n witness policy | Brings in independent parties without trusting the operator's choice of signers; interoperates with transparency-dev witness, litewitness, Witness Network (production list not yet available) | C2SP, Sigsum, Tessera witness policies | Medium |
+| 3 | **Freshness rule**: re-sign the current tree on a fixed interval even without growth; auditor and clients reject checkpoints older than a policy age | Detects a frozen log or withheld checkpoints | C2SP cosignature timestamps; witness monitor endpoint ("SHOULD NOT delay more than an hour") | Small |
+| 4 | **Tile-based log serving** (`tlog-tiles`) | Fixes the full-leaf scans; lets proofs be served from static storage/CDN | C2SP tlog-tiles, Static CT API, Rekor v2 | Medium |
+| 5 | **Signer clock evidence**: signers check their clocks against several Roughtime servers and record the result. Optionally, the receipt includes the signer's claimed accuracy (radius) | Turns "honest signer's clock" into a measured bound; detects a shared bad NTP source | Roughtime ([RFC 10049](https://www.rfc-editor.org/rfc/rfc10049.html), Experimental) | Medium |
+| 6 | **RFC 3161 output**: each signer, or the gateway as a TSA, issues RFC 3161 tokens alongside receipts | Standard tooling and counterparties that require TSA tokens. Does **not** by itself confer eIDAS qualified status | RFC 3161, RFC 5816 | Medium–large |
+| 7 | **Optional public anchoring of checkpoint roots** (for example OpenTimestamps) | Evidence that does not depend on any operator's keys, with coarse (hours) time. v0.9 removed a broad anchoring framework; this would be one narrow anchor | OpenTimestamps | Small–medium |
+| 8 | **Post-quantum and long-term renewal**: add ML-DSA signatures (as C2SP recommends for cosignatures) and an ERS-style renewal of old receipts or checkpoint roots | Survives Ed25519 weakening; matches long-retention needs | C2SP cosignature v1.1.0, RFC 4998, BSI TR-ESOR | Large |
 
-## Questions to ask
+Ordering rationale: 1 and 3 are cheap and close the most specific known gaps
+(split view and frozen log) using parts Witness already has. Step 2 is the
+step that changes the trust model: it adds parties the operator does not
+choose, and it reuses an ecosystem instead of inventing one. Step 4 is needed
+before any serious volume. Steps 5–8 depend on which customers and
+jurisdictions matter.
 
-1. Is the important trust anchor a single authority, a configured federation,
-   or a public blockchain?
-2. Is account or issuer identity part of the requirement, or should submission
-   remain accountless?
-3. Can the system expose the hash, certificate name, artifact metadata, or
-   transaction metadata without violating the intended privacy model?
-4. What latency, fees, confirmation, retention, and operational ownership are
-   acceptable?
-5. Does the verifier need a standard token, a Merkle proof, a chain transaction,
-   or a threshold-signed application attestation?
+## When to use something else instead
 
-Witness-specific limitations remain important: it is pre-1.0, unaudited, not
-Byzantine-fault-tolerant, and does not hide network metadata. See the
-[threat model](../threat-model.md) before selecting it.
+| If you need… | Use |
+| --- | --- |
+| A token any PDF/code-signing/PKI tool accepts | An [RFC 3161 TSA](rfc-3161.md) |
+| A legal presumption of time accuracy in the EU | A [qualified TSA](trusted-timestamping-authorities.md) |
+| Evidence independent of any operator, hours of slack acceptable | [OpenTimestamps](opentimestamps.md) |
+| Software supply-chain transparency | [Sigstore Rekor](sigstore-rekor.md) |
+| Certificate issuance monitoring | [Certificate Transparency](certificate-transparency.md) |
+| Witnessing for an existing log | [C2SP/Sigsum witnesses](transparency-witnesses.md) |
+| Keeping evidence verifiable for decades | [ERS / TR-ESOR](long-term-evidence.md) |
+| Several separately run signers on one shared receipt, self-hosted, no account | Witness |
+
+Witness remains pre-1.0, unaudited, and not Byzantine-fault-tolerant. See the
+[threat model](../threat-model.md).

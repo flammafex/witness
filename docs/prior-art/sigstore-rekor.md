@@ -1,40 +1,63 @@
 # Sigstore Rekor
 
-Rekor is a transparency log used in the Sigstore software-signing ecosystem.
-It records signed software supply-chain events in a publicly inspectable log;
-the surrounding Sigstore workflow commonly connects those events to issuer or
-workload identity.
+Rekor is the transparency log of the Sigstore software-signing ecosystem. It
+records signing events (artifact digests, signatures, certificates) so anyone
+can audit them.
 
-## What it does well
+## Status (checked 2026-11-21)
 
-- It is purpose-built for software artifacts, provenance, and supply-chain
-  inspection.
-- It provides an append-only log and inclusion-oriented evidence for consumers
-  of signing events.
-- Identity-aware workflows help verifiers ask who or what performed a signing
-  operation, rather than only when a hash was observed.
+- **Rekor v2** reached GA in October 2025
+  ([announcement](https://blog.sigstore.dev/rekor-v2-ga/)). It is a tile-based
+  log built on [Tessera](https://github.com/transparency-dev/tessera), with
+  rotating shard URLs that clients find through TUF signing configuration.
+  The public instance has a 99.5% availability SLO
+  ([rekor-tiles](https://github.com/sigstore/rekor-tiles)).
+- v2 no longer returns signed entry timestamps. Time comes from a **separate
+  RFC 3161 timestamp authority**
+  ([Sigstore timestamps](https://docs.sigstore.dev/cosign/verifying/timestamps/)).
+- **The public-good signing default remains Rekor v1 "for the foreseeable
+  future"**. The reasons given are breaking client changes and an upcoming
+  post-quantum transition. Rekor v2 runs in production and can be opted into
+  ([2026 update](https://blog.sigstore.dev/rekor-evolution/)).
+- Whether the public v2 instance currently collects witness cosignatures
+  **could not be verified**; the GA post said witnessing would be "implemented
+  soon".
 
-## Trust, privacy, and operational model
+## What it guarantees
 
-The relevant identity, issuer, log operator, and verification configuration are
-part of the trust model. Rekor log witnessing or checkpoint co-signing concerns
-log consistency; it is distinct from a quorum signature on every individual
-Witness attestation.
+- Append-only, auditable records of software signing events, with inclusion
+  proofs, tied to signer identity in Sigstore's keyless flow.
 
-Entries can expose artifact metadata, identities, and workflow identifiers even
-when artifact bytes are not uploaded. Operators or adopters must choose the
-appropriate hosted or self-managed services and protect the surrounding signing
-credentials and policy.
+## What it does not guarantee
 
-## Difference from Witness
+- The log itself is not a time authority (v2 delegates time to a TSA).
+- It does not say whether an artifact is safe or legitimate.
+- Entries can expose identities and artifact metadata.
 
-Witness accepts a SHA-256 hash without an account or wallet and obtains a
-configured witness threshold over the attestation. Rekor's center of gravity is
-software transparency and identity-backed signing evidence. Witness does not
-provide Rekor's software ecosystem, and Rekor is not a drop-in replacement for
-Witness's accountless per-attestation quorum model.
+## Compared with Witness v0.10
 
-## When to use it instead
+Rekor answers "who signed this software artifact, and is that recorded
+publicly". Witness answers "did a majority of these signers see this hash by
+this time". Rekor's design choice to **separate the log from the time
+authority** is worth noting. Witness puts both roles on the same signers, which
+is simpler but means the same keys vouch for time and history.
 
-Use Rekor when the primary requirement is software-supply-chain transparency,
-artifact provenance, and integration with identity-backed signing workflows.
+## What Witness could borrow
+
+- **Tiles** (via the C2SP `tlog-tiles` format) for scalable, cacheable log
+  serving.
+- **TUF-distributed configuration** as a model for distributing pinned key
+  files and key histories to clients.
+- **Treating the time source as a pluggable, separately verifiable
+  component** (for example RFC 3161 or Roughtime evidence attached to
+  receipts).
+
+## When to use Rekor instead
+
+For software supply-chain signing, provenance and identity-backed
+verification.
+
+## Sources
+
+- [Rekor v2 GA](https://blog.sigstore.dev/rekor-v2-ga/), [Rekor evolution (2026)](https://blog.sigstore.dev/rekor-evolution/), [rekor-tiles](https://github.com/sigstore/rekor-tiles)
+- [Sigstore timestamps](https://docs.sigstore.dev/cosign/verifying/timestamps/)

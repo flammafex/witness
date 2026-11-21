@@ -1,49 +1,56 @@
 # Prior art
 
-Witness sits among timestamp authorities, transparency logs, public blockchains,
-and software-supply-chain systems. These pages provide cautious orientation,
-not security rankings, endorsements, or a substitute for reviewing a specific
-deployment.
+These pages compare Witness with the systems it overlaps, so they can be used
+to decide **what Witness should do next**. Each page states what the system
+guarantees, what it does not, how it compares with Witness **v0.10 (protocol
+v2)**, and what Witness could borrow from it.
 
-## What this overview does well
+Facts about other systems were checked against their own specifications,
+repositories, or announcements on **2026-11-21** and are linked on each page.
+Projects change; recheck a source before relying on it.
 
-It separates systems that are often grouped together even though they solve
-different problems: timestamp-token interoperability, public-chain anchoring,
-certificate or software transparency, and configured witness quorums.
+## Witness v0.10 in one paragraph
 
-## Trust, privacy, and operational model
+A self-hosted gateway collects ordinary Ed25519 signatures from a **majority**
+of operator-configured signing servers over a receipt record (hash, gateway
+timestamp, sequence, network, key epoch). Each signer also signs **its own
+clock reading**, so a receipt shows the hash existed no later than the latest
+counted signer time, assuming one honest signer. Receipts go into a Merkle log
+(RFC 9162 hashing). Signers sign a new checkpoint only if it **extends the one
+they last signed**. Key changes are signed transitions that clients verify from
+a pinned key file. See [Protocol v2](../architecture/protocol-v2.md).
 
-The alternatives below range from single-operator services to public-ledger and
-multi-party models. Hash-only input can reduce content exposure, but it does not
-hide predictable values or network metadata. Every option still has operators,
-keys, availability assumptions, and policy decisions to review.
+What it does **not** have today:
 
-## Difference from Witness
+- independent parties outside the signer set checking checkpoints;
+- a standard token format (RFC 3161) or regulatory status (eIDAS qualified);
+- a traceable time source;
+- long-term evidence renewal;
+- post-quantum signatures;
+- a log design that scales to large sizes.
 
-Witness combines accountless hash submission, configured per-attestation witness
-thresholds, local verification, and optional log or external-anchor layers. The
-systems below generally emphasize one part of that space instead. The
-individual pages describe the distinction without treating it as a competition.
+With threshold `m` of `N`, a split view needs only `2m − N` signers to sign
+both histories: **one signer for 2 of 3**.
 
-## When to use another system instead
+## How to read these pages
 
-Use the alternative whose trust anchor, interoperability requirements, privacy
-model, latency, and operating responsibilities match the application. The
-[comparison](comparison.md) page provides questions rather than a universal
-recommendation.
+- **[Comparison and candidate next steps](comparison.md)**: start here. A
+  capability matrix and a ranked list of what Witness could adopt, with the
+  evidence behind each item.
+- Time and timestamp evidence:
+    - [RFC 3161 timestamp authorities](rfc-3161.md)
+    - [Qualified and regulated timestamping (eIDAS, ETSI)](trusted-timestamping-authorities.md)
+    - [Roughtime](roughtime.md)
+    - [OpenTimestamps](opentimestamps.md)
+    - [Public blockchains](blockchains.md)
+    - [Multi-party timestamping](multi-party-timestamping.md)
+    - [Long-term evidence (ERS, TR-ESOR)](long-term-evidence.md)
+- Logs and split-view defence:
+    - [Certificate Transparency](certificate-transparency.md)
+    - [Sigstore Rekor](sigstore-rekor.md)
+    - [Transparency-log witnesses (C2SP, Sigsum, Witness Network)](transparency-witnesses.md)
+    - [Key transparency](key-transparency.md)
+    - [Enterprise audit logs](audit-logs.md)
 
-## Systems and categories
-
-- [RFC 3161](rfc-3161.md): an interoperable signed timestamp-token standard.
-- [OpenTimestamps](opentimestamps.md): hash proofs anchored to Bitcoin.
-- [Sigstore Rekor](sigstore-rekor.md): identity-oriented software transparency
-  logging.
-- [Certificate Transparency](certificate-transparency.md): public append-only
-  logs for certificate issuance and consistency monitoring.
-- [Blockchains](blockchains.md): a general category of public-ledger anchors.
-- [Trusted timestamping authorities](trusted-timestamping-authorities.md): the
-  traditional single-authority operational model.
-
-The [comparison](comparison.md) page summarizes the distinctions. Projects,
-protocols, and deployments change; verify current behavior, maintenance,
-licensing, and operational requirements before choosing one.
+Nothing here is a security ranking or endorsement. The comparisons only
+describe the differences between systems.

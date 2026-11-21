@@ -1,40 +1,55 @@
 # Public blockchains as timestamp anchors
 
-Public blockchains can anchor a commitment in a replicated ledger with a
-consensus process independent of a timestamping service. This page describes a
-category rather than a single chain or product.
+Writing a hash or Merkle root into a public chain gives a commitment ordered by
+that chain's consensus, independent of any timestamping service. This page
+covers the category; [OpenTimestamps](opentimestamps.md) is the most widely
+used Bitcoin-based design.
 
-## What they do well
+## Status (checked 2026-11-21)
 
-- They provide widely verifiable public ordering and durable ledger evidence
-  under the chosen chain's consensus assumptions.
-- A commitment can be anchored without publishing the underlying content.
-- They can serve as an independent durability layer for another timestamping or
-  transparency system.
+- **Bitcoin**: block times can be off by hours
+  ([block headers](https://developer.bitcoin.org/reference/block_chain.html)).
+- **Ethereum** (proof of stake): 12-second slots, which can be missed. Slots
+  give ordered protocol time, not a calibrated UTC statement
+  ([ethereum.org](https://ethereum.org/developers/docs/consensus-mechanisms/pos/block-proposal/)).
+- **Chainpoint** (Merkle aggregation + Bitcoin) remains available as protocol
+  and tooling ([repository](https://github.com/chainpoint/chainpoint-start)).
+  Current public-network availability **could not be verified**.
 
-## Trust, privacy, and operational model
+## What they guarantee
 
-Trust depends on the chain's consensus, validator or miner set, finality model,
-client software, and continued availability. Public ledgers normally expose the
-commitment and transaction metadata; a hash is still guessable for predictable
-content. Operators must manage keys, fees, transaction submission, confirmation
-tracking, and chain-specific outages or reorganizations.
+- Public ordering and durability under the chain's consensus assumptions.
+- A commitment can be anchored without revealing content.
 
-The chain does not automatically validate the meaning of an application
-commitment. A separate protocol must define what was hashed, who submitted it,
-and how clients verify the resulting evidence.
+## What they do not guarantee
 
-## Difference from Witness
+- Precise time. Bitcoin gives hours of slack; Ethereum gives slot-level
+  ordering.
+- Meaning. The chain does not know what was hashed or why; a separate protocol
+  must define that.
+- Privacy of the hash itself. Predictable content can be guessed, and
+  transaction metadata is public.
+- Operations are on you: keys, fees, confirmations, reorganizations.
 
-Witness uses threshold signatures for a fast attestation and can optionally
-anchor batch Merkle roots to external systems, including blockchain providers.
-A chain anchor and a Witness quorum answer different questions: one relies on a
-public ledger's consensus, while the other relies on configured independent
-witnesses. Witness does not turn an external blockchain into a Byzantine-proof
-or globally ordered Witness federation.
+## Compared with Witness v0.10
 
-## When to use it instead
+Witness removed its Ethereum and other anchor providers in v0.9 because they
+added keys, fees, provider credentials and outbound-HTTP risk for a weaker
+guarantee than the receipt itself. A chain anchor answers a different question
+("was this committed to a public ledger by time X") than a Witness receipt
+("did a majority of these signers see it by time Y").
 
-Use a public blockchain directly when chain-level public ordering and its
-consensus assumptions are the primary requirement, and the transaction cost,
-latency, metadata exposure, and chain-specific operations are acceptable.
+## What Witness could borrow
+
+- If public anchoring returns, anchor **checkpoint roots, not individual
+  receipts**, and prefer an aggregator such as OpenTimestamps over running
+  wallets.
+
+## When to use a chain directly instead
+
+When chain-level public ordering is the requirement and the cost, latency,
+metadata exposure and operations are acceptable.
+
+## Sources
+
+- [Bitcoin block headers](https://developer.bitcoin.org/reference/block_chain.html), [Ethereum block proposal](https://ethereum.org/developers/docs/consensus-mechanisms/pos/block-proposal/), [Chainpoint](https://github.com/chainpoint/chainpoint-start)

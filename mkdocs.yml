@@ -91,13 +91,19 @@ nav:
       - Operational risks: security/operational-risks.md
   - Prior Art:
       - Overview: prior-art/index.md
+      - Comparison and next steps: prior-art/comparison.md
       - RFC 3161: prior-art/rfc-3161.md
+      - Qualified timestamping (eIDAS, ETSI): prior-art/trusted-timestamping-authorities.md
+      - Roughtime: prior-art/roughtime.md
       - OpenTimestamps: prior-art/opentimestamps.md
-      - Sigstore Rekor: prior-art/sigstore-rekor.md
+      - Public blockchains: prior-art/blockchains.md
+      - Multi-party timestamping: prior-art/multi-party-timestamping.md
+      - Long-term evidence: prior-art/long-term-evidence.md
       - Certificate Transparency: prior-art/certificate-transparency.md
-      - Blockchains: prior-art/blockchains.md
-      - Trusted timestamping authorities: prior-art/trusted-timestamping-authorities.md
-      - Comparison: prior-art/comparison.md
+      - Sigstore Rekor: prior-art/sigstore-rekor.md
+      - Transparency-log witnesses: prior-art/transparency-witnesses.md
+      - Key transparency: prior-art/key-transparency.md
+      - Enterprise audit logs: prior-art/audit-logs.md
   - API:
       - Overview: api/index.md
       - HTTP API: api/http-api.md
