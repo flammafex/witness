@@ -24,9 +24,11 @@ root mismatches.
 
 The gateway also issues a Signed Tree Head (STH) over the append-only log. An
 STH commits to the network ID, tree size, timestamp, and root hash. Its digest
-is wrapped in a synthetic attestation and threshold-signed by the same witness
-flow. Clients and the independent auditor can verify STH signatures and RFC
-9162 consistency proofs between old and new STHs. A valid consistency chain
+is wrapped in a synthetic attestation and co-signed by the same signer set and
+required signer count (see
+[Co-signatures and the required signer count](threshold-signatures.md)). Clients
+and the independent auditor can verify STH signatures and RFC 9162 consistency
+proofs between old and new STHs. A valid consistency chain
 shows that the old tree is a prefix of the new tree.
 
 ## Implemented behavior
@@ -34,8 +36,8 @@ shows that the old tree is a prefix of the new tree.
 The gateway exposes current or size-specific STHs, consistency proofs, log
 proofs, and attestation inclusion data. The batch proof endpoint includes the
 exact batch `tree_size` needed for position-aware verification. Batch closure
-and STH issuance are background operations; an attestation can be
-threshold-confirmed before it is batched.
+and STH issuance are background operations; an attestation can be confirmed
+before it is batched.
 
 ## Assumptions
 

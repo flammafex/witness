@@ -2,17 +2,17 @@ openapi: 3.1.0
 info:
   title: Witness Gateway API
   description: |-
-    Client-facing HTTP API for the Witness quorum timestamper.
+    Client-facing HTTP API for the Witness m-of-N co-signing gateway.
 
     All hashes and signatures are lowercase hex strings (no `0x` prefix). `AttestationSignatures` contains the ordinary Ed25519 signatures from each witness. See docs/sdk-enhancement-spec.md §3.4–3.5 for the normative encoding rules.
 
-    Operator-facing routes (`/v1/federation/anchor`, `/metrics`, `/admin/*`) are intentionally not documented here. The WebSocket event stream is documented in docs/asyncapi.yaml.
+    Operator-facing routes (`/metrics`, `/admin/*`) are intentionally not documented here. The WebSocket event stream is documented in docs/asyncapi.yaml.
   contact:
     name: The Carpocratian Church of Commonaltity and Equality, Inc.
   license:
     name: Apache-2.0
     identifier: Apache-2.0
-  version: 0.8.5
+  version: 0.8.6
 paths:
   /health:
     get:

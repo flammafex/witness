@@ -1,8 +1,8 @@
 use axum::{
     extract::{connect_info::ConnectInfo, DefaultBodyLimit, Request, State},
     http::{
-        header::{AUTHORIZATION, WWW_AUTHENTICATE},
-        HeaderValue, StatusCode,
+        header::{AUTHORIZATION, RETRY_AFTER, WWW_AUTHENTICATE},
+        HeaderValue, Method, StatusCode,
     },
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -10,7 +10,10 @@ use axum::{
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine};
-use governor::{DefaultDirectRateLimiter, DefaultKeyedRateLimiter, Quota, RateLimiter};
+use governor::{
+    clock::{Clock, DefaultClock},
+    DefaultDirectRateLimiter, DefaultKeyedRateLimiter, Quota, RateLimiter,
+};
 use ipnet::IpNet;
 use metrics_exporter_prometheus::PrometheusHandle;
 use std::net::{IpAddr, SocketAddr};
@@ -25,7 +28,6 @@ use witness_core::{
 };
 
 use crate::admin::{admin_router, AdminState};
-use crate::epoch::epoch_secs;
 use crate::metrics;
 use crate::real_ip::real_ip;
 use crate::storage::Storage;
@@ -44,6 +46,71 @@ pub mod openapi;
 // Public types
 // ============================================================================
 
+/// Build the WebSocket/broadcast event for a **confirmed** attestation.
+///
+/// Only confirmed attestations (persisted, threshold-signed, servable via
+/// `GET /v1/attestations/{hash}`) are broadcast; job creation and reservation
+/// emit no event.
+pub(crate) fn confirmed_event(hash: [u8; 32], timestamp: u64) -> AttestationEvent {
+    AttestationEvent {
+        event_type: "attestation".to_string(),
+        hash: hex::encode(hash),
+        timestamp,
+    }
+}
+
+/// Per-client-IP limits for the unauthenticated `/v1` GET read surface.
+///
+/// Two classes are used because downstream products poll the attestation
+/// endpoint much more aggressively than they read proofs, config, or the log.
+/// A rate of `0` disables limiting for that class (the burst is then ignored).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadRateLimits {
+    /// Sustained requests/second per client IP for `GET /v1/attestations/{hash}`.
+    pub attestation_poll_rps: u32,
+    /// Burst capacity per client IP for `GET /v1/attestations/{hash}`.
+    pub attestation_poll_burst: u32,
+    /// Sustained requests/second per client IP for the remaining `/v1` GET routes.
+    pub read_rps: u32,
+    /// Burst capacity per client IP for the remaining `/v1` GET routes.
+    pub read_burst: u32,
+}
+
+impl Default for ReadRateLimits {
+    fn default() -> Self {
+        Self {
+            // Polling products (clout ~1/s, rendezvous ~2/s) must never trip
+            // these; the defaults leave an order of magnitude of headroom.
+            attestation_poll_rps: 20,
+            attestation_poll_burst: 40,
+            read_rps: 5,
+            read_burst: 10,
+        }
+    }
+}
+
+impl ReadRateLimits {
+    /// Reject configurations whose enabled rate has no burst capacity.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let classes = [
+            (
+                "attestation-poll",
+                self.attestation_poll_rps,
+                self.attestation_poll_burst,
+            ),
+            ("read", self.read_rps, self.read_burst),
+        ];
+        for (name, rps, burst) in classes {
+            if rps > 0 && burst == 0 {
+                anyhow::bail!(
+                    "{name} rate limit burst must be non-zero when its rate is enabled (0 = unlimited)"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 // ============================================================================
 // Focused state structs
 // ============================================================================
@@ -53,20 +120,9 @@ pub mod openapi;
 struct AttestationState {
     config: Arc<NetworkConfig>,
     storage: Arc<Storage>,
-    event_tx: broadcast::Sender<AttestationEvent>,
     rate_limiter: Arc<DefaultKeyedRateLimiter<IpAddr>>,
     global_rate_limiter: Arc<DefaultDirectRateLimiter>,
     trusted_proxies: Arc<Vec<IpNet>>,
-}
-
-/// State for /v1/federation/anchor POST — includes federation-specific rate limiter.
-#[derive(Clone)]
-struct FederationState {
-    config: Arc<NetworkConfig>,
-    storage: Arc<Storage>,
-    rate_limiter: Arc<DefaultKeyedRateLimiter<IpAddr>>,
-    trusted_proxies: Arc<Vec<IpNet>>,
-    auth_store: Arc<FederationAuthStore>,
 }
 
 /// State for /metrics GET — only needs the handle and optional auth token.
@@ -84,6 +140,48 @@ struct CoreState {
     storage: Arc<Storage>,
     event_tx: broadcast::Sender<AttestationEvent>,
     ws_auth_token: Option<Arc<str>>,
+}
+
+/// State for the `/v1` GET rate-limit middleware. A `None` limiter means that
+/// class is disabled (unlimited).
+#[derive(Clone)]
+struct ReadRateLimitState {
+    attestation_poll: Option<Arc<DefaultKeyedRateLimiter<IpAddr>>>,
+    other: Option<Arc<DefaultKeyedRateLimiter<IpAddr>>>,
+    trusted_proxies: Arc<Vec<IpNet>>,
+}
+
+impl ReadRateLimitState {
+    fn new(limits: ReadRateLimits, trusted_proxies: Arc<Vec<IpNet>>) -> Self {
+        Self {
+            attestation_poll: keyed_limiter(
+                limits.attestation_poll_rps,
+                limits.attestation_poll_burst,
+            ),
+            other: keyed_limiter(limits.read_rps, limits.read_burst),
+            trusted_proxies,
+        }
+    }
+
+    fn limiter_for(&self, path: &str) -> Option<&Arc<DefaultKeyedRateLimiter<IpAddr>>> {
+        if path.starts_with("/v1/attestations/") {
+            self.attestation_poll.as_ref()
+        } else {
+            self.other.as_ref()
+        }
+    }
+}
+
+/// Build a keyed token bucket, or `None` when the class is disabled.
+fn keyed_limiter(rps: u32, burst: u32) -> Option<Arc<DefaultKeyedRateLimiter<IpAddr>>> {
+    if rps == 0 {
+        return None;
+    }
+    // `Quota::with_period` divides time by the period; clamp to one nanosecond
+    // so absurd rates saturate instead of silently disabling the limiter.
+    let period = Duration::from_nanos((1_000_000_000u64 / u64::from(rps)).max(1));
+    let quota = Quota::with_period(period)?.allow_burst(NonZeroU32::new(burst)?);
+    Some(Arc::new(RateLimiter::keyed(quota)))
 }
 
 /// State threaded through the admin auth middleware.
@@ -106,6 +204,8 @@ pub struct GatewayServer {
     metrics_token: Option<Arc<str>>,
     trusted_proxies: Arc<Vec<IpNet>>,
     global_rate_limit_per_minute: u32,
+    event_sender: Option<broadcast::Sender<AttestationEvent>>,
+    read_rate_limits: ReadRateLimits,
 }
 
 impl GatewayServer {
@@ -142,11 +242,30 @@ impl GatewayServer {
             config,
             storage,
             metrics_handle,
-            ws_auth_token: ws_auth_token.map(Arc::<str>::from),
+            // An empty/whitespace token would authenticate anyone who sends an
+            // empty string; treat it as "not configured" so the WS stays off.
+            ws_auth_token: ws_auth_token
+                .filter(|token| !token.trim().is_empty())
+                .map(Arc::<str>::from),
             metrics_token: metrics_token.map(Arc::<str>::from),
             trusted_proxies: Arc::new(trusted_proxies),
             global_rate_limit_per_minute,
+            event_sender: None,
+            read_rate_limits: ReadRateLimits::default(),
         }
+    }
+
+    /// Share an external broadcast sender so background workers can emit
+    /// confirmed-attestation events to WebSocket subscribers.
+    pub fn with_event_sender(mut self, event_tx: broadcast::Sender<AttestationEvent>) -> Self {
+        self.event_sender = Some(event_tx);
+        self
+    }
+
+    /// Override the `/v1` GET read rate limits.
+    pub fn with_read_rate_limits(mut self, limits: ReadRateLimits) -> Self {
+        self.read_rate_limits = limits;
+        self
     }
 
     pub async fn run(
@@ -157,7 +276,10 @@ impl GatewayServer {
         admin_api_key: Option<String>,
         cancel: tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<()> {
-        let (event_tx, _) = broadcast::channel(256);
+        let event_tx = self
+            .event_sender
+            .clone()
+            .unwrap_or_else(|| broadcast::channel(256).0);
         let verification_config = Arc::new(self.config.verification_config()?);
         let core_state = CoreState {
             config: self.config.clone(),
@@ -170,7 +292,6 @@ impl GatewayServer {
         let attestation_state = AttestationState {
             config: self.config.clone(),
             storage: self.storage.clone(),
-            event_tx: event_tx.clone(),
             rate_limiter: Arc::new(RateLimiter::dashmap(Quota::per_minute(
                 NonZeroU32::new(30).unwrap(),
             ))),
@@ -180,46 +301,7 @@ impl GatewayServer {
             trusted_proxies: self.trusted_proxies.clone(),
         };
 
-        let auth_store = Arc::new(FederationAuthStore::new());
-        if let Some(token) = &self.config.federation.inbound_auth_token {
-            auth_store.seed_current("_default", token.clone());
-        }
-        if let Some(token) = &self.config.federation.previous_inbound_auth_token {
-            auth_store.seed_expired("_default", token.clone(), epoch_secs());
-        }
-
-        let federation_state = FederationState {
-            config: self.config.clone(),
-            storage: self.storage.clone(),
-            rate_limiter: Arc::new(RateLimiter::dashmap(Quota::per_minute(
-                NonZeroU32::new(10).unwrap(),
-            ))),
-            trusted_proxies: self.trusted_proxies.clone(),
-            auth_store: auth_store.clone(),
-        };
-
-        let cleanup_store = auth_store;
-        let cleanup_cancel = cancel.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(3600));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    _ = interval.tick() => {
-                        let now = epoch_secs();
-                        cleanup_store.cleanup_expired(now);
-                    }
-                    _ = cleanup_cancel.cancelled() => break,
-                }
-            }
-        });
-
-        for limiter in [
-            attestation_state.rate_limiter.clone(),
-            federation_state.rate_limiter.clone(),
-        ] {
-            spawn_limiter_housekeeping(limiter, cancel.clone());
-        }
+        spawn_limiter_housekeeping(attestation_state.rate_limiter.clone(), cancel.clone());
 
         let metrics_state = MetricsState {
             handle: self.metrics_handle,
@@ -228,16 +310,32 @@ impl GatewayServer {
 
         let trusted_proxies = self.trusted_proxies.clone();
 
-        let mut app = Router::new()
-            .route("/", get(self::routes::root_handler))
-            .route("/health", get(self::routes::health_handler))
+        let read_rate_limit_state =
+            ReadRateLimitState::new(self.read_rate_limits, self.trusted_proxies.clone());
+        if let Some(limiter) = read_rate_limit_state.attestation_poll.as_ref() {
+            spawn_limiter_housekeeping(limiter.clone(), cancel.clone());
+        }
+        if let Some(limiter) = read_rate_limit_state.other.as_ref() {
+            spawn_limiter_housekeeping(limiter.clone(), cancel.clone());
+        }
+        tracing::info!(
+            attestation_poll_rps = self.read_rate_limits.attestation_poll_rps,
+            attestation_poll_burst = self.read_rate_limits.attestation_poll_burst,
+            read_rps = self.read_rate_limits.read_rps,
+            read_burst = self.read_rate_limits.read_burst,
+            "Configured /v1 GET read rate limits (0 = unlimited)"
+        );
+
+        // Unauthenticated `/v1` GET read surface. POST routes, /health,
+        // /metrics, /admin, and the WebSocket upgrade are deliberately outside
+        // this router so they are never subject to the read buckets.
+        let read_routes = Router::new()
             .route("/v1/config", get(self::routes::config_handler))
             .route("/v1/network", get(self::routes::network_config_handler))
             .route(
                 "/v1/attestations/:hash",
                 get(self::routes::get_attestation_handler),
             )
-            .route("/v1/verify", post(self::routes::verify_handler))
             .route("/v1/anchors/:hash", get(self::routes::get_anchors_handler))
             .route("/v1/proof/:hash", get(self::routes::get_proof_handler))
             .route(
@@ -254,8 +352,19 @@ impl GatewayServer {
                 get(self::routes::get_consistency_handler),
             )
             .route("/v1/log/proof", get(self::routes::get_log_proof_handler))
+            .with_state(core_state.clone())
+            .layer(middleware::from_fn_with_state(
+                read_rate_limit_state,
+                read_rate_limit_middleware,
+            ));
+
+        let mut app = Router::new()
+            .route("/", get(self::routes::root_handler))
+            .route("/health", get(self::routes::health_handler))
+            .route("/v1/verify", post(self::routes::verify_handler))
             .route("/ws/events", get(self::ws::ws_events_handler))
             .with_state(core_state)
+            .merge(read_routes)
             .merge(
                 Router::new()
                     .route(
@@ -263,14 +372,6 @@ impl GatewayServer {
                         post(self::routes::create_attestation_handler),
                     )
                     .with_state(attestation_state),
-            )
-            .merge(
-                Router::new()
-                    .route(
-                        "/v1/federation/anchor",
-                        post(self::routes::federation_anchor_handler),
-                    )
-                    .with_state(federation_state),
             )
             .merge(
                 Router::new()
@@ -345,6 +446,58 @@ async fn admin_auth_middleware(
     }
 
     next.run(request).await
+}
+
+// ============================================================================
+// Read rate-limit middleware
+// ============================================================================
+
+/// Token-bucket limiter for the unauthenticated `/v1` GET read surface.
+///
+/// The client IP is derived with the same trusted-proxy rules used by the
+/// attestation admission limiter; no additional forwarding header is trusted.
+async fn read_rate_limit_middleware(
+    State(state): State<ReadRateLimitState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    request: Request,
+    next: Next,
+) -> Response {
+    // Only GET reads are metered. CORS preflight (and any future non-GET
+    // method on this router) passes through untouched.
+    if request.method() != Method::GET {
+        return next.run(request).await;
+    }
+
+    let Some(limiter) = state.limiter_for(request.uri().path()) else {
+        return next.run(request).await;
+    };
+
+    let client_ip = real_ip(request.headers(), addr, &state.trusted_proxies);
+
+    match limiter.check_key(&client_ip) {
+        Ok(()) => next.run(request).await,
+        Err(not_until) => {
+            let wait = not_until.wait_time_from(DefaultClock::default().now());
+            let retry_after = wait.as_secs().max(1);
+            tracing::warn!(
+                client_ip = %client_ip,
+                path = %request.uri().path(),
+                "Read rate limit exceeded"
+            );
+
+            let mut response = (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({ "error": "Too many requests" })),
+            )
+                .into_response();
+            response.headers_mut().insert(
+                RETRY_AFTER,
+                HeaderValue::from_str(&retry_after.to_string())
+                    .unwrap_or_else(|_| HeaderValue::from_static("1")),
+            );
+            response
+        }
+    }
 }
 
 fn spawn_limiter_housekeeping(
@@ -427,14 +580,17 @@ fn admin_unauthorized_response() -> Response {
     response
 }
 
-// Retained for Phase 3 batch/STH signing. Public attestation jobs do not use
-// this response-counting helper; their worker validates every signature.
+// Collect a quorum of verified, distinct responses for batch/STH signing.
 pub(crate) async fn collect_signatures_until_threshold(
     witnesses: &[WitnessInfo],
     attestation: &Attestation,
     client: &Arc<dyn WitnessClientTrait>,
     threshold: usize,
 ) -> Vec<SignResponse> {
+    if threshold == 0 {
+        return Vec::new();
+    }
+
     let mut set = tokio::task::JoinSet::new();
 
     for witness in witnesses {
@@ -442,25 +598,45 @@ pub(crate) async fn collect_signatures_until_threshold(
         let attestation = attestation.clone();
         let client = client.clone();
         set.spawn(async move {
-            match client.request_signature(&witness, &attestation).await {
-                Ok(response) => Some(response),
-                Err(error) => {
-                    tracing::warn!(witness = %witness.id, "Batch signature request failed: {error}");
-                    None
-                }
-            }
+            let response = client.request_signature(&witness, &attestation).await;
+            (witness, response)
         });
     }
 
     let mut responses = Vec::new();
+    let mut accepted_ids = std::collections::HashSet::new();
     while let Some(result) = set.join_next().await {
-        if let Ok(Some(response)) = result {
-            metrics::record_signatures(&response.witness_id);
-            responses.push(response);
-            if responses.len() >= threshold {
-                set.abort_all();
-                break;
+        let Ok((witness, response)) = result else {
+            continue;
+        };
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                tracing::warn!(witness = %witness.id, "Batch signature request failed: {error}");
+                continue;
             }
+        };
+
+        // The requested witness comes directly from the trusted config. An
+        // ID mismatch is rejected even if it names another configured witness.
+        if response.witness_id != witness.id || accepted_ids.contains(&response.witness_id) {
+            tracing::warn!(witness = %witness.id, "Rejected mismatched or duplicate batch signature response");
+            continue;
+        }
+        let verified = witness_core::decode_public_key(&witness.pubkey).and_then(|public_key| {
+            witness_core::verify_signature(attestation, &response.signature, &public_key)
+        });
+        if let Err(error) = verified {
+            tracing::warn!(witness = %witness.id, "Rejected invalid batch signature: {error}");
+            continue;
+        }
+
+        accepted_ids.insert(response.witness_id.clone());
+        metrics::record_signatures(&response.witness_id);
+        responses.push(response);
+        if responses.len() == threshold {
+            set.abort_all();
+            break;
         }
     }
     responses

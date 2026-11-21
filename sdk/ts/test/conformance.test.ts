@@ -14,7 +14,8 @@ import { fileURLToPath } from 'node:url';
 import { loadWitnessCore, type WitnessCoreModule } from '../src/wasm/loader';
 import { decodeAttestationSignatures, decodeHex } from '../src/decode';
 import { DecodeError } from '../src/errors';
-import type { MerkleProofResponse } from '../src/types.generated';
+import type { MerkleProofResponse, NetworkVerificationConfig, SignedAttestation } from '../src/types.generated';
+import { verifyForHash, WitnessVerifier } from '../src/verify/index';
 
 const vectorsDir = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'vectors');
 
@@ -81,6 +82,36 @@ describe('conformance: ed25519 (§4.1.2)', () => {
       else expectReject(result, case_.name);
     }
   });
+
+  it('verifies signatures only after binding the receipt to the expected hash', () => {
+    const v = loadVector('ed25519.json');
+    const config: NetworkVerificationConfig = {
+      id: 'ed25519-net',
+      witnesses: v.witnesses,
+      threshold: v.threshold,
+      signature_scheme: 'ed25519',
+    };
+    const valid = v.cases.find((entry: { name: string }) => entry.name === 'valid');
+    const signed: SignedAttestation = {
+      attestation: valid.attestation,
+      signatures: { signatures: valid.signatures },
+    };
+    const hash = signed.attestation.hash;
+    expect(verifyForHash(signed, decodeHex(hash), config)).toBe(v.threshold);
+    expect(new WitnessVerifier(config).verifyForHash(signed, hash.toUpperCase())).toBe(v.threshold);
+
+    const wrongHash = '00'.repeat(32);
+    const unsigned = { ...signed, signatures: { signatures: [] } };
+    expect(() => verifyForHash(signed, wrongHash, config)).toThrow(
+      expect.objectContaining({ reason: 'hash-mismatch' }),
+    );
+    expect(() => verifyForHash(unsigned, wrongHash, config)).toThrow(
+      expect.objectContaining({ reason: 'hash-mismatch' }),
+    );
+    expect(() => verifyForHash(unsigned, hash, config)).toThrow(
+      expect.objectContaining({ reason: 'sub-threshold' }),
+    );
+  });
 });
 
 describe('conformance: merkle (§4.1.4)', () => {
@@ -92,7 +123,7 @@ describe('conformance: merkle (§4.1.4)', () => {
       expect(rootResult, `root for size ${tree.size}`).toMatchObject({ ok: tree.root });
 
       for (const p of tree.inclusion ?? []) {
-        const res = core.verifyInclusion(
+        const res = core.verifyInclusionPathOnly(
           tree.leaves[p.leaf_index],
           p.leaf_index,
           tree.size,
@@ -122,7 +153,7 @@ describe('conformance: merkle (§4.1.4)', () => {
   it('rejects tampered/wrong-index/wrong-size/truncated proofs', () => {
     const v = loadVector('merkle.json');
     for (const r of v.rejected) {
-      const res = core.verifyInclusion(
+      const res = core.verifyInclusionPathOnly(
         r.leaf,
         r.leaf_index,
         r.tree_size,

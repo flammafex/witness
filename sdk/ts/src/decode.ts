@@ -34,6 +34,13 @@ function hexVal(c: number): number {
   return -1; // any non-hex char
 }
 
+/** Encode bytes as lowercase hex. */
+export function toHex(bytes: Uint8Array): string {
+  let out = '';
+  for (const b of bytes) out += b.toString(16).padStart(2, '0');
+  return out;
+}
+
 /** Decode mixed-case hex; rejects odd-length and non-hex characters. */
 export function decodeHex(s: string): Uint8Array {
   if (s.length % 2 !== 0) {

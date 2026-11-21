@@ -1,8 +1,10 @@
 use axum::{routing::get, routing::post, Json, Router};
+use futures_util::{SinkExt, StreamExt};
 use ipnet::IpNet;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 use witness_core::{
     encode_public_key, generate_keypair, sign_attestation, NetworkConfig, SignRequest,
@@ -10,7 +12,7 @@ use witness_core::{
 };
 use witness_gateway::node_client::NodeClient;
 use witness_gateway::reconciler::{AttestationWorker, Reconciler};
-use witness_gateway::server::GatewayServer;
+use witness_gateway::server::{GatewayServer, ReadRateLimits};
 use witness_gateway::storage::Storage;
 use witness_gateway::AttestationJobPolicy;
 
@@ -36,6 +38,15 @@ fn get_metrics_handle() -> metrics_exporter_prometheus::PrometheusHandle {
                 .expect("failed to install metrics recorder")
         })
         .clone()
+}
+
+fn unlimited_read_limits() -> ReadRateLimits {
+    ReadRateLimits {
+        attestation_poll_rps: 0,
+        attestation_poll_burst: 0,
+        read_rps: 0,
+        read_burst: 0,
+    }
 }
 
 struct TestApp {
@@ -64,6 +75,44 @@ impl TestApp {
         job_policy: Option<AttestationJobPolicy>,
         global_rate_limit_per_minute: u32,
         trusted_proxies: Vec<IpNet>,
+    ) -> Self {
+        Self::new_with_full_options(
+            start_worker,
+            valid_witness_signature,
+            job_policy,
+            global_rate_limit_per_minute,
+            trusted_proxies,
+            None,
+            unlimited_read_limits(),
+        )
+        .await
+    }
+
+    async fn new_with_ws_token(ws_auth_token: Option<String>) -> Self {
+        Self::new_with_full_options(
+            true,
+            true,
+            None,
+            600,
+            Vec::new(),
+            ws_auth_token,
+            unlimited_read_limits(),
+        )
+        .await
+    }
+
+    async fn new_with_read_limits(read_rate_limits: ReadRateLimits) -> Self {
+        Self::new_with_full_options(true, true, None, 600, Vec::new(), None, read_rate_limits).await
+    }
+
+    async fn new_with_full_options(
+        start_worker: bool,
+        valid_witness_signature: bool,
+        job_policy: Option<AttestationJobPolicy>,
+        global_rate_limit_per_minute: u32,
+        trusted_proxies: Vec<IpNet>,
+        ws_auth_token: Option<String>,
+        read_rate_limits: ReadRateLimits,
     ) -> Self {
         let (signing_key, verifying_key) = generate_keypair();
         let signing_key = Arc::new(signing_key);
@@ -136,15 +185,19 @@ impl TestApp {
         });
         storage.migrate().await.expect("failed to migrate storage");
 
+        let (event_tx, _) = tokio::sync::broadcast::channel(256);
+
         let server = GatewayServer::new_with_global_limit(
             network_config.clone(),
             storage.clone(),
             get_metrics_handle(),
-            None,
+            ws_auth_token,
             None,
             trusted_proxies,
             global_rate_limit_per_minute,
-        );
+        )
+        .with_event_sender(event_tx.clone())
+        .with_read_rate_limits(read_rate_limits);
 
         let cancel = CancellationToken::new();
         let cancel_clone = cancel.clone();
@@ -154,7 +207,8 @@ impl TestApp {
                 network_config,
                 storage.clone(),
                 Arc::new(NodeClient::new()),
-            );
+            )
+            .with_event_tx(event_tx.clone());
             tokio::spawn(Reconciler::new(worker, cancel.clone()).run());
         }
 
@@ -237,6 +291,13 @@ impl TestApp {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("attestation job did not confirm")
+    }
+
+    fn ws_url(&self) -> String {
+        format!(
+            "{}/ws/events",
+            self.gateway_url.replacen("http://", "ws://", 1)
+        )
     }
 }
 
@@ -447,6 +508,21 @@ async fn legacy_timestamp_routes_are_removed() {
 }
 
 #[tokio::test]
+async fn federation_anchor_route_is_removed() {
+    let app = TestApp::new().await;
+    assert_eq!(
+        app.client
+            .post(format!("{}/v1/federation/anchor", app.gateway_url))
+            .json(&serde_json::json!({ "batch": {} }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+}
+
+#[tokio::test]
 async fn pending_jobs_cannot_return_proofs_or_bundles() {
     let app = TestApp::new_with_worker(false).await;
     let hash = "a591a6d40bf420404a011733cfb7b190d62c65bf0bcda32b57b277d9ad9f146e";
@@ -634,4 +710,280 @@ async fn test_body_limit() {
         .unwrap();
 
     assert_eq!(response.status(), 413);
+}
+
+// ============================================================================
+// WebSocket event stream
+// ============================================================================
+
+type GatewaySocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn next_json(socket: &mut GatewaySocket) -> serde_json::Value {
+    let message = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .expect("timed out waiting for a websocket message")
+        .expect("websocket stream ended without a message")
+        .expect("websocket read error");
+    match message {
+        Message::Text(text) => serde_json::from_str(&text).expect("websocket frame must be JSON"),
+        other => panic!("expected a text frame, got {other:?}"),
+    }
+}
+
+/// Connect and complete the first-message `auth_required` handshake.
+async fn connect_authenticated(url: &str, token: &str) -> GatewaySocket {
+    let (mut socket, _) = tokio_tungstenite::connect_async(url)
+        .await
+        .expect("websocket handshake failed");
+    let challenge = next_json(&mut socket).await;
+    assert_eq!(challenge["type"], "auth_required");
+    socket
+        .send(Message::Text(
+            serde_json::json!({ "token": token }).to_string(),
+        ))
+        .await
+        .unwrap();
+    socket
+}
+
+#[tokio::test]
+async fn websocket_upgrade_is_rejected_without_configured_token() {
+    let app = TestApp::new_with_ws_token(None).await;
+
+    let error = tokio_tungstenite::connect_async(app.ws_url())
+        .await
+        .expect_err("accepting an upgrade without a configured token must be rejected");
+
+    match error {
+        tokio_tungstenite::tungstenite::Error::Http(response) => {
+            assert_eq!(
+                response.status(),
+                503,
+                "a disabled WebSocket endpoint must reject the upgrade with 503"
+            )
+        }
+        other => panic!("expected an HTTP rejection, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn websocket_rejects_wrong_token_with_close_code_4001() {
+    let app = TestApp::new_with_ws_token(Some("ws-secret".to_string())).await;
+
+    let (mut socket, _) = tokio_tungstenite::connect_async(app.ws_url())
+        .await
+        .expect("websocket handshake failed");
+    let challenge = next_json(&mut socket).await;
+    assert_eq!(challenge["type"], "auth_required");
+
+    socket
+        .send(Message::Text(
+            serde_json::json!({ "token": "wrong-token" }).to_string(),
+        ))
+        .await
+        .unwrap();
+
+    let close = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match socket.next().await {
+                Some(Ok(Message::Close(frame))) => break frame,
+                Some(Ok(_)) => continue,
+                Some(Err(_)) | None => break None,
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for the unauthorized close frame")
+    .expect("server must send a close frame after a bad token");
+
+    assert_eq!(
+        close.code,
+        tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Library(4001)
+    );
+}
+
+#[tokio::test]
+async fn websocket_receives_confirmed_attestation_event_after_authentication() {
+    let app = TestApp::new_with_ws_token(Some("ws-secret".to_string())).await;
+    let mut socket = connect_authenticated(&app.ws_url(), "ws-secret").await;
+
+    let hash = "c591a6d40bf420404a011733cfb7b190d62c65bf0bcda32b57b277d9ad9f146e";
+    assert_eq!(app.post_attestation(hash).await.status(), 202);
+
+    let event = next_json(&mut socket).await;
+    assert_eq!(event["type"], "attestation");
+    assert_eq!(event["hash"], hash);
+    assert!(event["timestamp"].as_u64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn websocket_does_not_broadcast_job_creation() {
+    // No worker: the job stays pending, so no confirmed event may ever fire.
+    let app = TestApp::new_with_full_options(
+        false,
+        true,
+        None,
+        600,
+        Vec::new(),
+        Some("ws-secret".to_string()),
+        unlimited_read_limits(),
+    )
+    .await;
+    let mut socket = connect_authenticated(&app.ws_url(), "ws-secret").await;
+
+    let hash = "d591a6d40bf420404a011733cfb7b190d62c65bf0bcda32b57b277d9ad9f146e";
+    assert_eq!(app.post_attestation(hash).await.status(), 202);
+
+    let result = tokio::time::timeout(Duration::from_millis(300), socket.next()).await;
+    assert!(
+        result.is_err(),
+        "a reserved-but-unconfirmed job must not be broadcast"
+    );
+}
+
+// ============================================================================
+// /v1 GET read rate limits
+// ============================================================================
+
+#[tokio::test]
+async fn read_rate_limit_returns_429_with_retry_after() {
+    let app = TestApp::new_with_read_limits(ReadRateLimits {
+        attestation_poll_rps: 0,
+        attestation_poll_burst: 0,
+        read_rps: 1,
+        read_burst: 1,
+    })
+    .await;
+
+    let first = app
+        .client
+        .get(format!("{}/v1/config", app.gateway_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+
+    let limited = app
+        .client
+        .get(format!("{}/v1/config", app.gateway_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(limited.status(), 429);
+    let retry_after = limited
+        .headers()
+        .get("retry-after")
+        .expect("429 must carry Retry-After")
+        .to_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!(retry_after >= 1);
+}
+
+#[tokio::test]
+async fn read_rate_limit_exempts_health_metrics_and_post_routes() {
+    let app = TestApp::new_with_read_limits(ReadRateLimits {
+        attestation_poll_rps: 0,
+        attestation_poll_burst: 0,
+        read_rps: 1,
+        read_burst: 1,
+    })
+    .await;
+
+    // Drain the single token available to /v1/config so the buckets are empty.
+    assert_eq!(
+        app.client
+            .get(format!("{}/v1/config", app.gateway_url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        app.client
+            .get(format!("{}/v1/config", app.gateway_url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        429
+    );
+
+    for _ in 0..5 {
+        assert_eq!(
+            app.client
+                .get(format!("{}/health", app.gateway_url))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200,
+            "/health must stay exempt"
+        );
+        assert_eq!(
+            app.client
+                .get(format!("{}/metrics", app.gateway_url))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200,
+            "/metrics must stay exempt"
+        );
+    }
+
+    assert_eq!(
+        app.post_attestation("a591a6d40bf420404a011733cfb7b190d62c65bf0bcda32b57b277d9ad9f146e")
+            .await
+            .status(),
+        202,
+        "POST routes are outside the read limiter"
+    );
+}
+
+#[tokio::test]
+async fn read_rate_limit_disabled_by_zero_is_unlimited() {
+    let app = TestApp::new_with_read_limits(unlimited_read_limits()).await;
+
+    for index in 0..20 {
+        assert_eq!(
+            app.client
+                .get(format!("{}/v1/config", app.gateway_url))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200,
+            "request {index} must not be limited when the class is disabled"
+        );
+    }
+}
+
+#[tokio::test]
+async fn attestation_poll_and_other_reads_use_separate_rate_limit_classes() {
+    let app = TestApp::new_with_read_limits(ReadRateLimits {
+        attestation_poll_rps: 1,
+        attestation_poll_burst: 1,
+        read_rps: 0,
+        read_burst: 0,
+    })
+    .await;
+
+    let hash = "b591a6d40bf420404a011733cfb7b190d62c65bf0bcda32b57b277d9ad9f146e";
+    assert_eq!(app.get_attestation(hash).await.status(), 404);
+    assert_eq!(app.get_attestation(hash).await.status(), 429);
+
+    assert_eq!(
+        app.client
+            .get(format!("{}/v1/config", app.gateway_url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200,
+        "other /v1 reads have their own (here disabled) bucket"
+    );
 }

@@ -9,7 +9,8 @@ import {
 } from '../src/errors';
 import { mockFetch, HASH_32, HASH_HEX } from './helpers';
 import type { AttestationJobResponse } from '../src/types.generated';
-import { U64_MAX } from '../src/json';
+import { ResponseMismatchError } from '../src/index';
+import { stringifyWitnessJson, U64_MAX } from '../src/json';
 
 const pendingJob = (over: Partial<AttestationJobResponse> = {}): AttestationJobResponse => ({
   attestation: {
@@ -23,16 +24,12 @@ const pendingJob = (over: Partial<AttestationJobResponse> = {}): AttestationJobR
   ...over,
 });
 
-const confirmedJob = (): AttestationJobResponse =>
+const confirmedJob = (attestation = pendingJob().attestation): AttestationJobResponse =>
   pendingJob({
+    attestation,
     status: 'confirmed',
     signed_attestation: {
-      attestation: {
-        hash: HASH_HEX,
-        timestamp: 1,
-        network_id: 'net',
-        sequence: 1,
-      },
+      attestation: { ...attestation },
       signatures: { signatures: [] },
     },
   });
@@ -82,6 +79,42 @@ describe('WitnessClient', () => {
     expect(job.status).toBe('confirmed');
   });
 
+  describe.each(['getAttestation', 'waitForConfirmation'] as const)('%s response binding', (method) => {
+    function clientFor(job: AttestationJobResponse): WitnessClient {
+      return new WitnessClient({
+        gatewayUrl: 'http://gw',
+        fetch: mockFetch({
+          [`/v1/attestations/${HASH_HEX}`]: () => new Response(stringifyWitnessJson(job)),
+        }),
+      });
+    }
+
+    it('accepts matching tuples with exact u64 values and equivalent hex casing', async () => {
+      const job = confirmedJob({ ...pendingJob().attestation, sequence: U64_MAX });
+      job.signed_attestation!.attestation.hash = HASH_HEX.toUpperCase();
+      await expect(clientFor(job)[method](HASH_32)).resolves.toEqual(
+        method === 'getAttestation' ? job : job.signed_attestation,
+      );
+    });
+
+    it('rejects an internally matching job and receipt for the wrong hash', async () => {
+      const job = confirmedJob({ ...pendingJob().attestation, hash: '00'.repeat(32) });
+      await expect(clientFor(job)[method](HASH_32)).rejects.toBeInstanceOf(ResponseMismatchError);
+    });
+
+    it.each([
+      ['hash', { hash: '00'.repeat(32) }],
+      ['timestamp', { timestamp: 2 }],
+      ['network', { network_id: 'other-net' }],
+      ['sequence', { sequence: 9_007_199_254_740_993n }],
+    ] as const)('rejects a signed attestation with a different %s', async (_field, changed) => {
+      const job = confirmedJob({ ...pendingJob().attestation, sequence: 9_007_199_254_740_992n });
+      const signed = job.signed_attestation!;
+      signed.attestation = { ...signed.attestation, ...changed };
+      await expect(clientFor(job)[method](HASH_32)).rejects.toBeInstanceOf(ResponseMismatchError);
+    });
+  });
+
   it('waitForConfirmation resolves on pending -> confirmed', async () => {
     let calls = 0;
     const fetchImpl = mockFetch({
@@ -94,6 +127,23 @@ describe('WitnessClient', () => {
     const signed = await client.waitForConfirmation(HASH_32, { intervalMs: 5, timeoutMs: 1000 });
     expect(signed.attestation.hash).toBe(HASH_HEX);
     expect(calls).toBe(2);
+  });
+
+  it('waitForConfirmation keeps polling the hash supplied at the start', async () => {
+    const hash = new Uint8Array(HASH_32);
+    let calls = 0;
+    const fetchImpl = mockFetch({
+      [`/v1/attestations/${HASH_HEX}`]: () => {
+        if (++calls === 1) {
+          hash.fill(0);
+          return Response.json(pendingJob());
+        }
+        return Response.json(confirmedJob());
+      },
+    });
+    const client = new WitnessClient({ gatewayUrl: 'http://gw', fetch: fetchImpl });
+    await expect(client.waitForConfirmation(hash, { intervalMs: 5, timeoutMs: 1000 }))
+      .resolves.toEqual(confirmedJob().signed_attestation);
   });
 
   it('waitForConfirmation throws JobFailedError on failed', async () => {

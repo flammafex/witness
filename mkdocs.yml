@@ -41,16 +41,17 @@ markdown_extensions:
 nav:
   - Home: index.md
   - Quick start: quick-start.md
+  - Migrating to v0.9: migration-0.9.md
   - Concepts:
       - Overview: concepts/index.md
       - Timestamping: concepts/timestamping.md
-      - Witnesses: concepts/witnesses.md
-      - Quorum: concepts/quorum.md
-      - Threshold signatures: concepts/threshold-signatures.md
+      - Signing servers: concepts/witnesses.md
+      - Required signer count: concepts/quorum.md
+      - Co-signatures: concepts/threshold-signatures.md
       - Merkle batches: concepts/merkle-batches.md
       - Proof bundles: concepts/proof-bundles.md
-      - External anchoring: concepts/external-anchoring.md
-      - Federation: concepts/federation.md
+      - External anchoring (historical): concepts/external-anchoring.md
+      - Federation (historical): concepts/federation.md
       - Light clients: concepts/light-clients.md
       - Privacy model: concepts/privacy-model.md
   - Architecture:
@@ -70,7 +71,7 @@ nav:
       - Verify a proof: verification/verify-a-proof.md
       - Offline verification: verification/offline-verification.md
       - Merkle proofs: verification/merkle-proofs.md
-      - Threshold signature verification: verification/threshold-signature-verification.md
+      - Receipt signature verification: verification/threshold-signature-verification.md
       - Anchored batch verification: verification/anchored-batch-verification.md
       - Failure cases: verification/failure-cases.md
   - Operators:
@@ -117,6 +118,5 @@ nav:
       - Research priority: guides/research-priority.md
       - Human rights records: guides/human-rights-records.md
       - Software distribution: guides/software-distribution.md
-  - Roadmap: roadmap.md
   - Contributing: contributing.md
   - License: license.md

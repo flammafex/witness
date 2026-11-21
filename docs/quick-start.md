@@ -67,18 +67,26 @@ also supported:
 ```bash
 target/release/witness attest --hash "$HASH" --save /tmp/attestation.json
 jq -r '.signed_attestation' /tmp/attestation.json > /tmp/attestation-signed.json
-target/release/witness verify /tmp/attestation-signed.json
-# Equivalently: target/release/witness verify /tmp/attestation.json
+curl -s http://localhost:8080/v1/network > /tmp/pinned-network.json   # save once, review
+target/release/witness verify /tmp/attestation-signed.json \
+  --network-config /tmp/pinned-network.json --hash "$HASH"
+# Equivalently, using the saved job snapshot:
+# target/release/witness verify /tmp/attestation.json --network-config /tmp/pinned-network.json --hash "$HASH"
 ```
 
-`verify` fetches the public verification configuration from the gateway and
-performs the signature check locally. A valid result prints `VALID`; an
+`verify` checks the signatures locally against the key file you pass with
+`--network-config` and rejects a receipt for any hash other than `--hash` (or
+the SHA-256 of `--data`). `--trust-gateway` instead fetches the gateway's
+current key list on each run. A valid result prints `VALID`; an
 invalid result prints `INVALID` and exits non-zero in text mode or reports
 `"valid": false` and exits non-zero in JSON mode. Nonconfirmed or malformed job
-snapshots are rejected. The fetched configuration is a trust-on-first-use
-choice; use the separate `verify-proof --online` command only when that explicit
-online proof/configuration choice is intended, or use `verify-proof` with local
-configuration files for offline verification.
+snapshots are rejected. To also require that the hash appears in a signed log
+checkpoint (available after the next batch period, default 60 s), run:
+
+```bash
+target/release/witness verify-proof --hash "$HASH" \
+  --network-config /tmp/pinned-network.json --require-log-inclusion
+```
 
 ## 5. Run the bundled demo
 

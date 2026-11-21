@@ -21,43 +21,41 @@ pins a caller-supplied `NetworkVerificationConfig` and delegates every cryptogra
 to a WASM-compiled `witness-core` module (`crates/witness-core-wasm`) — the
 single trust root (spec §4.3, Path A). No crypto is hand-ported to JS.
 
-Verification is pinned to a config you supply — the verifier never silently
-fetches one. The recommended pattern is to pin a `NetworkVerificationConfig` (prefer a
-`network.json`-derived config checked into your repo) and verify against it:
+The verifier never silently fetches a config. Obtain a secret-free
+`NetworkVerificationConfig` independently of the gateway you are querying, and
+ship or load it as trusted application data (not the server's private
+`network.json`). For example, in Node:
 
 ```ts
-import { WitnessClient } from '@witness/sdk';
+import { readFile } from 'node:fs/promises';
+import { WitnessClient, parseWitnessJson, type NetworkVerificationConfig } from '@witness/sdk';
 import { WitnessVerifier } from '@witness/sdk/verify';
 
 const client = new WitnessClient({ gatewayUrl: 'https://gateway.example.com' });
 
-// 1. Pin a config. Prefer a pinned network.json-derived config:
-//    const verifier = await WitnessVerifier.create(pinnedNetwork);
-//    Or fetch it once (TOFU convenience — fetches home + peer configs):
-const verifier = await WitnessVerifier.fetch(client);
+// 1. Load the pinned public config from a trusted local file.
+const pinnedNetwork = parseWitnessJson<NetworkVerificationConfig>(
+  await readFile(new URL('./trusted-network.json', import.meta.url), 'utf8'),
+);
+const verifier = await WitnessVerifier.create(pinnedNetwork);
 
 // 2. Submit a hash and wait for confirmation.
-const hash = new Uint8Array(32); // your SHA-256 content hash
+const content = new TextEncoder().encode('your content');
+const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', content));
 await client.createAttestation(hash);
 const signed = await client.waitForConfirmation(hash);
 
-// 3. Verify LOCALLY against the pinned config — never trust the gateway's
-//    verdict. Returns the number of valid signatures; throws
-//    VerificationError on failure.
-const count = verifier.verifyAttestation(signed);
-if (count < verifier.networkConfig().threshold) throw new Error('sub-threshold');
-
-// 4. Fetch a self-contained proof bundle and verify it offline.
-const bundle = await client.getBundle(hash);
-const result = verifier.verifyBundle(bundle); // level: None/Basic/MerkleConsistent/Federated
+// 3. Bind the receipt to your digest, then verify the signature threshold locally.
+const count = verifier.verifyForHash(signed, hash);
 ```
 
 `WitnessVerifier.create(network, peers?)` constructs a verifier from a pinned
 config (peers required for cross-anchor / Federated verification).
-`WitnessVerifier.fetch(client)` is the explicit TOFU convenience: it fetches
-the home network config (and each cross-anchor peer's config) from the gateway,
-then loads the WASM module. Both are async — they guarantee the WASM module is
-ready before you call the synchronous `verify*` methods.
+`WitnessVerifier.fetch(client)` is an explicit **trust-the-gateway** choice:
+it fetches the home config from `/v1/network` (and any peer configs), then
+loads the WASM module. The gateway supplies the keys you will trust, and the
+SDK does not persist this choice across calls. Both constructors are async so
+the WASM module is ready before you call the synchronous `verify*` methods.
 
 `publicConfig()` (`/v1/config`) is **informational only** (witness count,
 scheme, threshold) and is **not** a trust anchor — it is insufficient for
@@ -69,9 +67,9 @@ verification.
 `NetworkVerificationConfig`. The response contains the network ID, signature
 scheme, threshold, witness IDs/public keys, and public federation peer
 discovery; it does not expose witness endpoints, bearer tokens, or federation
-authentication tokens. Pin this config (or a reviewed `network.json`-derived
-snapshot) before verification. Fetching it from the gateway being verified is
-an explicit TOFU convenience, not an independent trust anchor.
+authentication tokens. Fetching it from the gateway being verified explicitly
+trusts the gateway to supply the right keys; it is not an independent trust
+anchor.
 
 Federation adds independent cross-anchors: a proof can reach `Federated` only
 when the bundle has valid peer signatures and the verifier has the corresponding
@@ -90,13 +88,17 @@ not client endpoint choice.
 |---|---|
 | Write | `createAttestation(hash, opts?)` — idempotent on duplicate hash |
 | Read | `getAttestation(hash)`, `waitForConfirmation(hash, poll?)`, `getBundle(hash)`, `getProof(hash)`, `getAnchors(hash)`, `health()` |
-| Config | `publicConfig()` (informational), `network()`, `networkFrom(url)` (trust-anchor fetch) |
+| Config | `publicConfig()` (informational), `network()`, `networkFrom(url)` (trust-the-gateway fetch) |
 | Log | `sth()`, `sthAtSize(size)`, `consistency(first, second)`, `logProof(hash, size)` |
 | Push | `subscribeEvents(opts?)` |
 | Remote (non-authoritative) | `verifyRemote(signed)` — the gateway's opinion |
 
 `waitForConfirmation` polls until the job reaches a terminal state, honoring
 the server's `next_attempt_at` hint and clamped to the configured timeout.
+Both `getAttestation` and `waitForConfirmation` throw `ResponseMismatchError`
+if the job hash does not match the request or the signed attestation's hash,
+timestamp, network ID, or sequence differs from the job's attestation. These
+are binding checks, not signature verification.
 `confirmed` without a `signed_attestation` is a protocol violation and throws
 `DecodeError`; `failed` throws `JobFailedError`; timeout throws
 `ConfirmationTimeoutError`; an `AbortSignal` stops polling.
@@ -125,19 +127,30 @@ configs) and delegates every cryptographic check to the WASM-compiled
 
 | Method | Verifies | Returns |
 |---|---|---|
-| `verifyAttestation(signed)` | threshold-signed attestation | number of valid signatures |
+| `verifyForHash(signed, expectedHash)` | expected digest, then attestation signature threshold | number of valid signatures |
+| `verifyAttestation(signed)` | attestation signature threshold only; does not bind to an expected digest | number of valid signatures |
 | `verifyBundle(bundle)` | self-contained proof bundle (home network + batch + cross-anchors) | `ProofBundleVerification` (level: None/Basic/MerkleConsistent/Federated) |
 | `verifySth(sth)` | signed tree head | number of valid signatures |
 | `verifyConsistency(proof)` | RFC 9162 consistency between two STHs | `void` |
-| `verifyLogInclusion(proof, leafHex)` | RFC 9162 inclusion proof against the STH in the response | `void` |
+| `verifyLogInclusion(proof, leafHex)` | pinned-config authentication of the STH, matching tree sizes, and RFC 9162 inclusion of the caller's leaf | `void` |
+
+The standalone `verifyForHash(signed, expectedHash, config)` uses an explicit
+config and requires `await loadWitnessCore()` (or a `WitnessVerifier` already
+initialized via `create`). The expected digest can be a 32-byte `Uint8Array`
+or a 64-character hex string. Invalid expected digest inputs throw `TypeError`;
+a digest mismatch throws `VerificationError` with reason `hash-mismatch`
+before signature verification.
 
 `verifyLogInclusion` takes the queried hash (`leafHex`) because
 `LogInclusionProofResponse` deliberately omits the leaf — the caller supplies
-the hash they asked the log to prove.
+the hash they asked the log to prove. The low-level WASM adapter's
+`verifyInclusionPathOnly` (formerly `verifyInclusion`) only checks a Merkle
+path against a supplied root. It does not authenticate that root or verify an
+STH; do not use it instead of `verifyLogInclusion` on gateway responses.
 
 Failures throw `VerificationError` with a machine-readable `reason`
 (`sub-threshold`, `duplicate-signer`, `unknown-witness`, `bad-signature`,
-`index-size-mismatch`, `ambiguous-signature-encoding`).
+`hash-mismatch`, `index-size-mismatch`, `ambiguous-signature-encoding`, etc.).
 
 The barrel also exports the explicit `decodeAttestationSignatures`
 discriminating decoder (spec §3.5) and `decodeHex`. Only the Ed25519
@@ -167,6 +180,7 @@ with a machine-readable `code` — consumers never string-match on messages:
 | `JobFailedError` | `job_failed` | job reached the terminal `failed` state |
 | `ConfirmationTimeoutError` | `confirmation_timeout` | polling timed out |
 | `DecodeError` | `decode` | undecodable response or protocol violation |
+| `ResponseMismatchError` | `response_mismatch` | job hash or signed tuple does not match |
 | `VerificationError` | `verification` | local verification failed (`reason` field) |
 | `AuthRequiredError` | `auth_required` | WebSocket auth failed (close code 4001) |
 
@@ -242,8 +256,8 @@ npm run typecheck   # tsc --noEmit
 ## Security notes
 
 - Never log WebSocket auth tokens.
-- Verification against a config fetched from the same gateway is
-  trust-on-first-use; pin `network.json`-derived configs for a stronger anchor.
+- Verification with `/v1/network` from the same gateway trusts it to supply
+  the verification keys; prefer an independently obtained, pinned public config.
 - The SDK accepts a caller-supplied gateway URL and performs no URL filtering.
 
 ## Publishing

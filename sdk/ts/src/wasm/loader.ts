@@ -152,7 +152,8 @@ export interface WitnessCoreModule {
     networkJson: string,
     peersJson: string,
   ): WasmResult<unknown>;
-  verifyInclusion(
+  /** Checks only the Merkle path against the supplied root; does not authenticate the root or STH. */
+  verifyInclusionPathOnly(
     leafHex: string,
     leafIndex: U64,
     treeSize: U64,
@@ -209,7 +210,7 @@ export async function loadWitnessCore(): Promise<WitnessCoreModule> {
         jsonInput(peersJson),
       ]) as WasmResult<unknown>;
     },
-    verifyInclusion(leafHex, leafIndex, treeSize, siblingsJson, rootHex) {
+    verifyInclusionPathOnly(leafHex, leafIndex, treeSize, siblingsJson, rootHex) {
       return invokeWasm(exports, 'verify_inclusion', [
         bytes(leafHex),
         u64(leafIndex),

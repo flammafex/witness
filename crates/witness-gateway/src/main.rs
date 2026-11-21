@@ -8,14 +8,12 @@ use std::time::{Duration, Instant};
 use witness_core::NetworkConfig;
 use witness_gateway::{
     admin::AdminState,
-    anchor_manager::AnchorManager,
     batch_manager::BatchManager,
-    federation_client::FederationClient,
     job_policy::AttestationJobPolicy,
     metrics,
     node_client::NodeClient,
     reconciler::{AttestationWorker, Reconciler},
-    server::GatewayServer,
+    server::{GatewayServer, ReadRateLimits},
     storage::Storage,
 };
 
@@ -57,6 +55,10 @@ struct Args {
     #[arg(short, long, default_value = "gateway.db")]
     database: PathBuf,
 
+    /// Batch closure and log checkpoint interval in seconds; 0 disables both.
+    #[arg(long, env = "WITNESS_BATCH_PERIOD_SECS", default_value_t = 60)]
+    batch_period_secs: u64,
+
     /// Enable admin dashboard UI at /admin
     #[arg(long, default_value = "false")]
     admin_ui: bool,
@@ -88,6 +90,38 @@ struct Args {
         default_value = "600"
     )]
     global_rate_limit_per_minute: NonZeroU32,
+
+    /// Per-IP read limit (requests/second) for `GET /v1/attestations/{hash}`; 0 = unlimited.
+    #[arg(
+        long = "attestation-poll-rate-limit-rps",
+        env = "WITNESS_RATE_LIMIT_ATTESTATION_POLL_RPS",
+        default_value = "20"
+    )]
+    attestation_poll_rate_limit_rps: u32,
+
+    /// Per-IP burst capacity for `GET /v1/attestations/{hash}`.
+    #[arg(
+        long = "attestation-poll-rate-limit-burst",
+        env = "WITNESS_RATE_LIMIT_ATTESTATION_POLL_BURST",
+        default_value = "40"
+    )]
+    attestation_poll_rate_limit_burst: u32,
+
+    /// Per-IP read limit (requests/second) for the remaining `/v1` GET routes; 0 = unlimited.
+    #[arg(
+        long = "read-rate-limit-rps",
+        env = "WITNESS_RATE_LIMIT_READ_RPS",
+        default_value = "5"
+    )]
+    read_rate_limit_rps: u32,
+
+    /// Per-IP burst capacity for the remaining `/v1` GET routes.
+    #[arg(
+        long = "read-rate-limit-burst",
+        env = "WITNESS_RATE_LIMIT_READ_BURST",
+        default_value = "10"
+    )]
+    read_rate_limit_burst: u32,
 }
 
 #[tokio::main]
@@ -106,6 +140,19 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
     let job_policy = AttestationJobPolicy::from_env()?;
+
+    let ws_auth_token = args.ws_auth_token.filter(|token| !token.trim().is_empty());
+    if ws_auth_token.is_none() {
+        tracing::warn!("WebSocket disabled: WITNESS_WS_AUTH_TOKEN not set");
+    }
+
+    let read_rate_limits = ReadRateLimits {
+        attestation_poll_rps: args.attestation_poll_rate_limit_rps,
+        attestation_poll_burst: args.attestation_poll_rate_limit_burst,
+        read_rps: args.read_rate_limit_rps,
+        read_burst: args.read_rate_limit_burst,
+    };
+    read_rate_limits.validate()?;
 
     // Load network configuration
     let config_content = std::fs::read_to_string(&args.config)?;
@@ -127,36 +174,6 @@ async fn main() -> Result<()> {
     tracing::info!("Witnesses: {}", network_config.witnesses.len());
     tracing::info!("Threshold: {}", network_config.threshold);
 
-    // Check if federation is enabled
-    if network_config.federation.enabled {
-        tracing::info!(
-            "Federation enabled with {} peer networks",
-            network_config.federation.peer_networks.len()
-        );
-        tracing::info!(
-            "Batch period: {} seconds",
-            network_config.federation.batch_period
-        );
-    } else {
-        tracing::info!("Federation disabled (Phase 1 mode)");
-    }
-
-    // Check if external anchoring is enabled (Phase 3)
-    if network_config.external_anchors.enabled {
-        tracing::info!(
-            "External anchoring enabled with {} providers",
-            network_config.external_anchors.providers.len()
-        );
-        tracing::info!(
-            "Anchor period: {} seconds",
-            network_config.external_anchors.anchor_period
-        );
-        tracing::info!(
-            "Minimum required anchors: {}",
-            network_config.external_anchors.minimum_required
-        );
-    }
-
     // Initialize storage
     // For sqlx-sqlite: sqlite:path?mode=rwc (read-write-create)
     // The ?mode=rwc tells SQLite to create the database file if it doesn't exist
@@ -170,33 +187,22 @@ async fn main() -> Result<()> {
     let network_config = Arc::new(network_config);
     let storage = Arc::new(storage);
 
-    // Initialize anchor manager (Phase 3)
-    let anchor_manager =
-        Arc::new(AnchorManager::new(network_config.clone(), storage.clone()).await);
-
-    // Initialize federation client (Phase 2)
-    let federation_client = Arc::new(FederationClient::new(
-        network_config.clone(),
-        storage.clone(),
-    ));
+    // Single broadcast channel shared by the confirmation workers (producer)
+    // and the HTTP server (WebSocket subscribers).
+    let (event_tx, _) = tokio::sync::broadcast::channel(256);
 
     // Witness HTTP client shared between the leased attestation worker and
     // batch-manager STH signing.
     let witness_client = Arc::new(NodeClient::new());
 
-    // Initialize batch manager (Phase 2) with anchor manager and federation client
-    let batch_manager = Arc::new(
-        BatchManager::new(
-            network_config.clone(),
-            storage.clone(),
-            witness_client.clone(),
-        )
-        .with_anchor_manager(anchor_manager.clone())
-        .with_federation_client(federation_client.clone()),
-    );
-
-    // Start batch manager background task
-    batch_manager.clone().start();
+    // Start periodic batch closure and log checkpointing.
+    let batch_manager = Arc::new(BatchManager::new(
+        network_config.clone(),
+        storage.clone(),
+        witness_client.clone(),
+        Duration::from_secs(args.batch_period_secs),
+    ));
+    batch_manager.start();
 
     // Create admin state if admin UI is enabled
     let admin_api_key = if args.admin_ui {
@@ -218,14 +224,6 @@ async fn main() -> Result<()> {
     let admin_state = admin_api_key
         .as_ref()
         .map(|_| AdminState::new(network_config.clone(), storage.clone()));
-
-    // Security startup warnings
-    if network_config.federation.enabled && network_config.federation.inbound_auth_token.is_none() {
-        tracing::warn!(
-            "SECURITY: Federation is enabled but inbound_auth_token is not set. \
-             Federation anchor endpoint accepts unauthenticated requests."
-        );
-    }
 
     // Start background metrics tasks
     let start_time = Instant::now();
@@ -262,7 +260,8 @@ async fn main() -> Result<()> {
             network_config.clone(),
             storage.clone(),
             witness_client.clone(),
-        );
+        )
+        .with_event_tx(event_tx.clone());
         reconciler_handles.push(tokio::spawn(Reconciler::new(worker, cancel.clone()).run()));
     }
 
@@ -271,11 +270,13 @@ async fn main() -> Result<()> {
         network_config,
         storage,
         metrics_handle,
-        args.ws_auth_token,
+        ws_auth_token,
         args.metrics_token,
         args.trusted_proxies.clone(),
         args.global_rate_limit_per_minute.get(),
-    );
+    )
+    .with_event_sender(event_tx)
+    .with_read_rate_limits(read_rate_limits);
 
     tokio::spawn(async move {
         #[cfg(unix)]

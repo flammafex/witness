@@ -47,6 +47,10 @@ pub enum Error {
     #[error("failed to decode gateway response")]
     Decode(#[from] serde_json::Error),
 
+    /// A decoded gateway response does not match the request or is internally inconsistent.
+    #[error("gateway response mismatch: {reason}")]
+    ResponseMismatch { reason: String },
+
     /// A WebSocket-level failure.
     #[error("websocket error: {0}")]
     WebSocket(String),
@@ -60,8 +64,12 @@ pub enum Error {
     #[error("invalid gateway URL: {0}")]
     InvalidUrl(String),
 
+    /// A signed attestation does not cover the caller's expected hash.
+    #[error("receipt hash {actual} does not match expected hash {expected}")]
+    HashMismatch { expected: String, actual: String },
+
     /// Local verification failed (wrapped from `witness_core`).
-    #[error("verification failed")]
+    #[error("verification failed: {0}")]
     Verification(#[from] witness_core::WitnessError),
 }
 

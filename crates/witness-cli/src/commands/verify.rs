@@ -1,65 +1,81 @@
 use anyhow::{Context, Result};
+use sha2::{Digest, Sha256};
 use std::fs;
 use witness_core::types::{AttestationJobResponse, AttestationJobStatus};
-use witness_core::{NetworkVerificationConfig, SignedAttestation};
+use witness_core::SignedAttestation;
 
-use witness_client::WitnessClient;
+use super::{decode_hash, VerificationTrust};
+use witness_client::{verify, verify_for_hash};
 
-pub async fn run(gateway_url: &str, file_path: &str, output_format: &str) -> Result<()> {
+pub async fn run(
+    gateway_url: &str,
+    file_path: &str,
+    trust: &VerificationTrust,
+    hash_hex: Option<&str>,
+    data_path: Option<&str>,
+    output_format: &str,
+) -> Result<()> {
     validate_output_format(output_format)?;
 
-    // Load attestation from file
     let content = fs::read_to_string(file_path)
-        .with_context(|| format!("Failed to read attestation file: {}", file_path))?;
-
-    let attestation = load_signed_attestation(&content)?;
+        .with_context(|| format!("Failed to read attestation file: {}", file_path));
+    let attestation = match content.and_then(|content| load_signed_attestation(&content)) {
+        Ok(attestation) => attestation,
+        Err(error) => {
+            return verification_failure(output_format, trust.label(), None, &format!("{error:#}"))
+        }
+    };
+    let receipt_hash = hex::encode(attestation.attestation.hash);
 
     if output_format == "text" {
-        println!("Verifying attestation...");
-        println!("Hash: {}", hex::encode(attestation.attestation.hash));
-        println!();
+        println!("Hash: {receipt_hash}");
     }
 
-    // Fetch network config (contains public keys) for local verification
-    let client = WitnessClient::new(gateway_url)?;
-    let config: NetworkVerificationConfig = client.network().await?;
+    let result: Result<_> = async {
+        let expected_hash = if let Some(hash) = hash_hex {
+            Some(decode_hash(hash)?)
+        } else if let Some(path) = data_path {
+            let content =
+                fs::read(path).with_context(|| format!("Failed to read data file: {path}"))?;
+            Some(Sha256::digest(content).into())
+        } else {
+            None
+        };
+        let config = trust.load(gateway_url, output_format).await?;
+        let count = match expected_hash {
+            Some(hash) => verify_for_hash(&attestation, hash, &config)?,
+            None => verify(&attestation, &config)?,
+        };
+        Ok((count, config.witnesses.len(), config.threshold))
+    }
+    .await;
+    let (count, witness_count, threshold) = match result {
+        Ok(result) => result,
+        Err(error) => {
+            return verification_failure(
+                output_format,
+                trust.label(),
+                Some(&receipt_hash),
+                &format!("{error:#}"),
+            )
+        }
+    };
 
-    // Verify locally using witness-core cryptographic verification
-    let result = witness_core::verify_signed_attestation(&attestation, &config);
-
-    // Output results
-    match output_format {
-        "json" => match result {
-            Ok(count) => {
-                let response = serde_json::json!({
-                    "valid": true,
-                    "verified_signatures": count,
-                    "required_signatures": config.threshold,
-                    "message": format!(
-                        "Valid: {} of {} signatures verified, {} required",
-                        count,
-                        config.witnesses.len(),
-                        config.threshold
-                    ),
-                });
-                println!("{}", serde_json::to_string_pretty(&response)?);
-            }
-            Err(error) => return verification_failure(output_format, &error.to_string()),
-        },
-        "text" => match result {
-            Ok(count) => {
-                println!("VALID");
-                println!();
-                println!(
-                    "{} of {} signatures verified, {} required",
-                    count,
-                    config.witnesses.len(),
-                    config.threshold
-                );
-            }
-            Err(error) => return verification_failure(output_format, &error.to_string()),
-        },
-        _ => unreachable!("output format was validated above"),
+    let signatures =
+        format!("{count} of {witness_count} signatures verified, {threshold} required");
+    if output_format == "json" {
+        let response = serde_json::json!({
+            "valid": true,
+            "trust": trust.label(),
+            "hash": receipt_hash,
+            "verified_signatures": count,
+            "required_signatures": threshold,
+            "message": format!("Valid: {signatures}"),
+        });
+        println!("{}", serde_json::to_string_pretty(&response)?);
+    } else {
+        println!("VALID");
+        println!("{signatures}");
     }
 
     Ok(())
@@ -113,19 +129,24 @@ fn validate_output_format(output_format: &str) -> Result<()> {
     }
 }
 
-fn verification_failure(output_format: &str, message: &str) -> Result<()> {
+fn verification_failure(
+    output_format: &str,
+    trust: &str,
+    hash: Option<&str>,
+    message: &str,
+) -> Result<()> {
     match output_format {
         "json" => {
             let response = serde_json::json!({
                 "valid": false,
+                "trust": trust,
+                "hash": hash,
                 "error": message,
             });
             println!("{}", serde_json::to_string_pretty(&response)?);
         }
         "text" => {
-            println!("INVALID");
-            println!();
-            println!("{}", message);
+            println!("INVALID: {message}");
         }
         _ => anyhow::bail!("Invalid output format: {}", output_format),
     }
@@ -201,7 +222,7 @@ mod tests {
 
     #[test]
     fn both_output_modes_return_errors_after_rendering_failure() {
-        assert!(verification_failure("text", "bad signature").is_err());
-        assert!(verification_failure("json", "bad signature").is_err());
+        assert!(verification_failure("text", "pinned", None, "bad signature").is_err());
+        assert!(verification_failure("json", "gateway", None, "bad signature").is_err());
     }
 }

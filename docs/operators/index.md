@@ -2,15 +2,16 @@
 
 Witness is pre-1.0, unaudited software. A deployment is experimental until
 the operator has reviewed the code, configuration, and operational controls
-against its own threat model. Witness is not Byzantine-fault-tolerant (BFT).
-Threshold signatures provide the guarantees of the configured witness set and
-threshold; they do not make the operators or witnesses mutually trustworthy.
+against its own threat model. Witness is not Byzantine-fault-tolerant and does
+not implement consensus. The configured m-of-N co-signature provides the
+guarantees of the signer set and required signer count; it does not make the
+operators or signers mutually trustworthy.
 
-This section is for operators of gateways and witness nodes:
+This section is for operators of gateways and signing servers:
 
-- [Run a witness](run-a-witness.md) — operate one signing node.
+- [Run a signing server](run-a-witness.md) — operate one signing node.
 - [Run a gateway](run-a-gateway.md) — operate the public API and aggregator.
-- [Federation setup](federation-setup.md) — configure optional cross-anchoring.
+- [Federation setup](federation-setup.md) — historical; removed in v0.9.
 - [Key management](key-management.md) — protect signing keys and bearer
   credentials.
 - [Monitoring](monitoring.md) — health, metrics, logs, and incidents.
@@ -36,7 +37,9 @@ Keep `network.json`, private signing keys, bearer tokens, API keys, database
 files, and backups access-controlled. Do not put secrets in source control,
 public images, logs, or examples.
 
-Unless `WITNESS_WS_AUTH_TOKEN` is configured or the route is blocked upstream,
-`/ws/events` is unauthenticated and immediately broadcasts each newly reserved
-digest and reservation timestamp. Restrict it when hash or submission-timing
-exposure is not acceptable.
+`/ws/events` requires `WITNESS_WS_AUTH_TOKEN`. When the token is unset (or
+empty/whitespace), the gateway disables the endpoint: `GET /ws/events` is
+rejected with HTTP 503 and a startup warning is logged. There is no
+unauthenticated WebSocket mode. When enabled, the stream broadcasts confirmed
+attestations only, one event after the reconciler persists a signed, servable
+attestation; reservations and submitted digests are never broadcast.

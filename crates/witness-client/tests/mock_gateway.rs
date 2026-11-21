@@ -149,6 +149,51 @@ async fn create_attestation_sends_normal_no_token_request() {
 }
 
 #[tokio::test]
+async fn job_routes_reject_hash_substitution_and_inconsistent_receipts() {
+    let mut wrong_hash = confirmed_job();
+    wrong_hash.attestation.hash = [8; 32];
+    wrong_hash.signed_attestation.as_mut().unwrap().attestation = wrong_hash.attestation.clone();
+
+    let mut wrong_receipt = confirmed_job();
+    // Keep both hashes equal; all the signed tuple fields must match, not just the hash.
+    wrong_receipt
+        .signed_attestation
+        .as_mut()
+        .unwrap()
+        .attestation
+        .sequence += 1;
+
+    for (job, message) in [
+        (wrong_hash, "job hash"),
+        (wrong_receipt, "signed_attestation.attestation"),
+    ] {
+        let respond = move || {
+            let job = job.clone();
+            async move { Json(job) }
+        };
+        let app = Router::new()
+            .route("/v1/attestations", post(respond.clone()))
+            .route("/v1/attestations/:hash", get(respond));
+        let url = spawn_server(app).await;
+        let client = WitnessClient::new(&url).unwrap();
+
+        for error in [
+            client.create_attestation(HASH).await.unwrap_err(),
+            client.get_attestation(HASH).await.unwrap_err(),
+            client
+                .wait_for_confirmation(HASH, fast_poll())
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(
+                matches!(&error, Error::ResponseMismatch { reason } if reason.contains(message)),
+                "expected response mismatch for {message}, got {error:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn wait_for_confirmation_accepted() {
     let calls = Arc::new(AtomicUsize::new(0));
     let calls2 = calls.clone();

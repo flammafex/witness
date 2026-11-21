@@ -8,12 +8,8 @@ if [ "$(id -u)" = "0" ]; then
     mkdir -p /data
     chown -R witness:witness /data
 
-    # Ensure config directory is readable by witness user
-    if [ -d /config ]; then
-        chmod -R a+rX /config
-    fi
-
-    # Switch to witness user and execute the command
+    # Config containing bearer tokens must be provisioned for the witness
+    # user; it can be mounted read-only. Do not widen its permissions.
     exec gosu witness "$@"
 else
     # Already running as witness user

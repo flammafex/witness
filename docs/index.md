@@ -1,15 +1,20 @@
 # 🙌 Witness
 
-Witness is a content-private, accountless quorum timestamping protocol.
+Witness is a self-hosted, m-of-N co-signed timestamp receipt service.
 
-It lets a client prove that a hash existed at or before a certain time without revealing the underlying content and without relying on a single timestamping authority. A federation of independent Witnesses co-signs timestamp attestations, and clients can later verify the resulting proof offline.
+A client submits a SHA-256 hash and receives a receipt countersigned by several
+independently operated signing servers. The receipt is valid only when the
+configured required signer count has signed the same tuple, and it can be
+verified offline against a secret-free network configuration. No account is
+required and the content behind the hash is never uploaded.
 
-## Why quorum timestamping
+## Why co-signed receipts
 
 A single timestamping service creates one place to trust, compromise, or lose.
-Quorum timestamping distributes that responsibility across independent Witness
-operators. A result is accepted only when the configured threshold signs the
-same attestation, making collusion or failure by fewer Witnesses visible in the
+Witness spreads that responsibility across signing servers you operate (or that
+you choose to trust), and counts individual signatures rather than relying on a
+single key. A result is accepted only when enough distinct signers have signed
+the same attestation, so collusion or failure by fewer signers is visible in the
 trust model.
 
 Witness is designed for evidence that should remain verifiable without handing
@@ -20,21 +25,22 @@ not a document, message, or file.
 
 1. A client hashes its material locally with SHA-256.
 2. The gateway accepts the digest and creates a durable attestation job.
-3. Witness nodes independently sign the attestation.
-4. The gateway collects enough valid shares to meet the threshold.
-5. The client receives the signed attestation and can verify it locally.
+3. Signing servers independently sign the same attestation.
+4. The gateway collects and verifies individual signatures until the configured
+   required signer count is reached.
+5. The client receives the co-signed receipt and can verify it locally.
 
-The gateway can group attestations into Merkle batches. Optional proof bundles,
-federation cross-anchors, and external anchors provide additional evidence.
-Operators can combine the gateway's bounded admission controls with their own
-reverse-proxy or network-level abuse controls.
+The gateway can group attestations into Merkle batches and issues RFC 9162
+signed tree heads over them. Operators can combine the gateway's bounded
+admission controls with their own reverse-proxy or network-level abuse controls.
 
 ## What Witness proves
 
-A valid attestation can show that the specified digest was accepted by the
-configured Witness network and signed by its required threshold, with the
-timestamp and network metadata contained in the attestation. A valid Merkle or
-anchor proof can additionally show inclusion in a recorded batch or anchor.
+A valid receipt can show that the specified digest was accepted by the
+configured network and signed by its required signer count, with the timestamp
+and network metadata contained in the attestation. A valid Merkle proof can
+additionally show inclusion in a recorded batch. Neither says anything about the
+content behind the hash.
 
 Verification is meaningful only against an authentic network configuration and
 the policy used to interpret that network. Start with [verification](verification/index.md)
@@ -51,22 +57,26 @@ correlated when the possible content is known.
 ## Quick start
 
 Use the [quick start](quick-start.md) to run the standard example network,
-submit a digest, retrieve its attestation, and verify the result. For a real
+submit a digest, retrieve its receipt, and verify the result. For a real
 deployment, read the [operator documentation](operators/index.md) first.
 
 ## Current status
 
 Witness is pre-1.0 and has not received an external security audit. The project
 is not advertised as Byzantine-fault-tolerant. Treat keys, network
-configuration, thresholds, storage, and verification policy as operational
+configuration, signer counts, storage, and verification policy as operational
 security boundaries.
+
+v0.9 removes external anchoring and federation cross-anchoring and narrows the
+product to self-hosted m-of-N receipts. If you consume a pinned older tag, read
+the [v0.9 migration note](migration-0.9.md) before upgrading.
 
 ## Use cases
 
 - Timestamping files, messages, and software releases without uploading them.
 - Preserving a verifiable record for journalism and human-rights work.
 - Recording research priorities or publication claims.
-- Adding durable evidence to software distribution workflows.
+- Adding evidence to software distribution workflows under your own keys.
 
 These uses still require independent judgment about the material and the
 operators behind the network.
@@ -76,6 +86,7 @@ operators behind the network.
 Read the [threat model](security/threat-model.md) before relying on a result.
 Review the [verification guidance](verification/index.md) and the
 [operator guidance](operators/index.md) when running or evaluating a network.
-For context on alternatives and trade-offs, see the [prior-art comparison](prior-art/comparison.md).
+For context on alternatives and trade-offs, see the [comparison](comparison.md)
+and the [prior-art comparison](prior-art/comparison.md).
 
 Do not treat a timestamp alone as proof of authorship, authenticity, or truth.

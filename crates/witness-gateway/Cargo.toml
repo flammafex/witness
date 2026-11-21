@@ -28,7 +28,6 @@ openapi = ["witness-core/openapi", "dep:utoipa"]
 [dependencies]
 witness-core.workspace = true
 utoipa = { workspace = true, optional = true }
-ethers = { version = "2.0", features = ["rustls"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
@@ -57,3 +56,4 @@ rand.workspace = true
 
 [dev-dependencies]
 ed25519-dalek.workspace = true
+tokio-tungstenite.workspace = true

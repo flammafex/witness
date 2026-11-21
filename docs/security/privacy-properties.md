@@ -20,11 +20,12 @@ client version, application identifiers, and proxy logs. TLS protects traffic
 in transit from network observers but does not hide this metadata from the
 gateway or its infrastructure.
 
-Unless `WITNESS_WS_AUTH_TOKEN` is configured or the route is blocked, the
-unauthenticated `/ws/events` stream immediately broadcasts the lowercase digest
-and reservation timestamp for each new job. This exposes hash reuse and
-submission timing to any reachable WebSocket client, before threshold
-confirmation.
+As of v0.9, `/ws/events` broadcasts only confirmed attestations and requires an
+auth token. There is no unauthenticated mode: when `WITNESS_WS_AUTH_TOKEN` is
+unset the endpoint is disabled (HTTP 503), so no stream is exposed. Because the
+only event send site is the reconciler after a job is confirmed and persisted,
+the previous pre-confirmation reservation broadcast — which exposed hash reuse
+and submission timing to any reachable client — no longer exists.
 
 Do not include filenames, content, account identifiers, or other identifying
 metadata in a hash submission's surrounding application unless disclosure is

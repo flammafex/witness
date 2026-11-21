@@ -7,14 +7,13 @@ formal audit.
 
 Witness aims to provide:
 
-- threshold-signed evidence that a SHA-256 hash existed at or before a stated
-  time
+- evidence that a SHA-256 hash existed at or before a stated time, carried in a
+  receipt co-signed by a configured set of independent signing servers and valid
+  when the required signer count of distinct signatures verifies
 - content privacy by accepting hashes instead of user content
 - public verification of attestations against a network configuration
 - secret-free distribution of the public verification configuration
 - append-only log proofs for light clients and auditors
-- optional cross-network federation and external anchoring for independent
-  durability
 - bounded admission and deployment-level abuse control for public gateways
 
 ## Non-Goals
@@ -23,24 +22,25 @@ Witness does not currently provide:
 
 - proof of content authorship or ownership
 - global ordering across independent Witness networks
-- Byzantine consensus or finality beyond configured threshold signatures
+- consensus, finality, or Byzantine fault tolerance beyond the configured
+  required signer count
 - content confidentiality if clients upload content elsewhere or include
   identifying metadata
 - anonymity against an operator who correlates IP addresses, timing, User-Agent
   strings, application identifiers, or reverse-proxy logs
 - protection from timestamp spam beyond configured admission controls
 - tamper-evident operator logs outside the signed tree-head/proof model
+- external durability from third-party systems: anchor providers and federation
+  cross-anchoring were removed in v0.9
 
 ## Assets
 
 Important assets include:
 
-- witness node private signing keys
-- witness signing bearer tokens
+- signing server private keys
+- signing bearer tokens
 - gateway SQLite databases
 - gateway network configuration files
-- federation inbound and outbound auth tokens
-- external anchor provider credentials and private keys
 - admin API keys, metrics tokens, and WebSocket tokens
 - release artifacts and container image provenance
 - published SDK contents and dependency metadata
@@ -52,10 +52,8 @@ Important assets include:
 | Honest client | Submits a hash and verifies the returned attestation. |
 | Spam client | Attempts to create many attestations cheaply. |
 | Malicious gateway | Attempts to omit data, equivocate, or expose metadata. |
-| Compromised witness | Signs invalid or misleading attestations. |
-| Threshold collusion | Controls enough witnesses to satisfy the network threshold. |
-| Federation peer | Cross-anchors batches or submits malformed anchor requests. |
-| External anchor provider | Accepts or rejects batch roots and may be unavailable. |
+| Compromised signer | Signs invalid or misleading attestations. |
+| Signer collusion | Controls enough signers to satisfy the required signer count. |
 | Network attacker | Observes or modifies traffic when TLS/proxy policy is wrong. |
 | Admin attacker | Obtains admin key/session, database access, or deployment config. |
 
@@ -66,15 +64,87 @@ Important assets include:
   `NetworkVerificationConfig`; `/v1/config` is informational and is not a trust
   anchor. Clients pin or independently review verification configs when a
   stronger trust anchor is required.
-- Witness signing keys are generated with a secure RNG and stored on protected
-  hosts.
-- Witness bearer tokens are high entropy and not reused across unrelated
+- Signing keys are generated with a secure RNG and stored on protected hosts.
+- Signing bearer tokens are high entropy and not reused across unrelated
   deployments.
 - Production traffic uses HTTPS at the edge.
 - Reverse proxies forward client IP headers only when their CIDRs are explicitly
   configured in `WITNESS_TRUSTED_PROXIES`.
 - Public gateways require an operator-controlled admission boundary.
 - Operators back up gateway databases and configuration before upgrades.
+- Operators ensure the configured signing servers are actually independent —
+  the protocol cannot detect three keys on one host.
+
+## Threats and Mitigations
+
+### Single signer or key compromise
+
+A compromised signer contributes one bad signature. The receipt is only accepted
+when the configured required signer count of distinct, individually verified
+signatures is present, so one compromised key does not by itself produce an
+accepted receipt. Clients that verify locally are unaffected by a gateway that
+tries to present fewer signatures.
+
+Residual risk: the compromised signer can still sign misleading data, and a
+colluding set that reaches the required count can produce an accepted receipt.
+The signer count is an operator-chosen trust assumption, not agreement.
+
+### Gateway omission, equivocation, and database compromise
+
+A gateway may omit records, expose metadata, or present inconsistent views.
+Gateway SQLite state is persistent operational data, not automatically a
+tamper-evident log. Clients should verify attestations and proof bundles;
+auditors should independently verify signed tree-head and consistency-proof
+chains against a locally pinned configuration. There is no longer a federation
+cross-anchor layer that could add a second network's view of the same batch.
+
+### Metadata exposure
+
+The gateway and its infrastructure observe source IP, timing, and client
+identifiers even though content is never uploaded. `/ws/events` requires an auth
+token, and when it is unset the endpoint is disabled (HTTP 503) rather than
+serving an open stream. Events are sent only after the reconciler confirms and
+persists an attestation, so submission activity and unconfirmed reservations are
+not streamed at all.
+
+### Admin compromise
+
+An attacker with an admin key/session, database access, or deployment
+configuration may alter operations, expose metadata, or access credentials.
+Admin API authentication must be paired with reverse-proxy or network-policy
+restriction, and database/configuration access must be limited to the service
+and trusted operators.
+
+### Spam, replay, and resource exhaustion
+
+A spam client can submit hashes cheaply. The gateway's per-IP/global limits and
+active-job capacity are defense in depth; public deployments need an additional
+operator-controlled admission boundary. A job that cannot complete inside its
+signing window fails terminally rather than being retried forever under a fresh
+timestamp.
+
+### Network interception and proxy confusion
+
+Without TLS, a network attacker can observe or modify traffic, including hashes
+and bearer credentials. A misconfigured proxy can also make forwarded client IPs
+spoofable. Terminate TLS at a trusted edge, keep internal paths trusted, and
+configure only authoritative proxy CIDRs in `WITNESS_TRUSTED_PROXIES`.
+
+### Outbound requests and SSRF
+
+The gateway makes outbound requests to configured signing servers. The hardened
+client and resolver must stay enabled, and signer URLs must be reviewed as an
+operational control; the filter is defense in depth, not a universal guarantee.
+The provider-specific anchor paths that used unrestricted HTTP clients were
+removed with anchoring in v0.9.
+
+### Availability and durability failure
+
+Signing servers or storage may be unavailable, and a gateway or disk may fail.
+Use signer-count-aware monitoring, persistent local SQLite storage, tested
+backups, and deliberate forward-only upgrades. Availability failure below the
+required signer count prevents new receipts; it does not invalidate receipts
+already verified. A database backup does not prove historical honesty.
 
 ## Privacy Model
 
@@ -90,6 +160,8 @@ may still observe:
 - User-Agent or client version
 - gateway account or application identifiers layered above Witness
 - reverse-proxy and load-balancer logs
+
+See [Privacy properties](security/privacy-properties.md).
 
 ## SDK Wire and Release Controls
 
@@ -115,16 +187,6 @@ build, tests, typecheck, the authoritative generation-drift script, and
 generated local state, and missing WASM. Publishing does not imply a security
 audit or Byzantine-fault tolerance.
 
-## Federation Security Boundaries
-
-Federation adds independently signed cross-anchors for batch roots. A
-`Federated` verification result requires structurally valid home Merkle
-inclusion, valid signatures from the configured peer networks, the configured
-peer threshold, and caller-supplied peer `NetworkVerificationConfig`s. Missing
-or unavailable peers reduce the achieved verification level. Federation
-improves independent durability, but does not provide Byzantine consensus or
-protect against collusion by enough witnesses or operators.
-
 ## Replay And Abuse Model
 
 The gateway has per-IP and global rate limits as defense-in-depth controls and
@@ -134,7 +196,8 @@ admission controls and should not rely on these limits alone.
 ## Current High-Priority Gaps
 
 - external cryptographic and protocol audit
-- CI gates for formatting, clippy, tests, and release builds
 - signed release artifacts and image provenance
 - public API schemas and versioned test vectors
-- clearer operator guidance for federation token rotation
+- an operator-facing rule for choosing signer count and signer independence
+- confirmation that every deployed configuration has actually dropped the inert
+  federation and anchor keys

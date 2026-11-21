@@ -24,7 +24,8 @@ signed object + pinned public config
 ```
 
 `GET /v1/network` is a convenient source for a public configuration. Fetching
-it from the gateway under test is trust-on-first-use. For a stronger anchor,
+it from the gateway under test at verification time trusts that gateway's key
+list. For a stronger anchor,
 pin or independently review a configuration derived from an operator's
 `network.json`. `GET /v1/config` is informational and is insufficient for
 cryptographic verification.

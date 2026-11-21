@@ -1,11 +1,18 @@
 asyncapi: 2.6.0
 info:
   title: Witness Gateway WebSocket Events
-  version: 0.8.5
+  version: 0.8.6
   description: |-
-    Push event stream for the Witness quorum timestamper. Clients connect to
-    `/ws/events` and receive an `AttestationEvent` whenever a new attestation
-    job is created.
+    Push event stream for the Witness m-of-N co-signing gateway. Clients connect to
+    `/ws/events`, authenticate with the operator-provisioned token, and receive an
+    `AttestationEvent` once an attestation is **confirmed** — that is, signed,
+    persisted, and servable from `GET /v1/attestations/{hash}`. Job creation and
+    reservation are never broadcast; a client that needs an early signal should
+    poll `GET /v1/attestations/{hash}` until `status` is `confirmed`.
+
+    There is no unauthenticated mode. The endpoint is disabled unless the operator
+    configures `WITNESS_WS_AUTH_TOKEN`; when it is unset the upgrade request is
+    rejected with HTTP **503** (no WebSocket session is established).
 
     This is the AsyncAPI companion to the OpenAPI document in `openapi.yaml`
     (OpenAPI does not model WebSocket protocols). The wire encoding follows
@@ -20,13 +27,13 @@ servers:
 channels:
   /ws/events:
     description: |-
-      WebSocket endpoint for attestation events. On connect the server may
-      challenge the client with an auth handshake (see `auth_required` below);
-      after authentication (or immediately when no token is configured) the
-      server streams `AttestationEvent` messages.
+      WebSocket endpoint for confirmed attestation events. Every accepted upgrade
+      begins with an `auth_required` challenge; the client must authenticate within
+      5 seconds before any event is forwarded. After authentication the server
+      streams `AttestationEvent` messages as attestations confirm.
     subscribe:
       operationId: subscribeEvents
-      summary: Subscribe to attestation events
+      summary: Subscribe to confirmed attestation events
       message:
         $ref: '#/components/messages/AttestationEvent'
 
@@ -37,11 +44,10 @@ components:
       title: Auth challenge
       summary: Server challenges the client to authenticate
       description: |-
-        If a WebSocket auth token is configured, the server sends this as its
-        first message. The client MUST reply with a JSON object
-        `{ "token": "<token>" }` within 5 seconds. If the token is absent,
-        wrong, or the reply is not received within the 5 second window, the
-        server closes the connection with close code **4001** (Unauthorized).
+        Always sent as the server's first message. The client MUST reply with a
+        JSON object `{ "token": "<token>" }` within 5 seconds. If the token is
+        absent, wrong, or the reply is not received within the 5 second window,
+        the server closes the connection with close code **4001** (Unauthorized).
       contentType: application/json
       payload:
         type: object
@@ -69,11 +75,14 @@ components:
     AttestationEvent:
       name: AttestationEvent
       title: Attestation event
-      summary: A new attestation job was created
+      summary: An attestation was confirmed
       description: |-
-        Broadcast when a new attestation job is created. `hash` is the
-        lowercase hex-encoded SHA-256 hash (64 chars, no `0x` prefix);
-        `timestamp` is Unix seconds.
+        Broadcast only after an attestation is confirmed and persisted. `hash` is
+        the lowercase hex-encoded SHA-256 hash (64 chars, no `0x` prefix);
+        `timestamp` is the Unix-seconds timestamp reserved when the job was
+        created and never refreshed on retry. The `type`/`hash`/`timestamp`
+        fields are unchanged from earlier releases; only when the event fires
+        changed in v0.9.
       contentType: application/json
       payload:
         type: object
@@ -91,14 +100,15 @@ components:
           timestamp:
             type: integer
             format: int64
-            description: Unix timestamp in seconds when the attestation was created
+            description: Unix timestamp in seconds reserved at job creation
             minimum: 0
 
   securitySchemes:
     wsAuth:
       type: userPassword
       description: |-
-        Optional first-message token handshake. When configured, the server
-        sends `{ "type": "auth_required" }` and the client must reply
+        Required first-message token handshake. The server sends
+        `{ "type": "auth_required" }` and the client must reply
         `{ "token": "<token>" }` within 5 seconds; failure closes with code
-        4001.
+        4001. If no token is configured the endpoint is disabled and the
+        upgrade is rejected with HTTP 503.

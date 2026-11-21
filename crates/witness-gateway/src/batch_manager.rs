@@ -1,3 +1,4 @@
+use anyhow::Context;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time;
@@ -6,22 +7,19 @@ use witness_core::{
     AttestationBatch, MerkleTree, NetworkConfig, SignedAttestation, SignedTreeHead,
 };
 
-use crate::anchor_manager::AnchorManager;
 use crate::epoch::epoch_secs;
-use crate::federation_client::FederationClient;
 use crate::metrics;
 use crate::server::collect_signatures_until_threshold;
 use crate::storage::Storage;
 use crate::traits::WitnessClientTrait;
 
-/// Manages periodic batch closing for federation
+/// Manages periodic batch closure and log checkpointing.
 pub struct BatchManager {
     config: Arc<NetworkConfig>,
     storage: Arc<Storage>,
     witness_client: Arc<dyn WitnessClientTrait>,
-    last_batch_close_time: Arc<tokio::sync::Mutex<u64>>,
-    anchor_manager: Option<Arc<AnchorManager>>,
-    federation_client: Option<Arc<FederationClient>>,
+    batch_period: Duration,
+    last_batch_close_time: tokio::sync::Mutex<u64>,
 }
 
 impl BatchManager {
@@ -29,61 +27,66 @@ impl BatchManager {
         config: Arc<NetworkConfig>,
         storage: Arc<Storage>,
         witness_client: Arc<dyn WitnessClientTrait>,
+        batch_period: Duration,
     ) -> Self {
-        let now = epoch_secs();
-
         Self {
             config,
             storage,
             witness_client,
-            last_batch_close_time: Arc::new(tokio::sync::Mutex::new(now)),
-            anchor_manager: None,
-            federation_client: None,
+            batch_period,
+            last_batch_close_time: tokio::sync::Mutex::new(epoch_secs()),
         }
     }
 
-    /// Set the anchor manager (must be called before start)
-    pub fn with_anchor_manager(mut self, anchor_manager: Arc<AnchorManager>) -> Self {
-        self.anchor_manager = Some(anchor_manager);
-        self
-    }
-
-    /// Set the federation client for cross-anchoring (must be called before start)
-    pub fn with_federation_client(mut self, federation_client: Arc<FederationClient>) -> Self {
-        self.federation_client = Some(federation_client);
-        self
-    }
-
-    /// Start the batch manager background task
+    /// Start the batch manager background task with an immediate first tick.
     pub fn start(self: Arc<Self>) {
-        let batch_period = self.config.federation.batch_period;
-
-        if !self.config.federation.enabled || batch_period == 0 {
-            tracing::info!("Batch manager disabled (federation not enabled)");
+        if self.batch_period.is_zero() {
+            tracing::warn!("Batch closure and log checkpointing disabled (batch period is zero)");
             return;
         }
 
         tracing::info!(
-            "Starting batch manager with period: {} seconds",
-            batch_period
+            period_secs = self.batch_period.as_secs(),
+            "Starting batch manager"
         );
 
         tokio::spawn(async move {
-            let mut interval = time::interval(Duration::from_secs(batch_period));
+            let mut interval = time::interval(self.batch_period);
+            interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
 
             loop {
                 interval.tick().await;
 
-                if let Err(e) = self.close_batch().await {
-                    tracing::error!("Failed to close batch: {}", e);
+                if let Err(error) = self.run_once().await {
+                    tracing::error!("Batch manager tick failed: {error:#}");
                 }
             }
         });
     }
 
-    /// Close the current batch and create a new one
-    async fn close_batch(&self) -> anyhow::Result<Option<AttestationBatch>> {
+    /// Close any pending batch, then checkpoint any uncovered log leaves.
+    /// A failed checkpoint does not roll back the batch; even an idle tick
+    /// will retry it. Does nothing if the batch period is zero.
+    pub async fn run_once(&self) -> anyhow::Result<()> {
+        if self.batch_period.is_zero() {
+            return Ok(());
+        }
+
+        // Keep both steps serialized so concurrent ticks cannot race to sign
+        // the same tree or interleave appends with checkpointing.
         let mut last_batch_close_time = self.last_batch_close_time.lock().await;
+        let close_result = self.close_batch(&mut last_batch_close_time).await;
+        let checkpoint_result = self.ensure_checkpoint().await;
+        if let Err(error) = close_result {
+            if let Err(checkpoint_error) = checkpoint_result {
+                tracing::error!("Failed to checkpoint the log: {checkpoint_error:#}");
+            }
+            return Err(error.context("Failed to close batch"));
+        }
+        checkpoint_result.context("Failed to checkpoint the log")
+    }
+
+    async fn close_batch(&self, last_batch_close_time: &mut u64) -> anyhow::Result<()> {
         let now = epoch_secs();
 
         // No timestamp watermark is used: jobs that confirm after a long retry
@@ -112,7 +115,7 @@ impl BatchManager {
 
         if attestations.is_empty() {
             tracing::debug!("No attestations to batch");
-            return Ok(None);
+            return Ok(());
         }
 
         tracing::info!(
@@ -154,56 +157,40 @@ impl BatchManager {
         // Update period metadata; candidate eligibility is independent of it.
         *last_batch_close_time = now;
 
-        let final_batch = AttestationBatch {
-            id: batch_id as u64,
-            ..batch
-        };
-
-        // RFC 9162: produce a Signed Tree Head over the entire log up to and
-        // including this batch.  The STH is a synthetic Attestation signed
-        // by the same witness threshold, so failures here log loudly but do
-        // not roll back the batch — clients can still verify per-batch
-        // proofs without an STH, and the next batch closure will catch up.
-        if let Err(e) = self.sign_and_store_sth(batch_id, now).await {
-            tracing::error!("Failed to produce STH for batch {}: {}", batch_id, e);
-        }
-
-        // Trigger external anchoring if enabled
-        if let Some(anchor_manager) = &self.anchor_manager {
-            anchor_manager
-                .clone()
-                .anchor_batch_async(final_batch.clone());
-        }
-
-        // Trigger federation cross-anchoring if enabled
-        if let Some(federation_client) = &self.federation_client {
-            let fc = federation_client.clone();
-            let batch = final_batch.clone();
-            tokio::spawn(async move {
-                if let Err(e) = fc.cross_anchor_batch(&batch).await {
-                    tracing::error!("Cross-anchor failed for batch {}: {}", batch.id, e);
-                }
-            });
-        }
-
-        Ok(Some(final_batch))
+        Ok(())
     }
 
-    /// Compute the global RFC 9162 Merkle Tree Hash over every closed-batch
-    /// leaf in append order, build a [`TreeHead`], collect a witness
-    /// threshold of signatures over its digest, and persist the resulting
-    /// [`SignedTreeHead`].
-    async fn sign_and_store_sth(&self, batch_id: i64, timestamp: u64) -> anyhow::Result<()> {
-        let leaves = self.storage.get_log_leaves(&self.config.id).await?;
-        if leaves.is_empty() {
+    async fn ensure_checkpoint(&self) -> anyhow::Result<()> {
+        // Avoid materializing the entire log on ticks that are already covered.
+        let tree_size = self.storage.get_closed_log_size(&self.config.id).await?;
+        if tree_size == 0 {
             return Ok(());
         }
+        let latest = self.storage.get_latest_sth(&self.config.id).await?;
+        if latest.is_some_and(|sth| sth.tree_head.tree_size >= tree_size) {
+            return Ok(());
+        }
+        let (leaves, batch_id) = self
+            .storage
+            .get_log_leaves_with_batch_id(&self.config.id)
+            .await?;
+        let batch_id = batch_id.context("Nonempty closed log has no leaves")?;
+        self.sign_and_store_sth(&leaves, batch_id, epoch_secs())
+            .await
+    }
 
+    /// Create a threshold-signed RFC 9162 checkpoint over the supplied log snapshot.
+    async fn sign_and_store_sth(
+        &self,
+        leaves: &[[u8; 32]],
+        batch_id: i64,
+        timestamp: u64,
+    ) -> anyhow::Result<()> {
         let tree_head = TreeHead {
             network_id: self.config.id.clone(),
             tree_size: leaves.len() as u64,
             timestamp,
-            root_hash: merkle_tree_hash(&leaves),
+            root_hash: merkle_tree_hash(leaves),
         };
         let attestation = tree_head.to_attestation();
 
@@ -224,7 +211,7 @@ impl BatchManager {
         }
 
         let signed_attestation = SignedAttestation {
-            attestation: attestation.clone(),
+            attestation,
             signatures: AttestationSignatures {
                 signatures: responses
                     .into_iter()
@@ -236,22 +223,21 @@ impl BatchManager {
             },
         };
 
-        // Defence in depth: refuse to persist an STH whose signatures don't
-        // pass the same verifier clients will use.
-        let verification_config = self.config.verification_config()?;
-        witness_core::verify_signed_attestation(&signed_attestation, &verification_config)?;
-
         let sth = SignedTreeHead {
             tree_head,
             signed_attestation,
         };
-        self.storage.store_sth(&sth, batch_id).await?;
 
-        tracing::info!(
-            "STH issued: tree_size={} root={}",
-            sth.tree_head.tree_size,
-            hex::encode(sth.tree_head.root_hash)
-        );
+        // Defence in depth: verify the full STH as a client would before storing it.
+        witness_core::verify_signed_tree_head(&sth, &self.config.verification_config()?)?;
+        if self.storage.store_sth(&sth, batch_id).await? {
+            tracing::info!(
+                batch_id,
+                tree_size = sth.tree_head.tree_size,
+                root = %hex::encode(sth.tree_head.root_hash),
+                "STH issued"
+            );
+        }
 
         Ok(())
     }
@@ -413,9 +399,16 @@ mod tests {
                 VecDeque::from([Action::Valid(Arc::new(key3))]),
             ),
         ])));
-        let bm = BatchManager::new(config.clone(), storage.clone(), client);
+        let bm = BatchManager::new(
+            config.clone(),
+            storage.clone(),
+            client,
+            Duration::from_secs(60),
+        );
 
-        bm.sign_and_store_sth(batch_id, 12345).await.unwrap();
+        bm.sign_and_store_sth(&leaves, batch_id, 12345)
+            .await
+            .unwrap();
 
         let sth = storage
             .get_latest_sth(&config.id)
@@ -453,9 +446,17 @@ mod tests {
             ("w2".to_string(), VecDeque::from([Action::Error])),
             ("w3".to_string(), VecDeque::from([Action::Error])),
         ])));
-        let bm = BatchManager::new(config.clone(), storage.clone(), client);
+        let bm = BatchManager::new(
+            config.clone(),
+            storage.clone(),
+            client,
+            Duration::from_secs(60),
+        );
 
-        assert!(bm.sign_and_store_sth(batch_id, 12345).await.is_err());
+        assert!(bm
+            .sign_and_store_sth(&leaves, batch_id, 12345)
+            .await
+            .is_err());
         assert!(
             storage.get_latest_sth(&config.id).await.unwrap().is_none(),
             "no STH may be persisted below threshold"
@@ -471,16 +472,24 @@ mod tests {
         let leaves = [[1u8; 32], [2u8; 32], [3u8; 32]];
         let (storage, batch_id) = storage_with_log(&config, &leaves).await;
 
-        // All witnesses "succeed" but return non-signature garbage; the
-        // defense-in-depth verification in sign_and_store_sth must reject it.
+        // All witnesses "succeed" but return non-signature garbage, which
+        // cannot satisfy the threshold.
         let client = Arc::new(MockWitnessClient::new(HashMap::from([
             ("w1".to_string(), VecDeque::from([Action::Invalid])),
             ("w2".to_string(), VecDeque::from([Action::Invalid])),
             ("w3".to_string(), VecDeque::from([Action::Invalid])),
         ])));
-        let bm = BatchManager::new(config.clone(), storage.clone(), client);
+        let bm = BatchManager::new(
+            config.clone(),
+            storage.clone(),
+            client,
+            Duration::from_secs(60),
+        );
 
-        assert!(bm.sign_and_store_sth(batch_id, 12345).await.is_err());
+        assert!(bm
+            .sign_and_store_sth(&leaves, batch_id, 12345)
+            .await
+            .is_err());
         assert!(
             storage.get_latest_sth(&config.id).await.unwrap().is_none(),
             "no STH may be persisted with unverifiable signatures"
@@ -495,11 +504,16 @@ mod tests {
         storage.migrate().await.unwrap();
 
         let client = Arc::new(MockWitnessClient::new(HashMap::new()));
-        let bm = BatchManager::new(config.clone(), storage.clone(), client.clone());
+        let bm = BatchManager::new(
+            config.clone(),
+            storage.clone(),
+            client.clone(),
+            Duration::from_secs(60),
+        );
 
         // No batch/leaves exist; the empty-log shortcut must return Ok without
         // ever reaching a witness.
-        bm.sign_and_store_sth(1, 12345).await.unwrap();
+        bm.run_once().await.unwrap();
         assert_eq!(client.calls.load(Ordering::SeqCst), 0);
         assert!(storage.get_latest_sth(&config.id).await.unwrap().is_none());
     }

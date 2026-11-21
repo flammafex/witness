@@ -1,5 +1,10 @@
 # System overview
 
+> **Status note (v0.9):** references to federation peers and external anchors in
+> this overview describe pre-v0.9 behavior. Both are removed in v0.9; the
+> gateway, signer, storage, and RFC 9162 log paths remain current. See the
+> [v0.9 migration note](../migration-0.9.md).
+
 Witness separates coordination, signing, shared verification, and client
 consumption. The separation is a code-organization and trust-boundary choice;
 it is not a promise that any one component is independently secure.

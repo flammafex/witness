@@ -1,58 +1,58 @@
-# External anchoring
+# External anchoring (historical, removed in v0.9)
 
-External anchoring is optional. When enabled, the gateway's background anchor
-manager submits a closed batch and its Merkle root to configured providers.
-`minimum_required` controls how many provider successes are required for the
-anchor operation. Anchoring is asynchronous and provider outages do not alter
+> **Status: removed in v0.9.** The Internet Archive, Trillian, DNS TXT, and
+> Ethereum anchor providers are gone, along with `external_anchors` config keys
+> (inert but tolerated). This page is kept as the historical description of what
+> the feature did. See the [v0.9 migration note](../migration-0.9.md).
+
+## What it did
+
+External anchoring was optional. When enabled, the gateway's background anchor
+manager submitted a closed batch and its Merkle root to configured providers.
+`minimum_required` controlled how many provider successes were required for the
+anchor operation. Anchoring was asynchronous and provider outages did not alter
 the already-confirmed home attestation.
 
-The current provider implementations are:
+The historical provider implementations were:
 
-| Provider | Current operation |
+| Provider | Operation |
 | --- | --- |
-| Internet Archive | Sends a deterministic data URL containing network, batch, root, period, and count to the Save API. |
-| Trillian/Tessera | Adds a JSON batch entry to the configured log and records returned tree/index/inclusion data. |
-| DNS TXT | Requests a TXT record named `_witness-<batch>.<domain>` containing the batch ID, root, network, period, and count. |
-| Ethereum/blockchain | Sends a zero-value transaction to itself with the raw 32-byte Merkle root as input data and waits for a receipt. |
+| Internet Archive | Sent a deterministic data URL containing network, batch, root, period, and count to the Save API. |
+| Trillian/Tessera | Added a JSON batch entry to the configured log and recorded returned tree/index/inclusion data. |
+| DNS TXT | Requested a TXT record named `_witness-<batch>.<domain>` containing the batch ID, root, network, period, and count. |
+| Ethereum/blockchain | Sent a zero-value transaction to itself with the raw 32-byte Merkle root as input data and waited for a receipt. |
 
-Each successful provider produces an `ExternalAnchorProof` containing a
-provider type, local creation timestamp, provider-specific JSON, and sometimes
-the anchored bytes. The gateway persists proofs and exposes them through
+Each successful provider produced an `ExternalAnchorProof` containing a provider
+type, local creation timestamp, provider-specific JSON, and sometimes the
+anchored bytes. The gateway persisted proofs and exposed them through
 `/v1/anchors/:hash` and proof bundles.
 
-Internet Archive requests use the gateway's hardened HTTP client and resolver.
-Trillian and DNS currently use unrestricted `reqwest` clients. Ethereum checks
-the RPC URL with URL preflight validation during provider initialization, but
-its subsequent RPC traffic does not use the hardened client. Ethereum anchoring
-also requires a signing wallet, so operators must protect those credentials and
-account for gas.
+## Why it was removed
 
-## Implemented behavior
+Every provider imported its own trust model, credentials, retention story, and
+failure mode: an Ethereum wallet and gas budget, a Trillian deployment, DNS
+zone control, or a third-party Save API. None of them strengthened the actual
+guarantee — a receipt co-signed by the configured signers — and two of the
+provider paths never used the hardened SSRF-filtered client. The honest product
+is the receipt, not a chain of "present" anchor records that no verifier checked
+cryptographically.
 
-Anchors commit batch metadata/root, not the original document. They are
-independent durability signals layered after home threshold signing and batch
-closure. Providers can be enabled independently, and failures return provider
-errors rather than fabricating a proof.
-
-## Assumptions
+## Historical assumptions
 
 The external service's own availability, retention, DNS semantics, log policy,
-or blockchain finality are trusted according to the operator's threat model.
-An Ethereum receipt is evidence of a mined successful transaction, not a
-universal finality guarantee.
+or blockchain finality were trusted according to the operator's threat model. An
+Ethereum receipt was evidence of a mined successful transaction, not a universal
+finality guarantee.
 
-## Non-goals
+## Historical non-goals (still true)
 
-Anchoring does not turn Witness into a blockchain consensus system, replace the
-home witness threshold, reveal document content, or prove authorship. It also
-does not make every returned provider record independently verified by the
-current offline proof-bundle verifier.
+Anchoring never turned Witness into a blockchain consensus system, never
+replaced the home signer set, never revealed document content, and never proved
+authorship. It also never made every returned provider record independently
+verified by the offline proof-bundle verifier.
 
 ## TODO — maintainer review
 
-Review each provider's outbound transport and SSRF behavior as an operational
-risk, especially the unrestricted Trillian/DNS clients and Ethereum's
-preflight-only URL check. Also review proof and finality semantics, especially
-DNS propagation, Internet Archive Save API behavior, Trillian response
-validation, and Ethereum confirmation depth. Add explicit provider verification
-before calling anchors “verified” rather than “present.”
+Confirm that no remaining page, guide, or operator document tells anyone to
+enable anchor providers, and decide the fate of `ExternalAnchorProof` types and
+the `/v1/anchors/:hash` read surface (retained for historical rows or dropped).

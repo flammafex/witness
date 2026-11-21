@@ -91,6 +91,8 @@ echo "Starting gateway on port 8080..."
 # Create database file if it doesn't exist
 touch "$PROJECT_ROOT/examples/gateway.db"
 
+# Close batches quickly in the demo unless the caller overrides the period.
+WITNESS_BATCH_PERIOD_SECS="${WITNESS_BATCH_PERIOD_SECS:-10}" \
 "$PROJECT_ROOT/target/release/witness-gateway" \
     --config "$PROJECT_ROOT/examples/network.json" \
     --port 8080 \

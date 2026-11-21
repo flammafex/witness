@@ -5,7 +5,7 @@
 //! into a single [`ApiDoc`], which the `gen_openapi` binary serializes to
 //! `docs/openapi.yaml`.
 //!
-//! Operator-facing routes (`/v1/federation/anchor`, `/metrics`, `/admin/*`)
+//! Operator-facing routes (`/metrics`, `/admin/*`)
 //! are intentionally excluded — they are auth-gated peer/ops surfaces, not
 //! part of the client SDK surface (spec §7.2–7.3).
 
@@ -28,12 +28,12 @@ use super::routes::HealthResponse;
 #[openapi(
     info(
         title = "Witness Gateway API",
-        description = "Client-facing HTTP API for the Witness quorum timestamper.\n\n\
+        description = "Client-facing HTTP API for the Witness m-of-N co-signing gateway.\n\n\
             All hashes and signatures are lowercase hex strings (no `0x` prefix). \
             `AttestationSignatures` contains the ordinary Ed25519 signatures from \
             each witness. \
             See docs/sdk-enhancement-spec.md §3.4–3.5 for the normative encoding rules.\n\n\
-            Operator-facing routes (`/v1/federation/anchor`, `/metrics`, `/admin/*`) are \
+            Operator-facing routes (`/metrics`, `/admin/*`) are \
             intentionally not documented here. The WebSocket event stream is documented in \
             docs/asyncapi.yaml.",
         version = env!("CARGO_PKG_VERSION")

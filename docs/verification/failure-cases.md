@@ -40,8 +40,9 @@ claiming authenticated batching or a federated result.
 
 A relative timestamp such as `minutes ago` is local display formatting, not a
 protocol check. A gateway-provided `/v1/config` is informational and lacks
-public keys. A fetched `/v1/network` config is a trust-on-first-use choice
-unless independently reviewed or pinned. External-anchor presence is not
+public keys. A `/v1/network` config fetched at verification time
+(`--trust-gateway`, `--online`) trusts the gateway's key list unless
+independently reviewed or pinned. External-anchor presence is not
 provider validation. Legacy BLS configurations and aggregate receipts are
 unsupported and rejected. No Witness result proves content authenticity, ownership,
 confidentiality, or globally agreed time.

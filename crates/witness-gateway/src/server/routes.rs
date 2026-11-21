@@ -1,5 +1,4 @@
 use std::net::SocketAddr;
-use std::time::Duration;
 
 use axum::{
     extract::{connect_info::ConnectInfo, State},
@@ -9,16 +8,16 @@ use axum::{
 use witness_core::merkle::{consistency_path, inclusion_path};
 use witness_core::types::{AttestationJobResponse, AttestationJobStatus, CreateAttestationRequest};
 use witness_core::{
-    AttestationEvent, BatchInclusion, CrossAnchorRequest, CrossAnchorResponse, ExternalAnchorProof,
-    LogConsistencyProof, LogInclusionProofResponse, MerkleProof, MerkleProofResponse, MerkleTree,
-    NetworkConfigPublic, ProofBundle, VerifyRequest, VerifyResponse,
+    BatchInclusion, ExternalAnchorProof, LogConsistencyProof, LogInclusionProofResponse,
+    MerkleProof, MerkleProofResponse, MerkleTree, NetworkConfigPublic, ProofBundle, VerifyRequest,
+    VerifyResponse,
 };
 
 // Types referenced only by the (feature-gated) `#[utoipa::path]` annotations.
 #[cfg(feature = "openapi")]
 use witness_core::{NetworkVerificationConfig, SignedTreeHead};
 
-use super::{AttestationState, CoreState, FederationState, MetricsState};
+use super::{AttestationState, CoreState, MetricsState};
 use crate::epoch::epoch_secs;
 use crate::error::AppError;
 use crate::metrics::RequestTimer;
@@ -89,14 +88,6 @@ pub(super) async fn network_config_handler(State(state): State<CoreState>) -> im
 pub(super) fn decode_hash(hash: &str) -> Result<[u8; 32], AppError> {
     let hash_bytes = hex::decode(hash).map_err(|_| AppError::InvalidHash)?;
     hash_bytes.try_into().map_err(|_| AppError::InvalidHash)
-}
-
-fn attestation_created_event(hash: [u8; 32], timestamp: u64) -> AttestationEvent {
-    AttestationEvent {
-        event_type: "attestation".to_string(),
-        hash: hex::encode(hash),
-        timestamp,
-    }
 }
 
 /// Rebuild the merkle tree over a batch's stored leaves and produce the
@@ -549,15 +540,12 @@ pub(super) async fn create_attestation_handler(
     }
 
     tracing::info!("Received attestation request for hash: {}", request.hash);
+    // Reservation/creation is deliberately *not* broadcast: only confirmed
+    // attestations emit a WebSocket event (see AttestationWorker).
     let reservation = state
         .storage
         .reserve_job(&hash, &state.config.id, epoch_secs())
         .await?;
-
-    if reservation.created {
-        let event = attestation_created_event(hash, reservation.job.attestation.timestamp);
-        let _ = state.event_tx.send(event);
-    }
 
     let status = job_http_status(reservation.job.status);
     Ok((status, Json(reservation.job)))
@@ -568,92 +556,6 @@ pub(super) fn job_http_status(status: AttestationJobStatus) -> StatusCode {
         AttestationJobStatus::Pending | AttestationJobStatus::Retryable => StatusCode::ACCEPTED,
         AttestationJobStatus::Confirmed | AttestationJobStatus::Failed => StatusCode::OK,
     }
-}
-
-// ============================================================================
-// FederationState handler
-// ============================================================================
-
-pub(super) async fn federation_anchor_handler(
-    State(state): State<FederationState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    headers: axum::http::HeaderMap,
-    Json(request): Json<CrossAnchorRequest>,
-) -> Result<impl IntoResponse, AppError> {
-    if !state.auth_store.has_current_tokens() {
-        tracing::warn!("Rejected federation request: inbound_auth_token not configured");
-        return Err(AppError::Unauthorized);
-    }
-
-    let provided = headers
-        .get(AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
-
-    match provided {
-        Some(token) if state.auth_store.validate_auth_token(token) => {}
-        _ => {
-            tracing::warn!("Rejected unauthenticated federation anchor request");
-            return Err(AppError::Unauthorized);
-        }
-    }
-
-    let client_ip = real_ip(&headers, addr, &state.trusted_proxies);
-    if state.rate_limiter.check_key(&client_ip).is_err() {
-        tracing::warn!("Federation rate limit exceeded for IP: {}", client_ip);
-        return Err(AppError::RateLimited);
-    }
-
-    tracing::info!(
-        "Received cross-anchor request from network: {}",
-        request.batch.network_id
-    );
-
-    state
-        .storage
-        .reserve_job(&request.batch.merkle_root, &state.config.id, epoch_secs())
-        .await?;
-
-    // Cross-anchor callers still require a signed response, but signing now
-    // goes through the same durable verified worker as public submissions.
-    let witness_attestation = {
-        let mut confirmed = None;
-        for _ in 0..150 {
-            let job = state
-                .storage
-                .get_job(&request.batch.merkle_root)
-                .await?
-                .ok_or(AppError::InternalError)?;
-            if job.status == AttestationJobStatus::Failed {
-                return Err(AppError::InternalError);
-            }
-            if let Some(signed) = job.signed_attestation {
-                confirmed = Some(signed);
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        confirmed.ok_or(AppError::InsufficientSignatures {
-            got: 0,
-            required: state.config.threshold,
-        })?
-    };
-
-    let timestamp = epoch_secs();
-
-    let cross_anchor = witness_core::CrossAnchor {
-        batch: request.batch,
-        witnessing_network: state.config.id.clone(),
-        witness_attestation,
-        timestamp,
-    };
-
-    tracing::info!(
-        "Created cross-anchor for network: {}",
-        cross_anchor.batch.network_id
-    );
-
-    Ok(Json(CrossAnchorResponse { cross_anchor }))
 }
 
 // ============================================================================
@@ -685,13 +587,14 @@ pub(super) async fn metrics_handler(
 
 #[cfg(test)]
 mod tests {
-    use super::{attestation_created_event, decode_hash};
+    use super::decode_hash;
+    use crate::server::confirmed_event;
 
     #[test]
-    fn created_event_hash_is_canonical_for_uppercase_input() {
+    fn confirmed_event_hash_is_canonical_for_uppercase_input() {
         let input = "A591A6D40BF420404A011733CFB7B190D62C65BF0BCDA32B57B277D9AD9F146E";
         let decoded = decode_hash(input).ok().unwrap();
-        let event = attestation_created_event(decoded, 123);
+        let event = confirmed_event(decoded, 123);
 
         assert_eq!(event.hash, input.to_ascii_lowercase());
         assert_eq!(event.timestamp, 123);

@@ -2,11 +2,11 @@
 
 ## Responsibility
 
-The source directory implementing `witness-core`: every domain type, cryptographic primitive, and verification path the other four crates compile against. Modules are ordered to mirror the layered trust chain — from the signed payload (`types`) and strict multisig container (`signature_scheme`) down to the Ed25519 primitives (`crypto`), then the batch/anchor layers (`merkle`, `log`, `federation`, `external_anchors`), the wire adapters (`serde_hex`), and the error surface (`error`).
+The source directory implementing `witness-core`: every domain type, cryptographic primitive, and verification path the other crates compile against. Modules are ordered to mirror the layered trust chain — from the signed payload (`types`) and strict multisig container (`signature_scheme`) down to the Ed25519 primitives (`crypto`), then the batch layer (`merkle`, `log`) and the wire-frozen compatibility modules (`federation`, `external_anchors`), the wire adapters (`serde_hex`), and the error surface (`error`).
 
 ## Design
 
-- **Module layering**: `types` (domain + wire) → `signature_scheme` (strict Ed25519 multisig container) → `crypto` (sign/verify primitives) → `merkle` (RFC 9162 batch tree) → `log` (STH/audit chains) → `federation` (cross-anchoring + `ProofBundle`) → `external_anchors` (provider shapes) → `serde_hex` (wire hex) → `error` (`WitnessError`).
+- **Module layering**: `types` (domain + wire) → `signature_scheme` (strict Ed25519 multisig container) → `crypto` (sign/verify primitives) → `merkle` (RFC 9162 batch tree) → `log` (STH/audit chains) → `federation` (wire-frozen batch/`ProofBundle` types and verifier) → `external_anchors` (wire-frozen provider/proof shapes) → `serde_hex` (wire hex) → `error` (`WitnessError`).
 - **Public surface is funneled through `lib.rs` re-exports**; no module depends on another beyond the public API, keeping the module graph acyclic.
 - **One signing-message format everywhere**: all crypto and verification paths sign/verify `Attestation::to_bytes()`, and the STH layer funnels its digest into that same path via `TreeHead::to_attestation()`.
 - **Proof structures carry their own context** (`tree_size`, `leaf_index`, `root`) so verifiers are position-aware and cannot be tricked by truncated paths.
@@ -16,13 +16,13 @@ The source directory implementing `witness-core`: every domain type, cryptograph
 
 - **Entry**: hashes arrive as `TimestampRequest`/`CreateAttestationRequest`; the gateway constructs an `Attestation` (`types.rs`) and dispatches signing to witnesses. `SignRequest`/`SignResponse` are the core-side wire contract.
 - **Signing**: node calls `crypto::sign_attestation` (Ed25519); signatures are collected into `AttestationSignatures` (`signature_scheme.rs`).
-- **Verification**: `crypto::verify_signed_attestation` checks each Ed25519 signature with duplicate-signer rejection and enforces the configured verification threshold.
-- **Batching/auditing**: attestation hashes seed `merkle.rs` trees; roots become `AttestationBatch`es, STH `TreeHead`s (`log.rs`), and cross-anchor payloads (`federation.rs`); `verify_proof_bundle` re-assembles and checks the whole chain offline.
+- **Verification**: `crypto::verify_signed_attestation` checks each Ed25519 signature with duplicate-signer rejection and enforces the configured required signer count.
+- **Batching/auditing**: attestation hashes seed `merkle.rs` trees; roots become `AttestationBatch`es and STH `TreeHead`s (`log.rs`). The `federation.rs` cross-anchor and `external_anchors.rs` provider types remain available so legacy proof bundles can be re-verified offline, but no production flow creates new cross-anchors or anchor proofs in v0.9.
 - **Exit**: proofs/attestations serialize to JSON via `serde_hex` adapters and leave the crate as `VerifyResponse`/`ProofBundleVerification`/`SignedTreeHead` payloads.
 
 ## Integration
 
-- `types.rs` feeds every consumer's wire contract (node, gateway, cli); `crypto.rs` powers node signing and gateway/cli verification; `log.rs` powers the auditor's STH-chain walk and the gateway's STH endpoint; `federation.rs` powers gateway cross-anchoring and cli's offline `verify_proof_bundle`; `external_anchors.rs` feeds the gateway's anchoring driver and cli's display; `error.rs` types are mapped to HTTP by the gateway's `AppError`.
+- `types.rs` feeds every consumer's wire contract (node, gateway, cli, client); `crypto.rs` powers node signing and gateway/cli/SDK verification; `log.rs` powers the auditor's STH-chain walk and the gateway's STH endpoint; `federation.rs` provides compatibility types plus cli/SDK offline `verify_proof_bundle`; `external_anchors.rs` provides compatibility proof shapes for historical anchor reads and display; `error.rs` types are mapped to HTTP by the gateway's `AppError`.
 - Nothing below this directory is consumed externally; the crate root (`lib.rs`) is the only boundary consumers see.
 
 ## Modules
@@ -50,7 +50,7 @@ The source directory implementing `witness-core`: every domain type, cryptograph
 ### log.rs
 - **Responsibility:** RFC 9162-style Signed Tree Head and consistency-chain verification — the audit path proving no history rewrite. **Security-sensitive (STH verification).**
 - **Key types/functions:** `STH_DOMAIN` (bumping it is a hard fork of the scheme), `TreeHead` (`signing_digest` with length-prefixed `network_id`, `to_attestation`), `SignedTreeHead`, `verify_signed_tree_head` (network-id match + digest equality + threshold sig), `LogConsistencyProof`, `verify_log_consistency` (both STHs then RFC 9162 §2.1.4.2), `verify_inclusion_against_sth`.
-- **Consumed by:** witness-auditor (STH/consistency walking), gateway (STH publish/verify), cli.
+- **Consumed by:** witness-auditor (STH/consistency walking), gateway (STH publish/verify), cli and the Rust/TS SDKs.
 
 ### signature_scheme.rs
 - **Responsibility:** the Ed25519 network scheme and strict multisig container on the wire. **Security-sensitive (serialization).**
@@ -58,14 +58,14 @@ The source directory implementing `witness-core`: every domain type, cryptograph
 - **Consumed by:** `types.rs`, `crypto.rs`, gateway, node.
 
 ### federation.rs
-- **Responsibility:** Phase-2 federation — batch types, cross-anchor verification, and the four-layer offline `ProofBundle` verifier. Verification logic is **security-sensitive**; data types are not.
+- **Responsibility:** wire-frozen federation compatibility layer — batch types, `CrossAnchor` verification, and the layered offline `ProofBundle` verifier. No gateway flow produces new cross-anchors in v0.9; the types and verifier are retained so historical bundles still parse and verify. Verification logic is **security-sensitive**; data types are not.
 - **Key types/functions:** `AttestationBatch`, `CrossAnchor`, `verify_cross_anchor` (hash↔merkle_root, network-id, peer-config, threshold sig), `FederationConfig`, `PeerNetworkInfo` (auth tokens `skip_serializing`), `CrossAnchorRequest`/`Response`, `FederatedAttestation`, `FederatedVerifyRequest`/`Response`, `VerificationLevel` (`None`/`Basic`/`MerkleConsistent`/`Federated{peer_count}`), `BatchInclusion`, `ProofBundle`, `ProofVerificationConfig`, `verify_proof_bundle` (per-layer results; internally consistent inclusion is structural evidence only, with no STH in the bundle; hard error only if the home threshold sig fails), `ProofBundleVerification`.
-- **Consumed by:** gateway (batching/cross-anchoring), cli (`verify_proof_bundle`), `external_anchors.rs` (depends on `AttestationBatch`).
+- **Consumed by:** gateway (batch types, historical cross-anchor reads, proof-bundle assembly), cli and the SDKs (`verify_proof_bundle`), `external_anchors.rs` (depends on `AttestationBatch`).
 
 ### external_anchors.rs
-- **Responsibility:** Phase-3 external anchoring — provider types, configuration, and proof payload shapes. Types only; no outbound calls (the SSRF-filtered networking lives in the gateway).
+- **Responsibility:** wire-frozen external-anchor compatibility types — provider configuration and proof payload shapes. Types only; no outbound calls remain (the anchor providers and manager were removed from the gateway in v0.9).
 - **Key types:** `AnchorProviderType` (`InternetArchive`/`Trillian`/`DnsTxt`/`Blockchain`), `AnchorProviderConfig` (flattened provider-specific `serde_json::Value`), `ExternalAnchorsConfig` (`anchor_period` default 3600, `minimum_required` default 1), `ExternalAnchorProof`, `AnchoredBatch`, `AnchorRequest`, `AnchorResponse`.
-- **Consumed by:** gateway (anchoring driver + provider dispatch), cli (proof display), `federation.rs` (`ExternalAnchorProof` in `ProofBundle`).
+- **Consumed by:** gateway (config tolerance and historical anchor-proof reads), cli/SDK (historical proof display), `federation.rs` (`ExternalAnchorProof` in `ProofBundle`).
 
 ### serde_hex.rs
 - **Responsibility:** custom serde adapters encoding raw bytes as lowercase hex on the wire. **Security-sensitive (wire serialization).**

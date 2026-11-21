@@ -1,5 +1,10 @@
 # Anchored-batch verification
 
+> **Status: historical layers.** Cross-anchor and external-anchor verification
+> describe pre-v0.9 behavior. Both layers are removed in v0.9; the home
+> co-signature and RFC 9162 Merkle layers below are still current. See the
+> [v0.9 migration note](../migration-0.9.md).
+
 Batch and anchoring are additional layers after the home threshold signature:
 
 1. the home network signs the attestation;

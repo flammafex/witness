@@ -16,8 +16,8 @@ The documentation in this directory is grouped as follows:
 
 - [Guides](guides/index.md) describe supported user and operator workflows.
 - [Prior art](prior-art/index.md) gives cautious context about adjacent systems.
-- [Roadmap](roadmap.md) records TODO items for maintainer review; it is not a
-  promise of delivery.
+- [Migration to v0.9](migration-0.9.md) records the terminology, removed
+  surfaces, and frozen wire contract for downstream consumers.
 
 The root `CONTRIBUTING.md` remains authoritative if this page and it ever
 disagree.

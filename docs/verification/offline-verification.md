@@ -33,8 +33,8 @@ secret-free file where possible and protect operational files.
 Each peer file must have a distinct ID from the home network and from other
 peer files. Peer IDs must correspond to the home federation policy for their
 cross-anchors to verify. The configuration is the trust anchor: a file copied
-from an untrusted gateway is a trust-on-first-use choice and should be pinned
-or independently reviewed when that matters.
+from an untrusted gateway is only as trustworthy as that gateway; save and
+review it once, then reuse the saved file.
 
 ## What is checked
 

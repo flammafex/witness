@@ -25,10 +25,12 @@ import {
   HttpStatusError,
   JobFailedError,
   NotFoundError,
+  ResponseMismatchError,
   TimeoutError,
   TransportError,
   WitnessError,
 } from './errors.js';
+import { toHex } from './decode.js';
 import { formatU64, parseWitnessJson, stringifyWitnessJson, toBigIntU64 } from './json.js';
 import { subscribeEvents, type EventsSubscription, type SubscribeOptions } from './ws.js';
 import type { U64 } from './types.generated.js';
@@ -46,12 +48,6 @@ export type PollConfig = {
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_POLL_INTERVAL_MS = 2_000;
 const DEFAULT_POLL_TIMEOUT_MS = 180_000;
-
-function toHex(bytes: Uint8Array): string {
-  let out = '';
-  for (const b of bytes) out += b.toString(16).padStart(2, '0');
-  return out;
-}
 
 type RequestOptions = { signal?: AbortSignal; deadlineAt?: number };
 
@@ -239,15 +235,40 @@ export class WitnessClient {
   // Read path
   // ========================================================================
 
-  /** Fetch the canonical attestation job for a hash. */
+  /**
+   * Fetch the canonical attestation job for a hash.
+   *
+   * Throws `ResponseMismatchError` if the job hash differs from the request
+   * or its signed attestation does not match the job's attestation tuple.
+   */
   async getAttestation(hash: Uint8Array, options?: { signal?: AbortSignal; deadlineAt?: number }): Promise<AttestationJobResponse> {
     WitnessClient.assertHash(hash);
-    return this.request<AttestationJobResponse>(
-      this.url(`/v1/attestations/${toHex(hash)}`),
+    const expectedHash = toHex(hash);
+    const job = await this.request<AttestationJobResponse>(
+      this.url(`/v1/attestations/${expectedHash}`),
       { method: 'GET' },
       true,
       options,
     );
+    const attestation = job?.attestation;
+    if (typeof attestation?.hash !== 'string' || attestation.hash.toLowerCase() !== expectedHash) {
+      throw new ResponseMismatchError('job attestation hash does not match the requested hash');
+    }
+    if (job.signed_attestation != null) {
+      const signed = job.signed_attestation.attestation;
+      // Both tuples came from the lossless codec, so matching u64s have the
+      // same number/bigint representation.
+      if (
+        typeof signed?.hash !== 'string' ||
+        signed.hash.toLowerCase() !== expectedHash ||
+        signed.timestamp !== attestation.timestamp ||
+        signed.network_id !== attestation.network_id ||
+        signed.sequence !== attestation.sequence
+      ) {
+        throw new ResponseMismatchError('signed attestation does not match the job attestation');
+      }
+    }
+    return job;
   }
 
   /**
@@ -256,6 +277,7 @@ export class WitnessClient {
    * - `confirmed` with a `signed_attestation` → resolves with it.
    * - `confirmed` **without** a signed attestation is a protocol violation and
    *   throws `DecodeError` (never a silent success).
+   * - A job or signed attestation mismatch throws `ResponseMismatchError`.
    * - `failed` → `JobFailedError`.
    * - Timeout → `ConfirmationTimeoutError` carrying the last status.
    * - `signal` abort stops polling.
@@ -265,6 +287,7 @@ export class WitnessClient {
    */
   async waitForConfirmation(hash: Uint8Array, poll?: PollConfig): Promise<SignedAttestation> {
     WitnessClient.assertHash(hash);
+    const requestedHash = new Uint8Array(hash);
     const intervalMs = poll?.intervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     const timeoutMs = poll?.timeoutMs ?? DEFAULT_POLL_TIMEOUT_MS;
     const signal = poll?.signal;
@@ -289,7 +312,7 @@ export class WitnessClient {
 
         let job: AttestationJobResponse;
         try {
-          job = await this.getAttestation(hash, {
+          job = await this.getAttestation(requestedHash, {
             signal: merged.signal,
             deadlineAt,
           });
@@ -304,7 +327,7 @@ export class WitnessClient {
         if (job.status === 'confirmed') {
           if (!job.signed_attestation) {
             throw new DecodeError(
-              `job for hash ${toHex(hash)} reported confirmed without a signed_attestation`,
+              `job for hash ${toHex(requestedHash)} reported confirmed without a signed_attestation`,
             );
           }
           return job.signed_attestation;

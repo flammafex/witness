@@ -1,137 +1,81 @@
 # Pulls pre-built images from the Forgejo registry.
 # To build locally instead: docker compose -f docker-compose.yaml -f docker-compose.build.yaml up
+# Separate mounts isolate signer files from peer containers, not from the Docker host.
+x-witness-node: &witness-node
+  image: git.carpocratian.org/sibyl/witness-node:latest
+  # The entrypoint prepares its volume directories, then drops to witness
+  # before generating or reading the signing config.
+  user: root
+  entrypoint: ["/bin/bash", "/witness-node-entrypoint.sh"]
+  configs:
+    - source: witness-node-entrypoint
+      target: /witness-node-entrypoint.sh
+  healthcheck:
+    test: ["CMD", "curl", "-f", "http://localhost:3000/health"]
+    interval: 10s
+    timeout: 5s
+    retries: 3
+    start_period: 5s
+  networks:
+    - witness-net
+
 services:
-  # ============================================================================
-  # SETUP SERVICE (Ephemeral)
-  # ============================================================================
-  # This service runs once to generate keys and configuration files for the
-  # cluster. It saves them to the shared 'witness-config' volume.
-  setup:
-    image: git.carpocratian.org/sibyl/witness-node:latest
-    volumes:
-      - witness-config:/data
-    entrypoint: ["/bin/bash", "-c"]
-    # Script to generate keys for 3 witnesses and create network.json
-    command:
-      - |
-        if [ -f /data/network.json ]; then
-          echo "✅ Configuration already exists. Skipping setup."
-          exit 0
-        fi
-
-        echo "🔧 Generating Witness Keys..."
-        
-        # Helper to generate node config and return pubkey,auth token
-        gen_config() {
-          ID=$1
-          # Generate keypair using the binary
-          OUT=$$(witness-node --generate-key)
-          PRIV=$$(echo "$$OUT" | grep "Private key:" | awk '{print $$3}')
-          PUB=$$(echo "$$OUT" | grep "Public key:" | awk '{print $$3}')
-          TOKEN=$$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
-          
-          # Write Node Config
-          echo "{\"id\": \"witness-$$ID\", \"private_key\": \"$$PRIV\", \"port\": 3000, \"host\": \"0.0.0.0\", \"network_id\": \"docker-net\", \"max_clock_skew\": 300, \"signing_auth_token\": \"$$TOKEN\"}" > /data/witness$$ID.json
-          echo "$$PUB,$$TOKEN"
-        }
-
-        W1=$$(gen_config 1)
-        W2=$$(gen_config 2)
-        W3=$$(gen_config 3)
-
-        IFS=',' read -r PUB1 TOKEN1 <<< "$$W1"
-        IFS=',' read -r PUB2 TOKEN2 <<< "$$W2"
-        IFS=',' read -r PUB3 TOKEN3 <<< "$$W3"
-
-        echo "📝 Creating network.json..."
-        cat > /data/network.json <<EOF
-        {
-          "id": "docker-net",
-          "threshold": 2,
-          "witnesses": [
-            { "id": "witness-1", "pubkey": "$$PUB1", "endpoint": "http://witness-1:3000", "auth_token": "$$TOKEN1" },
-            { "id": "witness-2", "pubkey": "$$PUB2", "endpoint": "http://witness-2:3000", "auth_token": "$$TOKEN2" },
-            { "id": "witness-3", "pubkey": "$$PUB3", "endpoint": "http://witness-3:3000", "auth_token": "$$TOKEN3" }
-          ],
-          "federation_peers": [],
-          "external_anchors": { "enabled": false, "providers": [] }
-        }
-        EOF
-        
-        echo "✅ Setup complete."
-
-  # ============================================================================
-  # WITNESS NODES
-  # ============================================================================
   witness-1:
-    image: git.carpocratian.org/sibyl/witness-node:latest
-    depends_on:
-      setup:
-        condition: service_completed_successfully
+    <<: *witness-node
+    command: ["witness-1"]
     volumes:
-      - witness-config:/data
-    command: ["witness-node", "--config", "/data/witness1.json", "--host", "0.0.0.0"]
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:3000/health"]
-      interval: 10s
-      timeout: 5s
-      retries: 3
-      start_period: 5s
-    networks:
-      - witness-net
+      - witness1-secrets:/data
+      - witness1-registration:/registration
 
   witness-2:
-    image: git.carpocratian.org/sibyl/witness-node:latest
-    depends_on:
-      setup:
-        condition: service_completed_successfully
+    <<: *witness-node
+    command: ["witness-2"]
     volumes:
-      - witness-config:/data
-    command: ["witness-node", "--config", "/data/witness2.json", "--host", "0.0.0.0"]
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:3000/health"]
-      interval: 10s
-      timeout: 5s
-      retries: 3
-      start_period: 5s
-    networks:
-      - witness-net
+      - witness2-secrets:/data
+      - witness2-registration:/registration
 
   witness-3:
-    image: git.carpocratian.org/sibyl/witness-node:latest
-    depends_on:
-      setup:
-        condition: service_completed_successfully
+    <<: *witness-node
+    command: ["witness-3"]
     volumes:
-      - witness-config:/data
-    command: ["witness-node", "--config", "/data/witness3.json", "--host", "0.0.0.0"]
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:3000/health"]
-      interval: 10s
-      timeout: 5s
-      retries: 3
-      start_period: 5s
-    networks:
-      - witness-net
+      - witness3-secrets:/data
+      - witness3-registration:/registration
 
-  # ============================================================================
-  # GATEWAY
-  # ============================================================================
-  gateway:
-    image: git.carpocratian.org/sibyl/witness-gateway:latest
+  # Assemble the gateway config from per-signer registration data (public
+  # keys and bearer tokens). This service never mounts any signing seeds.
+  setup:
+    image: git.carpocratian.org/sibyl/witness-node:latest
+    user: witness
     depends_on:
-      setup:
-        condition: service_completed_successfully
       witness-1:
         condition: service_healthy
       witness-2:
         condition: service_healthy
       witness-3:
         condition: service_healthy
+    network_mode: none
+    entrypoint: ["/bin/bash", "/witness-setup-entrypoint.sh"]
+    configs:
+      - source: witness-setup-entrypoint
+        target: /witness-setup-entrypoint.sh
+    volumes:
+      - witness1-registration:/registration/witness-1:ro
+      - witness2-registration:/registration/witness-2:ro
+      - witness3-registration:/registration/witness-3:ro
+      - gateway-config:/data
+      - gateway-data:/gateway-data:ro # Detect an existing database without its config
+
+  gateway:
+    image: git.carpocratian.org/sibyl/witness-gateway:latest
+    depends_on:
+      setup:
+        condition: service_completed_successfully
     ports:
       - "8080:8080"
     volumes:
-      - witness-config:/config
+      # Keep a separate read-only mount outside /config for compatibility
+      # with older gateway images whose entrypoint chmods /config.
+      - gateway-config:/run/witness:ro
       - gateway-data:/data
     env_file:
       - path: .env
@@ -139,10 +83,10 @@ services:
     environment:
       - RUST_LOG=info,witness_gateway=debug
       - WITNESS_JOB_SIGNING_WINDOW_SECS=${WITNESS_JOB_SIGNING_WINDOW_SECS:-300}
+      - WITNESS_BATCH_PERIOD_SECS=${WITNESS_BATCH_PERIOD_SECS:-60}
       - WITNESS_ATTESTATION_WORKERS=${WITNESS_ATTESTATION_WORKERS:-4}
       - WITNESS_MAX_ACTIVE_JOBS=${WITNESS_MAX_ACTIVE_JOBS:-1000}
-    # Point config to the shared volume, and db to the persistence volume
-    command: ["witness-gateway", "--config", "/config/network.json", "--host", "0.0.0.0", "--port", "8080", "--database", "/data/gateway.db"]
+    command: ["witness-gateway", "--config", "/run/witness/network.json", "--host", "0.0.0.0", "--port", "8080", "--database", "/data/gateway.db"]
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
       interval: 10s
@@ -152,9 +96,22 @@ services:
     networks:
       - witness-net
 
+configs:
+  witness-node-entrypoint:
+    file: ./docker-entrypoint-node.sh
+  witness-setup-entrypoint:
+    file: ./docker-entrypoint-setup.sh
+
 volumes:
-  witness-config: # Shared keys and network.json
-  gateway-data:   # SQLite database persistence
+  # Do not reuse the legacy witness-config volume: it contains all signer seeds.
+  witness1-secrets:
+  witness2-secrets:
+  witness3-secrets:
+  witness1-registration:
+  witness2-registration:
+  witness3-registration:
+  gateway-config:
+  gateway-data:
 
 networks:
   witness-net:

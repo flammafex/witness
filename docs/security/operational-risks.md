@@ -5,12 +5,11 @@ claims that the controls eliminate the risk.
 
 ## Keys, credentials, and configuration
 
-Witness private signing keys, signing bearer tokens, federation tokens,
-external-provider credentials, admin keys, metrics tokens, WebSocket tokens,
-and secret-bearing configuration are high-value assets. A host, database,
-backup, log, or deployment-config compromise can expose them. Restrict access,
-use high-entropy deployment-specific values, and never publish secret-bearing
-configuration.
+Witness private signing keys, signing bearer tokens, admin keys, metrics tokens,
+WebSocket tokens, and secret-bearing configuration are high-value assets. A
+host, database, backup, log, or deployment-config compromise can expose them.
+Restrict access, use high-entropy deployment-specific values, and never publish
+secret-bearing configuration.
 
 ## Gateway and storage
 
@@ -23,36 +22,38 @@ historical honesty.
 
 ## Network and authentication
 
-The gateway and witness node speak plain HTTP. Internet-facing traffic requires
-TLS termination at a trusted reverse proxy or load balancer. Witness signing
+The gateway and signing servers speak plain HTTP. Internet-facing traffic
+requires TLS termination at a trusted reverse proxy or load balancer. Signing
 routes should be private or network-restricted. Admin routes need an API key
-and additional proxy/network restriction; metrics and WebSocket routes are
-public unless their configured tokens or proxy controls protect them. With no
-WebSocket token, `/ws/events` immediately broadcasts each newly reserved
-digest and timestamp, exposing hash-submission activity to anyone who can
-reach the route. Trust forwarded client IP headers only behind a trusted proxy.
+and additional proxy/network restriction; metrics stay public unless
+`WITNESS_METRICS_TOKEN` or proxy controls protect them. WebSocket events require
+`WITNESS_WS_AUTH_TOKEN`; without it the endpoint is disabled (HTTP 503), and
+there is no unauthenticated mode. Events carry confirmed attestations only, so
+no reservation or submission stream is exposed. Trust forwarded client IP
+headers only behind a trusted proxy.
 
 ## Outbound requests and SSRF
 
-Federation and external anchors make outbound requests. The hardened client and
-resolver protect witness, federation, and Internet Archive
-paths. Trillian and DNS currently use unrestricted `reqwest`, and Ethereum
-performs URL preflight validation only. A malicious or mistaken destination
-could therefore reach internal services on those provider paths. Review every
-outbound URL and treat provider-specific SSRF handling as an operational risk;
-do not weaken the hardened controls to make an unreviewed topology work.
+The gateway makes outbound requests to configured signing servers. The hardened
+client and resolver protect those paths; review every configured signer URL and
+treat SSRF handling as an operational control. Do not weaken it to make an
+unreviewed topology work. The provider-specific anchor paths that used
+unrestricted HTTP clients were removed with anchoring in v0.9, so a stale
+`external_anchors` block no longer creates that exposure — but it also no
+longer does anything useful.
 
 ## Availability and abuse
 
-Witnesses, gateways, SQLite disks, federation peers, and external
-anchor providers may be unavailable. Threshold collection can fail or become
-slow when witnesses are unavailable. Gateway and node IP limits are defense in
-depth. Deployment-level admission controls and reverse-proxy policy remain
-operator responsibilities and do not hide transport metadata.
+Signing servers, gateways, and SQLite disks may be unavailable. Signature
+collection can fail or become slow when too few signers respond. Gateway and
+node IP limits are defense in depth. Deployment-level admission controls and
+reverse-proxy policy remain operator responsibilities and do not hide transport
+metadata.
 
-## Threshold and independence
+## Signer count and independence
 
-A compromised witness can sign misleading data, and threshold collusion can
-produce a result accepted by the configured policy. Federation and geographic
-or jurisdictional diversity can add independent durability, but neither
-provides BFT consensus, global ordering, or immunity from collusion.
+A compromised signer can sign misleading data, and a colluding set that reaches
+the required signer count can produce a receipt accepted by the configured
+policy. Geographic or jurisdictional diversity can add real independence, but
+it does not provide consensus, global ordering, or immunity from collusion.
+Three keys on one host are one signer with extra steps.

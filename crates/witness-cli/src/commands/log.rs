@@ -1,21 +1,44 @@
 //! `witness log` subcommands: fetch STHs and verify RFC 9162 consistency
-//! proofs against a network's published [`NetworkVerificationConfig`].
+//! proofs against a pinned network config or explicitly trusted gateway config.
 
 use anyhow::{Context, Result};
-use witness_core::{verify_log_consistency, verify_signed_tree_head, NetworkVerificationConfig};
+use clap::Args;
+use witness_client::{verify_consistency, verify_sth, NetworkVerificationConfig, WitnessClient};
 
-use witness_client::WitnessClient;
+use super::VerificationTrust;
+
+#[derive(Args)]
+pub struct LogVerification {
+    /// Verify locally against the selected network config
+    #[arg(long, requires = "verification_trust")]
+    verify: bool,
+
+    #[command(flatten)]
+    trust: VerificationTrust,
+}
+
+impl LogVerification {
+    async fn config(
+        &self,
+        gateway: &str,
+        output: &str,
+    ) -> Result<Option<NetworkVerificationConfig>> {
+        if self.verify {
+            Ok(Some(self.trust.load(gateway, output).await?))
+        } else {
+            Ok(None)
+        }
+    }
+}
 
 /// Fetch and display the gateway's latest STH.  When `--verify` is set, also
-/// check the threshold signatures against the gateway's network config.
-pub async fn sth(gateway: &str, output: &str, verify: bool) -> Result<()> {
+/// check the threshold signatures against the selected network config.
+pub async fn sth(gateway: &str, output: &str, verification: &LogVerification) -> Result<()> {
     let client = WitnessClient::new(gateway)?;
     let sth = client.sth().await?;
 
-    if verify {
-        let config: NetworkVerificationConfig = client.network().await?;
-        let count =
-            verify_signed_tree_head(&sth, &config).context("STH signature verification failed")?;
+    if let Some(config) = verification.config(gateway, output).await? {
+        let count = verify_sth(&sth, &config).context("STH signature verification failed")?;
         eprintln!(
             "STH verified: {} of {} signatures valid (threshold: {})",
             count,
@@ -42,14 +65,20 @@ pub async fn consistency(
     first: u64,
     second: u64,
     output: &str,
-    verify: bool,
+    verification: &LogVerification,
 ) -> Result<()> {
     let client = WitnessClient::new(gateway)?;
     let proof = client.consistency(first, second).await?;
 
-    if verify {
-        let config: NetworkVerificationConfig = client.network().await?;
-        verify_log_consistency(&proof, &config).context("Consistency proof verification failed")?;
+    if let Some(config) = verification.config(gateway, output).await? {
+        let actual = (proof.old_sth.tree_size(), proof.new_sth.tree_size());
+        anyhow::ensure!(
+            actual == (first, second),
+            "Consistency proof covers tree sizes {} and {}, not requested sizes {first} and {second}",
+            actual.0,
+            actual.1
+        );
+        verify_consistency(&proof, &config).context("Consistency proof verification failed")?;
         eprintln!(
             "Consistency proof verified: tree[{}] is a prefix of tree[{}]",
             first, second

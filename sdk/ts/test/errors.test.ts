@@ -7,6 +7,7 @@ import {
   JobFailedError,
   ConfirmationTimeoutError,
   DecodeError,
+  ResponseMismatchError,
   VerificationError,
   AuthRequiredError,
 } from '../src/errors';
@@ -19,6 +20,7 @@ describe('error hierarchy', () => {
     expect(new JobFailedError(3, 'boom').code).toBe('job_failed');
     expect(new ConfirmationTimeoutError('pending').code).toBe('confirmation_timeout');
     expect(new DecodeError('x').code).toBe('decode');
+    expect(new ResponseMismatchError('x').code).toBe('response_mismatch');
     expect(new VerificationError('bad-signature').code).toBe('verification');
     expect(new AuthRequiredError().code).toBe('auth_required');
   });
@@ -31,6 +33,7 @@ describe('error hierarchy', () => {
       new JobFailedError(1),
       new ConfirmationTimeoutError('failed'),
       new DecodeError('x'),
+      new ResponseMismatchError('x'),
       new VerificationError('sub-threshold'),
       new AuthRequiredError(),
     ];
@@ -62,6 +65,7 @@ describe('error hierarchy', () => {
       'duplicate-signer',
       'unknown-witness',
       'bad-signature',
+      'hash-mismatch',
       'index-size-mismatch',
       'ambiguous-signature-encoding',
     ] as const;

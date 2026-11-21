@@ -5,11 +5,15 @@ Read this before making changes.
 
 ## What this is
 
-Witness is a Rust workspace implementing a content-private, accountless quorum
-timestamper. Clients submit SHA-256 hashes; a federation of witness nodes
-threshold-signs an attestation. Optional federation cross-anchoring and
-external anchors (Internet Archive, Trillian, DNS, Ethereum) add durability.
-Admission is handled by bounded gateway limits and deployment-level controls.
+Witness is a Rust workspace implementing a self-hosted, m-of-N co-signed
+timestamp receipt service (self-hosted, several signing servers). Clients submit
+SHA-256 hashes; a set of independent signing servers each applies an ordinary
+Ed25519 signature; the gateway returns the co-signed receipt once the required
+signer count is met (RFC 9162 Merkle batching/STHs included). Federation
+cross-anchoring and external anchors (Internet Archive, Trillian, DNS,
+Ethereum) were removed in v0.9 — remaining `federation`/`external_anchors`
+config keys are inert but tolerated for downstream compatibility. Admission is
+handled by bounded gateway limits and deployment-level controls.
 
 Pre-1.0, unaudited, not Byzantine-fault-tolerant. Treat all signing,
 verification, and serialization code as high-stakes.
@@ -20,18 +24,18 @@ verification, and serialization code as high-stakes.
 crates/
   witness-core/      Shared lib: types, Ed25519 crypto, Merkle/log/proofs
   witness-node/      Signing service binary (holds private keys)
-  witness-gateway/   Main binary: API, aggregation, storage, batching, federation, anchoring
+  witness-gateway/   Main binary: API, aggregation, storage, batching
   witness-cli/       CLI binary `witness`
   witness-auditor/   Independent auditor walking RFC 9162 STH chains
 configs/server/      nginx template with per-route IP allowlists
 docs/                threat-model, release, operator/security documentation
-examples/            setup/start/demo scripts + federation/ variants
+examples/            setup/start/demo scripts
 migrations/          (per-crate, under crates/*/migrations/) forward-only SQL
 ```
 
 Key files:
 - `crates/witness-core/src/types.rs` — domain model (Attestation, SignedAttestation, NetworkConfig, request/response types)
-- `crates/witness-gateway/src/server.rs` — all HTTP routes + `timestamp_handler` (~1500 lines, largest file)
+- `crates/witness-gateway/src/server/` — all HTTP routes (`routes.rs`), WS (`ws.rs`), OpenAPI (`openapi.rs`); `timestamp_handler` lives in routes.rs (largest file)
 - `crates/witness-gateway/src/storage.rs` — SQLite persistence
 - `crates/witness-gateway/migrations/` — fresh pre-launch SQL baseline compiled in via `sqlx::migrate!`
 - `Cargo.toml` — workspace deps centralized here; crates reference via `.workspace = true`
@@ -101,14 +105,14 @@ These areas are security-sensitive or operationally fragile. Flag and ask before
 - signing or verification logic (Ed25519)
 - attestation serialization format
 - Merkle roots, inclusion proofs, consistency proofs, signed tree heads
-- witness auth tokens, federation auth tokens, admin/metrics/WebSocket auth
-- gateway admission, signing-window, and trusted-proxy configuration
-- external anchor providers (outbound network calls; SSRF filter must stay enabled)
+- witness auth tokens, admin/metrics/WebSocket auth (the `FederationAuthStore` module is retained but dead post-v0.9 — scheduled for Phase 1 deletion)
+- gateway admission, signing-window, rate-limit, and trusted-proxy configuration
+- outbound HTTP (SSRF filter must stay enabled; external anchor providers were removed in v0.9)
 - database migrations (forward-only; a missing `0003` migration exists in the sequence — confirm before renumbering or adding)
 - `network.json` shape (carries witness `auth_token` in plaintext; operational secret)
 - `CorsLayer::permissive()` on the gateway router — confirm intent before tightening
 
-Also: the project has had no external security audit and no CI gates yet (per docs/threat-model.md). Treat crypto paths as unverified-by-third-parties.
+Also: the project has had no external security audit (per docs/threat-model.md); CI runs fmt/clippy/test/build but is not a substitute for one. Treat crypto paths as unverified-by-third-parties.
 
 ## Definition of done
 

@@ -1,5 +1,10 @@
 # Workers
 
+> **Status note (v0.9):** the anchor-manager and federation-client sections below
+> are historical. External anchoring and federation cross-anchoring are removed
+> in v0.9; leases, retries, signature collection, batching, and STH issuance
+> remain current. See the [v0.9 migration note](../migration-0.9.md).
+
 The gateway uses background tasks so admission does not need to hold an HTTP
 request open while witnesses are contacted. Work is represented in SQLite and
 can be reclaimed after a process restart or an expired lease.
@@ -67,13 +72,18 @@ deterministic `(sequence, hash)` order. It does not use a timestamp watermark,
 so a job that confirms after a long retry remains eligible. It stores the batch
 and its Merkle membership transactionally.
 
-The current implementation starts the periodic batch manager only when
-federation is enabled and `batch_period` is non-zero. On each close it also
-issues an RFC 9162 STH over the complete closed-batch log. STH signing uses the
-same witness endpoint and threshold verifier as ordinary attestations. If STH
-signing fails, the batch remains stored; a later close can issue a later STH.
+The batch manager runs every `WITNESS_BATCH_PERIOD_SECS` seconds (default 60;
+`0` disables it), independent of the legacy `federation` config block, and runs
+once immediately at startup. Each tick closes a batch if there are eligible
+attestations, then makes sure the latest signed checkpoint (STH) covers the
+whole log. If the log has grown past the latest STH, or no STH exists, it
+signs one over the current tree; an existing STH for that tree size is never
+stored twice. Checkpoint signing sends the same signing request as ordinary
+attestations, verifies each signer response as it arrives, and stops once
+enough distinct valid signatures are collected. If signing fails, the batch
+remains stored and the next tick retries, even when no new attestations arrive.
 
-## Anchor manager
+## Anchor manager (removed in v0.9; historical)
 
 After a batch is closed, the anchor manager starts provider requests in the
 background and in parallel. It persists successful `ExternalAnchorProof`
@@ -88,14 +98,14 @@ Internet Archive, while Trillian and DNS use unrestricted `reqwest`; Ethereum
 has URL preflight validation only. Provider transport therefore remains an
 operational risk that requires review.
 
-## Federation client
+## Federation client (removed in v0.9; historical)
 
-The federation client also runs after batch closure. It submits the batch to
+The federation client also ran after batch closure. It submits the batch to
 configured peer gateways. Each peer can produce a signed attestation over the
 batch Merkle root in the peer's own network. Requests are asynchronous and
 bearer-authenticated. Cross-anchor verification requires the peer's public
 verification configuration.
 
-Federation and external anchoring are durability layers after home-network
-confirmation. Neither worker is a consensus or rollback-prevention mechanism
-by itself.
+Federation and external anchoring added extra signatures or publication records
+after home-network confirmation. Neither was a consensus or rollback-prevention
+mechanism by itself.

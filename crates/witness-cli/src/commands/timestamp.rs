@@ -75,7 +75,10 @@ pub async fn run(
                 println!("Last error: {}", error);
             }
             if let Some(attestation) = &job.signed_attestation {
-                println!("Signatures: {} verified", attestation.signature_count());
+                println!(
+                    "Signatures: {} reported by gateway (not verified locally)",
+                    attestation.signature_count()
+                );
             } else {
                 println!("Poll with: witness status {}", hash);
             }

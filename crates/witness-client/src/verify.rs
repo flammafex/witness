@@ -2,7 +2,7 @@
 //!
 //! These are thin wrappers over `witness-core`; `witness-client` never
 //! re-implements any cryptography. Verification functions only take configs as
-//! parameters — fetching configs from a gateway is the caller's explicit TOFU
+//! parameters — using gateway-supplied keys is the caller's explicit trust
 //! choice, never a silent default here.
 
 use witness_core::{
@@ -21,12 +21,31 @@ pub fn verify(signed: &SignedAttestation, config: &NetworkVerificationConfig) ->
     witness_core::verify_signed_attestation(signed, config).map_err(Error::Verification)
 }
 
+/// Verify that a receipt covers `expected_hash` and meets the signature threshold.
+///
+/// The hash is checked before any signature verification. Returns the number of
+/// valid signatures.
+pub fn verify_for_hash(
+    signed: &SignedAttestation,
+    expected_hash: [u8; 32],
+    config: &NetworkVerificationConfig,
+) -> Result<usize> {
+    let actual_hash = signed.attestation.hash;
+    if actual_hash != expected_hash {
+        return Err(Error::HashMismatch {
+            expected: hex::encode(expected_hash),
+            actual: hex::encode(actual_hash),
+        });
+    }
+    verify(signed, config)
+}
+
 /// Verify a self-contained [`ProofBundle`] offline against the supplied
 /// network configurations.
 ///
-/// Returns an error only if the home network's threshold signature is invalid;
-/// other layers (batch inclusion, cross-anchors) are reported per-layer in the
-/// result.
+/// Returns an error if the trust configuration or home network's threshold
+/// signature is invalid. Optional layers (batch inclusion, cross-anchors) are
+/// reported per-layer in the result; callers must check their status.
 pub fn verify_proof_bundle(
     bundle: &ProofBundle,
     config: &ProofVerificationConfig,
@@ -49,15 +68,31 @@ pub fn verify_consistency(
     witness_core::verify_log_consistency(proof, config).map_err(Error::Verification)
 }
 
-/// Verify an RFC 9162 inclusion proof against the STH carried in the response.
+/// Verify RFC 9162 inclusion of the expected `leaf` under an authenticated STH.
+///
+/// The STH's network ID and signatures must match `config`. The proof's
+/// `tree_size` must match the STH and the path must lead to its committed root.
+/// Returns the number of valid STH signatures. This does not establish that
+/// the STH is fresh or consistent with a previously trusted head.
+pub fn verify_log_inclusion(
+    proof: &LogInclusionProofResponse,
+    leaf: [u8; 32],
+    config: &NetworkVerificationConfig,
+) -> Result<usize> {
+    let count = verify_sth(&proof.sth, config)?;
+    verify_log_inclusion_path(proof, leaf)?;
+    Ok(count)
+}
+
+/// Check an RFC 9162 inclusion path against the root carried in the response.
 ///
 /// The proof's `tree_size` must match the STH's `tree_size` (position-awareness,
 /// §3.6). The audit path is then checked against the STH's committed root.
 ///
-/// Note: this verifies the inclusion proof against the STH's root. Verifying the
-/// STH's threshold signature requires a `NetworkVerificationConfig` and is done separately
-/// via [`verify_sth`].
-pub fn verify_log_inclusion(proof: &LogInclusionProofResponse, leaf: [u8; 32]) -> Result<()> {
+/// **Warning: this authenticates nothing.** It does not verify the STH's
+/// signatures or network identity. Use [`verify_log_inclusion`] for authenticated
+/// inclusion.
+pub fn verify_log_inclusion_path(proof: &LogInclusionProofResponse, leaf: [u8; 32]) -> Result<()> {
     if proof.tree_size != proof.sth.tree_head.tree_size {
         return Err(Error::Verification(WitnessError::InvalidSignature));
     }

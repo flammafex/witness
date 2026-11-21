@@ -3,7 +3,7 @@ mod commands;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-use commands::{anchors, get, log, timestamp, verify, verify_proof};
+use commands::{anchors, get, log, timestamp, verify, verify_proof, VerificationTrust};
 
 #[derive(Parser)]
 #[command(name = "witness")]
@@ -55,9 +55,23 @@ enum Commands {
     },
 
     /// Verify a signed attestation
+    #[command(group(clap::ArgGroup::new("receipt_trust")
+        .required(true)
+        .args(["network_config", "trust_gateway"])))]
     Verify {
         /// Path to attestation JSON file
         file: String,
+
+        #[command(flatten)]
+        trust: VerificationTrust,
+
+        /// Expected receipt hash (hex encoded SHA-256)
+        #[arg(long, conflicts_with = "data")]
+        hash: Option<String>,
+
+        /// Verify that the receipt covers the SHA-256 of this data file
+        #[arg(long, conflicts_with = "hash")]
+        data: Option<String>,
 
         /// Output format: json or text
         #[arg(short, long, default_value = "text")]
@@ -83,7 +97,7 @@ enum Commands {
         command: LogCommands,
     },
 
-    /// Verify a full proof bundle (threshold sig + batch + cross-anchors + external anchors)
+    /// Verify a signed receipt and any batch path or cross-anchors in its proof bundle
     VerifyProof {
         /// Path to a proof bundle JSON file (mutually exclusive with --hash)
         #[arg(long, conflicts_with = "hash")]
@@ -107,6 +121,10 @@ enum Commands {
         #[arg(long)]
         online: bool,
 
+        /// Require authenticated inclusion under the gateway's latest signed tree head
+        #[arg(long)]
+        require_log_inclusion: bool,
+
         /// Output format: json or text
         #[arg(short, long, default_value = "text")]
         output: String,
@@ -121,9 +139,8 @@ enum LogCommands {
         #[arg(short, long, default_value = "text")]
         output: String,
 
-        /// Verify threshold signatures against the gateway's network config
-        #[arg(long)]
-        verify: bool,
+        #[command(flatten)]
+        verification: log::LogVerification,
     },
 
     /// Fetch and (optionally) verify an RFC 9162 consistency proof
@@ -140,9 +157,8 @@ enum LogCommands {
         #[arg(short, long, default_value = "text")]
         output: String,
 
-        /// Verify the proof chain offline against the gateway's network config
-        #[arg(long)]
-        verify: bool,
+        #[command(flatten)]
+        verification: log::LogVerification,
     },
 }
 
@@ -162,8 +178,22 @@ async fn main() -> Result<()> {
         Commands::Status { hash, output } => {
             get::run(&cli.gateway, &hash, &output).await?;
         }
-        Commands::Verify { file, output } => {
-            verify::run(&cli.gateway, &file, &output).await?;
+        Commands::Verify {
+            file,
+            trust,
+            hash,
+            data,
+            output,
+        } => {
+            verify::run(
+                &cli.gateway,
+                &file,
+                &trust,
+                hash.as_deref(),
+                data.as_deref(),
+                &output,
+            )
+            .await?;
         }
         Commands::Config {} => {
             let client = witness_client::WitnessClient::new(&cli.gateway)?;
@@ -174,16 +204,19 @@ async fn main() -> Result<()> {
             anchors::run(&cli.gateway, &hash, &output).await?;
         }
         Commands::Log { command } => match command {
-            LogCommands::Sth { output, verify } => {
-                log::sth(&cli.gateway, &output, verify).await?;
+            LogCommands::Sth {
+                output,
+                verification,
+            } => {
+                log::sth(&cli.gateway, &output, &verification).await?;
             }
             LogCommands::Consistency {
                 first,
                 second,
                 output,
-                verify,
+                verification,
             } => {
-                log::consistency(&cli.gateway, first, second, &output, verify).await?;
+                log::consistency(&cli.gateway, first, second, &output, &verification).await?;
             }
         },
         Commands::VerifyProof {
@@ -192,6 +225,7 @@ async fn main() -> Result<()> {
             network_config,
             peer_config,
             online,
+            require_log_inclusion,
             output,
         } => {
             verify_proof::run(
@@ -201,6 +235,7 @@ async fn main() -> Result<()> {
                 network_config,
                 peer_config,
                 online,
+                require_log_inclusion,
                 &output,
             )
             .await?;
@@ -239,5 +274,48 @@ mod tests {
         assert!(error
             .to_string()
             .contains("unexpected argument '--freebird-token'"));
+    }
+
+    #[test]
+    fn verify_requires_exactly_one_trust_source_and_at_most_one_expected_digest() {
+        let base = ["witness", "verify", "receipt.json"];
+        let parse =
+            |args: &[&str]| Cli::try_parse_from(base.into_iter().chain(args.iter().copied()));
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--network-config", "pin.json"]).is_ok());
+        assert!(parse(&["--trust-gateway"]).is_ok());
+        assert!(parse(&["--network-config", "pin.json", "--trust-gateway"]).is_err());
+        assert!(parse(&["--trust-gateway", "--hash", "00", "--data", "file"]).is_err());
+    }
+
+    #[test]
+    fn log_verification_requires_an_explicit_trust_source() {
+        for command in [
+            vec!["witness", "log", "sth"],
+            vec![
+                "witness",
+                "log",
+                "consistency",
+                "--first",
+                "1",
+                "--second",
+                "2",
+            ],
+        ] {
+            let parse = |args: &[&str]| {
+                Cli::try_parse_from(command.iter().copied().chain(args.iter().copied()))
+            };
+            assert!(parse(&[]).is_ok());
+            assert!(parse(&["--verify"]).is_err());
+            assert!(parse(&["--verify", "--network-config", "pin.json"]).is_ok());
+            assert!(parse(&["--verify", "--trust-gateway"]).is_ok());
+            assert!(parse(&[
+                "--verify",
+                "--network-config",
+                "pin.json",
+                "--trust-gateway"
+            ])
+            .is_err());
+        }
     }
 }

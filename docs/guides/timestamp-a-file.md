@@ -20,15 +20,17 @@ save it for polling. A confirmed job contains the signed attestation.
 ```bash
 witness status <64-character-sha256-hex>
 witness attest --hash <64-character-sha256-hex> --save confirmed-job.json
-witness verify confirmed-job.json
+witness verify confirmed-job.json --network-config pinned-network.json --data document.pdf
 # A standalone signed object is accepted too:
 jq '.signed_attestation' confirmed-job.json > signed-attestation.json
-witness verify signed-attestation.json
+witness verify signed-attestation.json --network-config pinned-network.json --data document.pdf
 ```
 
 Replace the placeholder with the actual hash; it is not a literal CLI value.
-`verify` fetches the public verification configuration from the gateway and
-performs cryptographic verification locally. It rejects pending, retryable, or
+`pinned-network.json` is the operator's public signer-key file, obtained once
+through a channel you trust; `--trust-gateway` fetches the gateway's current
+list instead. `--data` rejects a receipt for any other file. Verification is
+performed locally. It rejects pending, retryable, or
 failed job snapshots, and a failed verification exits non-zero in both text and
 JSON output modes.
 

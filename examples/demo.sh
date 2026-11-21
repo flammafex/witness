@@ -2,7 +2,13 @@
 
 # Demo script showing Witness capabilities
 
-set -e
+set -euo pipefail
+
+GATEWAY=${WITNESS_GATEWAY:-http://localhost:8080}
+
+witness() {
+    cargo run --quiet --release -p witness-cli -- --gateway "$GATEWAY" "$@"
+}
 
 echo "╔════════════════════════════════════════════╗"
 echo "║   Witness Timestamping Demo               ║"
@@ -10,7 +16,7 @@ echo "╚═══════════════════════�
 echo
 
 # Check if network is running
-if ! curl -s http://localhost:8080/health > /dev/null 2>&1; then
+if ! curl -fsS --max-time 5 "$GATEWAY/health" > /dev/null 2>&1; then
     echo "❌ Gateway is not running. Start with ./examples/start.sh"
     exit 1
 fi
@@ -19,24 +25,44 @@ echo "✓ Network is running"
 echo
 
 # Create a test file
+ARTIFACTS=$(mktemp -d "${TMPDIR:-/tmp}/witness-demo.XXXXXX")
+TEST_FILE="$ARTIFACTS/test-file.txt"
+NETWORK_CONFIG="$ARTIFACTS/network-verification.json"
+JOB="$ARTIFACTS/job.json"
+RECEIPT="$ARTIFACTS/attestation-signed.json"
+
 echo "1. Creating test file..."
-echo "Hello, Witness!" > /tmp/test-file.txt
-echo "   Content: Hello, Witness!"
+echo "Hello, Witness! Demo run ${ARTIFACTS##*/}" > "$TEST_FILE"
+echo "   File: $TEST_FILE"
 echo
 
-# Timestamp the file
-echo "2. Timestamping file..."
-HASH=$(sha256sum /tmp/test-file.txt | awk '{print $1}')
-cargo run -p witness-cli -- attest --file /tmp/test-file.txt
+# Pin public keys from local setup rather than trusting the gateway's response.
+echo "2. Saving the demo's public verification config..."
+jq '{id, threshold, signature_scheme: (.signature_scheme // "ed25519"),
+     witnesses: [.witnesses[] | {id, pubkey}]}' \
+    examples/network.json > "$NETWORK_CONFIG"
+echo "   Config: $NETWORK_CONFIG"
 echo
 
-# Wait for the attestation job to be confirmed
-echo "3. Waiting for attestation to be confirmed..."
-for i in $(seq 1 30); do
-    STATUS=$(cargo run -q -p witness-cli -- status "$HASH" 2>/dev/null | grep "Status:" | awk '{print $2}')
-    if [ "$STATUS" = "Confirmed" ]; then
-        echo "✓ Confirmed after ${i}s"
+# Timestamp the file and wait for the job to be confirmed.
+echo "3. Timestamping file and waiting for confirmation..."
+if command -v sha256sum > /dev/null 2>&1; then
+    HASH=$(sha256sum < "$TEST_FILE" | awk '{print $1}')
+else
+    HASH=$(shasum -a 256 < "$TEST_FILE" | awk '{print $1}')
+fi
+witness attest --hash "$HASH"
+deadline=$((SECONDS + 30))
+while :; do
+    witness status "$HASH" --output json > "$JOB"
+    status=$(jq -r '.status' "$JOB")
+    if [[ $status == confirmed ]]; then
+        echo "✓ Confirmed"
         break
+    fi
+    if [[ $status == failed ]] || (( SECONDS >= deadline )); then
+        echo "❌ Attestation did not confirm (status: $status). See $JOB" >&2
+        exit 1
     fi
     sleep 1
 done
@@ -44,24 +70,33 @@ echo
 
 # Save the signed attestation and verify it
 echo "4. Saving and verifying attestation..."
-cargo run -q -p witness-cli -- attest --hash "$HASH" --save /tmp/attestation.json >/dev/null
-jq -r '.signed_attestation' /tmp/attestation.json > /tmp/attestation-signed.json
-cargo run -p witness-cli -- verify /tmp/attestation-signed.json
+jq -e '.signed_attestation' "$JOB" > "$RECEIPT"
+witness verify "$RECEIPT" --network-config "$NETWORK_CONFIG" --hash "$HASH"
 echo
 
-# Show network config
-echo "5. Network configuration:"
-cargo run -p witness-cli -- config | head -20
+# Receipt confirmation can precede batch closure and the next signed tree head.
+echo "5. Waiting for signed log inclusion..."
+deadline=$((SECONDS + 90))
+proof_log="$ARTIFACTS/log-inclusion.txt"
+until witness verify-proof --hash "$HASH" --network-config "$NETWORK_CONFIG" \
+    --require-log-inclusion > "$proof_log" 2>&1; do
+    if (( SECONDS >= deadline )); then
+        echo "❌ Signed log inclusion did not verify:" >&2
+        cat "$proof_log" >&2
+        exit 1
+    fi
+    sleep 2
+done
+cat "$proof_log"
 echo
 
 echo "╔════════════════════════════════════════════╗"
 echo "║   Demo Complete!                           ║"
 echo "╚════════════════════════════════════════════╝"
 echo
-echo "The attestation has been saved to: /tmp/attestation.json"
-echo "This JSON file is your cryptographic proof that the file"
-echo "existed at the recorded timestamp."
+echo "Signed receipt: $RECEIPT"
+echo "Verification artifacts: $ARTIFACTS"
 echo
 echo "Try modifying the file and timestamping again:"
-echo "  echo 'Modified!' > /tmp/test-file.txt"
-echo "  cargo run -p witness-cli -- attest --file /tmp/test-file.txt"
+printf "  echo 'Modified!' >> %q\n" "$TEST_FILE"
+printf '  cargo run --release -p witness-cli -- --gateway %q attest --file %q\n' "$GATEWAY" "$TEST_FILE"

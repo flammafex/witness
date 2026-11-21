@@ -15,12 +15,13 @@ The default gateway is `http://localhost:8080`.
 witness attest --file document.pdf
 witness attest --hash <64-hex-sha256> --output json --save job.json
 witness status <64-hex-sha256> --output json
-witness verify signed-attestation.json
-witness verify confirmed-job.json
+witness verify signed-attestation.json --network-config pinned.json --data document.pdf
+witness verify confirmed-job.json --trust-gateway --hash <64-hex-sha256>
 witness config
 witness anchors <64-hex-sha256> --output json
-witness log sth --verify
-witness log consistency --first 10 --second 20 --verify
+witness log sth --verify --network-config pinned.json
+witness log consistency --first 10 --second 20 --verify --network-config pinned.json
+witness verify-proof --hash <64-hex-sha256> --network-config pinned.json --require-log-inclusion
 witness verify-proof --hash <64-hex-sha256> --online
 ```
 
@@ -34,13 +35,22 @@ and exit non-zero in both output modes.
 
 ## Local and remote verification
 
-`verify` fetches `/v1/network` and performs local threshold verification. It
-does not accept a local config path, so the fetched configuration is a
-trust-on-first-use choice. `verify-proof` is a separate command: it supports a
-saved bundle and `--network-config` for offline verification, or explicit
-`--online` to fetch the home and missing peer configs. With `--hash`, it checks
-that the fetched bundle contains the requested hash before loading trust
-configuration. `--peer-config` is repeatable.
+`verify` requires `--network-config <file>` (pinned public keys) or
+`--trust-gateway` (fetch `/v1/network` on this run, trusting the gateway's key
+list). `--hash` or `--data` makes it reject a receipt for any other hash. The
+same pin-or-trust rule applies to `log sth --verify` and
+`log consistency --verify`.
+
+`verify-proof` supports a saved bundle and `--network-config` for offline
+verification, or explicit `--online` to fetch the home and missing peer
+configs. With `--hash`, it checks that the fetched bundle contains the
+requested hash. It exits non-zero if any proof layer present in the bundle
+fails. `--require-log-inclusion` also fetches an inclusion proof under the
+latest signed checkpoint, verifies the checkpoint signatures, and fails if the
+hash is not yet logged. `--peer-config` is repeatable.
+
+`status` and `attest` show the signature count the gateway reports; they do not
+verify signatures.
 
 `config` calls `/v1/config`, which has no witness public keys and is not a
 verification trust anchor. `anchors` maps a gateway 404 to an empty display,

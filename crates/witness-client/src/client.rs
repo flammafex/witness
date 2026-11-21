@@ -139,12 +139,34 @@ impl WitnessClient {
         serde_json::from_slice(&bytes).map_err(Error::Decode)
     }
 
+    fn check_job(job: &AttestationJobResponse, requested_hash: [u8; 32]) -> Result<()> {
+        if job.attestation.hash != requested_hash {
+            return Err(Error::ResponseMismatch {
+                reason: format!(
+                    "job hash {} does not match requested hash {}",
+                    Self::hash_path(&job.attestation.hash),
+                    Self::hash_path(&requested_hash)
+                ),
+            });
+        }
+        if let Some(signed) = &job.signed_attestation {
+            if signed.attestation != job.attestation {
+                return Err(Error::ResponseMismatch {
+                    reason: "signed_attestation.attestation does not match job.attestation"
+                        .to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     // ========================================================================
     // Write path
     // ========================================================================
 
     /// Submit a hash for attestation. Idempotent: duplicate hashes return the
-    /// canonical existing job.
+    /// canonical existing job. Rejects responses for another hash or with an
+    /// inconsistent nested receipt.
     pub async fn create_attestation(&self, hash: [u8; 32]) -> Result<AttestationJobResponse> {
         let request = CreateAttestationRequest {
             hash: Self::hash_path(&hash),
@@ -155,7 +177,9 @@ impl WitnessClient {
             .json(&request);
         #[cfg(feature = "tracing")]
         tracing::debug!(hash = %request.hash, "submitting attestation");
-        self.send_json(req, false).await
+        let job = self.send_json(req, false).await?;
+        Self::check_job(&job, hash)?;
+        Ok(job)
     }
 
     // ========================================================================
@@ -163,18 +187,23 @@ impl WitnessClient {
     // ========================================================================
 
     /// Fetch the canonical attestation job for a hash.
+    ///
+    /// Rejects responses for another hash or with an inconsistent nested receipt.
     pub async fn get_attestation(&self, hash: [u8; 32]) -> Result<AttestationJobResponse> {
         let path = format!("/v1/attestations/{}", Self::hash_path(&hash));
         let req = self.client.get(self.url(&path));
-        self.send_json(req, true).await
+        let job = self.send_json(req, true).await?;
+        Self::check_job(&job, hash)?;
+        Ok(job)
     }
 
-    /// Poll `get_attestation` until the job reaches a terminal state.
+    /// Poll the job endpoint until the job reaches a terminal state.
     ///
     /// - `confirmed` with a `signed_attestation` → `Ok(signed)`.
     /// - `confirmed` **without** a signed attestation is a protocol violation
     ///   and returns a `Decode` error (never a silent success).
     /// - `failed` → `Error::JobFailed`.
+    /// - A mismatched job or nested attestation → `Error::ResponseMismatch`.
     /// - Timeout → `Error::ConfirmationTimeout` carrying the last status.
     ///
     /// The effective sleep per iteration is `max(poll.interval,
@@ -234,6 +263,7 @@ impl WitnessClient {
                     last_status,
                 });
             }
+            Self::check_job(&job, hash)?;
             last_status = job.status;
 
             match job.status {
@@ -337,8 +367,8 @@ impl WitnessClient {
     /// Fetch the public config (`GET /v1/config`).
     ///
     /// This is **informational only** (witness count, scheme, threshold). It is
-    /// **not** a trust anchor and is insufficient for verification — use
-    /// [`WitnessClient::network`] for a full witness pubkey set.
+    /// **not** a trust anchor and is insufficient for verification — use an
+    /// independently pinned [`NetworkVerificationConfig`].
     pub async fn public_config(&self) -> Result<NetworkConfigPublic> {
         let req = self.client.get(self.url("/v1/config"));
         self.send_json(req, true).await
@@ -347,6 +377,7 @@ impl WitnessClient {
     /// Fetch the secret-free [`NetworkVerificationConfig`] (`GET /v1/network`):
     /// witness public keys, threshold, scheme, and public federation policy.
     /// Operational endpoints, tokens, and provider configuration are excluded.
+    /// Using these keys as a trust anchor means explicitly trusting the gateway.
     pub async fn network(&self) -> Result<NetworkVerificationConfig> {
         self.network_from(&self.gateway_url).await
     }

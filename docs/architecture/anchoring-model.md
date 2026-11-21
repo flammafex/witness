@@ -1,5 +1,10 @@
 # Anchoring model
 
+> **Status: historical (removed in v0.9).** External anchor providers are no
+> longer part of Witness. This page is retained for operators running a pinned
+> pre-v0.9 tag. `external_anchors` config keys are inert but tolerated; see the
+> [v0.9 migration note](../migration-0.9.md).
+
 Anchoring happens after a home gateway has confirmed attestations and closed a
 batch. The anchored object is batch metadata and its Merkle root, not the
 original document or its content.

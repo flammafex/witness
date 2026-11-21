@@ -1,0 +1,64 @@
+{
+  "data": "Witness CLI verification fixture\n",
+  "network": {
+    "id": "cli-test-network",
+    "witnesses": [{
+      "id": "w1",
+      "pubkey": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+      "endpoint": "http://localhost:1"
+    }],
+    "threshold": 1
+  },
+  "signed": {
+    "attestation": {
+      "hash": "0b73585c69f3acfd590a646f5756cf1bbcf4996bc79561b5f84b5059f449a389",
+      "network_id": "cli-test-network",
+      "timestamp": 1700000001,
+      "sequence": 1
+    },
+    "signatures": {"signatures": [{
+      "witness_id": "w1",
+      "signature": "f73dfe630db047befdd84eeece4cc84d894a2d53efd7067b6c0f22fce4a6c2eb32c78afc3727221bf5f1370d87094381e755c5a8cf113dce174667377b44ee00"
+    }]}
+  },
+  "sth": {
+    "tree_head": {
+      "network_id": "cli-test-network",
+      "tree_size": 1,
+      "timestamp": 1700000002,
+      "root_hash": "393a110f63924a526d3c09a642c011a484c5a5d69c6b421bb489f522a7229dec"
+    },
+    "signed_attestation": {
+      "attestation": {
+        "hash": "dd0c1cab5385569462cb4744746c82675b4e2f026424532ef58ffb6b9e35da12",
+        "network_id": "cli-test-network",
+        "timestamp": 1700000002,
+        "sequence": 1
+      },
+      "signatures": {"signatures": [{
+        "witness_id": "w1",
+        "signature": "66634256bc83b4d328666c1f5609261ca558274837b6c0cfcac0876137df21b6d1e0eb52a50ed0d4da7f643e3a990cb8bd93869266a7dfa8e3d735a0d7b08903"
+      }]}
+    }
+  },
+  "other_sth": {
+    "tree_head": {
+      "network_id": "cli-test-network",
+      "tree_size": 1,
+      "timestamp": 1700000003,
+      "root_hash": "393a110f63924a526d3c09a642c011a484c5a5d69c6b421bb489f522a7229dec"
+    },
+    "signed_attestation": {
+      "attestation": {
+        "hash": "98816e7ccbebd3aefcba22d0908cd3cb0c19d71ec7fee4039a7869891e02bd92",
+        "network_id": "cli-test-network",
+        "timestamp": 1700000003,
+        "sequence": 1
+      },
+      "signatures": {"signatures": [{
+        "witness_id": "w1",
+        "signature": "53cade5c2059f7ee6de99c7e87143dd2b2e4961306d5ceca78624f9cc5f20fd6b5390872a2236641fe295e592a288a2072c900c26d20fdf15c00b0146d42ba0d"
+      }]}
+    }
+  }
+}

@@ -15,16 +15,18 @@ The canonical signing message is:
 hash (32) || timestamp (8 LE) || network_id_len (4 LE) || network_id || sequence (8 LE)
 ```
 
-The length prefix makes the network identifier unambiguous. Witnesses sign this
+The length prefix makes the network identifier unambiguous. Signers sign this
 exact byte sequence; clients verify it through `witness-core`.
 
 Creation is a durable job workflow. `POST /v1/attestations` validates a hash,
 deduplicates by hash, and atomically reserves the canonical tuple. A new or
 unconfirmed job is accepted for asynchronous processing. Lease-based workers
-retry witness calls with bounded backoff, and a confirmed response contains the
-threshold-signed attestation. A failed job is terminal. A duplicate confirmed
-job returns the existing attestation, and a duplicate expired job returns the
-same failed snapshot instead of creating a replacement tuple.
+retry signer calls with bounded backoff, and a confirmed response contains the
+co-signed attestation (see
+[Co-signatures and the required signer count](threshold-signatures.md)). A
+failed job is terminal. A duplicate confirmed job returns the existing
+attestation, and a duplicate expired job returns the same failed snapshot
+instead of creating a replacement tuple.
 
 The reservation timestamp is immutable; retries do not take a new timestamp.
 `WITNESS_JOB_SIGNING_WINDOW_SECS` defines the exclusive signing deadline. When
@@ -32,17 +34,16 @@ it expires, the gateway records terminal `failed` with
 `last_error: "signing_deadline_exceeded"`; it never refreshes the timestamp or
 silently keeps retrying an expired tuple.
 
-Each witness rejects a request whose timestamp is outside its configured clock
+Each signer rejects a request whose timestamp is outside its configured clock
 skew (300 seconds by default) or whose network ID is wrong. This is a sanity
 check, not a distributed clock protocol.
 
-For newly created jobs, the gateway also immediately broadcasts the lowercase
-digest and reserved timestamp on `/ws/events`. This event is sent before witness
-confirmation and is unauthenticated unless `WITNESS_WS_AUTH_TOKEN` is set.
+As of v0.9, `/ws/events` requires an auth token by default and broadcasts only
+confirmed attestations; the pre-confirmation reservation broadcast is removed.
 
 ## Assumptions
 
-The statement supported by the signed object is that the configured witnesses
+The statement supported by the signed object is that the configured signers
 signed this hash, network, sequence, and timestamp. Clients must obtain and
 trust the correct verification configuration; `/v1/network` is the public,
 secret-free configuration endpoint, while `/v1/config` is informational and is

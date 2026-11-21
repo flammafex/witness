@@ -27,6 +27,7 @@ The gateway's relevant flags are:
 | `--metrics-token` | environment | Metrics credential |
 | `--trusted-proxy` | none | Repeatable trusted reverse-proxy CIDR |
 | `--global-rate-limit-per-minute` | `600` | Global attestation admission limit |
+| `--batch-period-secs` (`WITNESS_BATCH_PERIOD_SECS`) | `60` | Seconds between Merkle batches and signed checkpoints; `0` disables both |
 
 Example with persistent local storage:
 
@@ -50,12 +51,19 @@ upstream, use `WITNESS_TRUSTED_PROXIES=127.0.0.1/32`.
 
 ## Network and witness configuration
 
-`network.json` defines the network ID, signature scheme, threshold, witness
-public keys and endpoints, and optional federation/anchor settings. Every
-witness entry must have a non-empty `auth_token`; startup aborts otherwise.
+`network.json` defines the network ID, signature scheme, threshold (the
+required signer count), signer public keys and endpoints. Legacy
+`federation`/`external_anchors` keys are still parsed but are inert in v0.9.
+Every witness entry must have a non-empty `auth_token`; startup aborts
+otherwise.
 Treat the file as a secret because the operational form contains bearer
 tokens. The public verification configuration is a different, secret-free
-artifact.
+artifact; distribute it to clients and auditors through a channel other than
+the gateway so they can pass it with `--network-config`.
+
+The gateway never needs signer private keys. Generate each signer's key on the
+signer's own host and copy only its public key and bearer token into
+`network.json`. Do not mount signer key files into the gateway.
 
 Witnesses should be reachable only over trusted/private network paths. Keep
 their signing endpoints out of the public route unless the deployment has an
@@ -76,14 +84,14 @@ terminal result is `status: "failed"` with
 the same canonical job; submitting the hash again returns that failed job
 instead of creating a replacement tuple.
 
-Configure admin, metrics, WebSocket, and federation authentication before
-exposure. With no WebSocket token, `/ws/events` is unauthenticated and
-immediately broadcasts the lowercase digest and reservation timestamp for each
-new reservation, before confirmation. The hardened outbound client is used for
-witness, federation, and Internet Archive requests; Trillian and DNS
-use unrestricted `reqwest`, and Ethereum has URL preflight validation only.
-Review every configured outbound URL and treat provider-specific SSRF exposure
-as an operational risk.
+Configure admin, metrics, and WebSocket authentication before exposure. When
+`WITNESS_WS_AUTH_TOKEN` is unset (or empty/whitespace), `/ws/events` is
+disabled: the upgrade is rejected with HTTP 503 and startup logs that the
+endpoint is disabled. There is no unauthenticated WebSocket mode. When a token
+is set, subscribers must answer the first-message `auth_required` challenge,
+and the stream carries confirmed attestations only (never reservations). The
+hardened outbound client is used for witness signing requests; the removed
+federation and anchor-provider clients no longer make outbound calls.
 
 Use a persistent local filesystem for SQLite. Do not place the database on a
 network filesystem or run multiple gateway processes against one database.

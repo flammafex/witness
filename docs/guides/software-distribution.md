@@ -18,15 +18,20 @@ extract `.signed_attestation`, and verify it:
 ```bash
 witness attest --hash <hash> --save package-confirmed.json
 jq '.signed_attestation' package-confirmed.json > package-attestation.json
-witness verify package-attestation.json
+witness verify package-attestation.json \
+  --network-config pinned-network.json --data package.tar.gz
 ```
 
 Use the actual 64-character SHA-256 hash in place of `<hash>`.
+`pinned-network.json` is the operator's public signer-key file, obtained once
+through a channel you trust (see
+[receipt signature verification](../verification/threshold-signature-verification.md)).
 
 ## What this establishes
 
-Verification establishes that the configured witness threshold signed the
-attestation for that digest. It does not establish who built or published the
+Verification establishes that at least the minimum number of the pinned
+signing keys signed the record for that digest, with a gateway-assigned
+timestamp accepted within the signers' clock tolerance. It does not establish who built or published the
 artifact, whether the build was reproducible, or whether the artifact is safe.
 Publish the digest and signature/provenance material according to the package
 ecosystem's existing controls.

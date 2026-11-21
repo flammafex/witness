@@ -32,6 +32,9 @@ examples/witness*.json
 .slim/worktrees.json
 # END oh-my-opencode-slim worktrees
 
+# Agent scratch / generated trees removed from the repo (must not return)
+/.slim/
+
 # Node / TypeScript SDK
 node_modules/
 sdk/ts/dist/

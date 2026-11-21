@@ -39,7 +39,10 @@ pub async fn run(gateway_url: &str, hash: &str, output_format: &str) -> Result<(
                 println!("Last error: {}", error);
             }
             if let Some(attestation) = &job.signed_attestation {
-                println!("Signatures: {} verified", attestation.signature_count());
+                println!(
+                    "Signatures: {} reported by gateway (not verified locally)",
+                    attestation.signature_count()
+                );
             }
         }
         _ => {

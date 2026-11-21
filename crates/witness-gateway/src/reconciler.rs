@@ -2,10 +2,11 @@ use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use witness_core::{
-    signature_scheme::AttestationSignatures, Attestation, NetworkConfig, SignResponse,
-    SignedAttestation, WitnessSignature,
+    signature_scheme::AttestationSignatures, Attestation, AttestationEvent, NetworkConfig,
+    SignResponse, SignedAttestation, WitnessSignature,
 };
 
 use crate::epoch::epoch_secs;
@@ -48,6 +49,7 @@ pub struct AttestationWorker {
     clock: Arc<dyn JobClock>,
     lease_secs: u64,
     request_timeout: Duration,
+    event_tx: Option<broadcast::Sender<AttestationEvent>>,
 }
 
 impl AttestationWorker {
@@ -63,7 +65,16 @@ impl AttestationWorker {
             clock: Arc::new(SystemJobClock),
             lease_secs: DEFAULT_LEASE_SECS,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            event_tx: None,
         }
+    }
+
+    /// Emit a broadcast event once a job is actually confirmed (signed and
+    /// servable via `GET /v1/attestations/{hash}`). Without a sender the
+    /// worker behaves exactly as before.
+    pub fn with_event_tx(mut self, event_tx: broadcast::Sender<AttestationEvent>) -> Self {
+        self.event_tx = Some(event_tx);
+        self
     }
 
     pub fn with_clock(mut self, clock: Arc<dyn JobClock>) -> Self {
@@ -133,6 +144,14 @@ impl AttestationWorker {
                     .await?;
                 if completed {
                     crate::metrics::record_attestation();
+                    // Confirmation is the only broadcast point: the job is now
+                    // signed, persisted, and servable via GET.
+                    if let Some(event_tx) = &self.event_tx {
+                        let _ = event_tx.send(crate::server::confirmed_event(
+                            signed.attestation.hash,
+                            signed.attestation.timestamp,
+                        ));
+                    }
                     Ok(RunOutcome::Confirmed)
                 } else {
                     Ok(RunOutcome::LeaseLost)

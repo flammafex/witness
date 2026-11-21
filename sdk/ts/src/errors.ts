@@ -13,6 +13,7 @@ export type WitnessErrorCode =
   | 'job_failed'
   | 'confirmation_timeout'
   | 'decode'
+  | 'response_mismatch'
   | 'verification'
   | 'auth_required';
 
@@ -24,6 +25,7 @@ export type VerificationFailureReason =
   | 'bad-signature'
   | 'invalid-config'
   | 'wrong-network'
+  | 'hash-mismatch'
   | 'index-size-mismatch'
   | 'ambiguous-signature-encoding';
 
@@ -107,6 +109,13 @@ export class ConfirmationTimeoutError extends WitnessError {
 export class DecodeError extends WitnessError {
   constructor(message: string) {
     super('decode', `failed to decode gateway response: ${message}`);
+  }
+}
+
+/** A gateway response does not match the requested hash or its own attestation. */
+export class ResponseMismatchError extends WitnessError {
+  constructor(message: string) {
+    super('response_mismatch', `gateway response mismatch: ${message}`);
   }
 }
 

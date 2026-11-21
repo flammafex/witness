@@ -1,8 +1,8 @@
 # Verification
 
 Witness clients submit a SHA-256 digest, not the source file. A confirmed
-attestation is a threshold-signed statement containing that digest, a Unix
-timestamp, the network ID, and a sequence number.
+attestation is a statement co-signed by the configured signer set, containing
+that digest, a Unix timestamp, the network ID, and a sequence number.
 
 Verification is local where possible. The CLI uses `witness-core` to check
 signatures and proof structure; a gateway's verification response is only an
@@ -15,10 +15,10 @@ that the content is confidential, or that the timestamp is globally agreed.
 - [Offline verification](offline-verification.md) — verify without gateway
   access.
 - [Merkle proofs](merkle-proofs.md) — batch and transparency-log inclusion.
-- [Threshold-signature verification](threshold-signature-verification.md) —
-  verify the home attestation signatures.
-- [Anchored-batch verification](anchored-batch-verification.md) — federation
-  and external anchoring.
+- [Receipt signature verification](threshold-signature-verification.md) —
+  check the signers' Ed25519 signatures against pinned keys and your file's hash.
+- [Anchored-batch verification](anchored-batch-verification.md) — historical
+  cross-anchor and external-anchor layers, removed in v0.9.
 - [Failure cases](failure-cases.md) — rejected inputs and non-verdicts.
 
 The HTTP surface is described separately in the [API reference](../api/index.md).
@@ -26,13 +26,15 @@ The HTTP surface is described separately in the [API reference](../api/index.md)
 ## Trust configuration
 
 `GET /v1/network` returns a secret-free `NetworkVerificationConfig` containing
-the network ID, witness IDs and public keys, threshold, signature scheme, and
-public federation policy. It is the input expected by local verification.
+the network ID, signer IDs and public keys, required signer count, and
+signature scheme. It is the input expected by local verification.
 
 `GET /v1/config` is informational only: it reports the ID, threshold, scheme,
-and witness count, but no witness public keys. It is not sufficient as a trust
-anchor. A configuration fetched from a gateway is a trust-on-first-use choice;
-pin or independently review it when the trust anchor matters.
+and signer count, but no signer public keys. It is not sufficient as a trust
+anchor. Fetching `/v1/network` at verification time means trusting the
+gateway's current key list on every run (the CLI requires `--trust-gateway`
+for this). Save and review it once, then pass the saved file with
+`--network-config`.
 
 This general online convenience does not apply to the independent auditor:
 `witness-auditor check` and `watch` require an independently supplied pinned

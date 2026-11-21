@@ -6,7 +6,7 @@
 //!
 //! # Local verification is the default
 //!
-//! The plainly-named [`verify`], [`verify_proof_bundle`], [`verify_sth`],
+//! The plainly-named [`verify_for_hash`], [`verify_proof_bundle`], [`verify_sth`],
 //! [`verify_consistency`] and [`verify_log_inclusion`] functions run client-side
 //! against `witness-core` semantics. They are thin wrappers over `witness-core`
 //! — this crate never re-implements any cryptography. Talking to `POST /v1/verify`
@@ -15,11 +15,11 @@
 //!
 //! # Trust anchors are caller-controlled
 //!
-//! Verification functions accept a caller-supplied [`NetworkVerificationConfig`] (and peer
-//! configs). Fetching configs from gateways is a trust-on-first-use (TOFU)
-//! convenience ([`WitnessClient::network`] / [`WitnessClient::network_from`]),
-//! never a silent default inside a `verify` call. Prefer pinning a
-//! `network.json`-derived verification config.
+//! Authenticated verification accepts a caller-supplied [`NetworkVerificationConfig`]
+//! (and peer configs). Using keys fetched via [`WitnessClient::network`] or
+//! [`WitnessClient::network_from`] means explicitly trusting the gateway, never
+//! a silent default inside a `verify` call. Prefer an independently pinned
+//! verification config.
 //!
 //! # Pre-1.0 disclaimer
 //!
@@ -35,7 +35,8 @@ mod ws;
 pub use client::{PollConfig, WitnessClient, WitnessClientBuilder};
 pub use error::{Error, Result};
 pub use verify::{
-    verify, verify_consistency, verify_log_inclusion, verify_proof_bundle, verify_sth,
+    verify, verify_consistency, verify_for_hash, verify_log_inclusion, verify_log_inclusion_path,
+    verify_proof_bundle, verify_sth,
 };
 
 // Re-export the wire types used across the public surface for convenience.

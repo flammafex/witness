@@ -1,11 +1,8 @@
 pub mod admin;
-pub mod anchor_manager;
-pub mod anchor_providers;
 pub mod batch_manager;
 pub mod dns_resolver;
 pub mod epoch;
 pub mod error;
-pub mod federation_client;
 pub mod http_client;
 pub mod job_policy;
 pub use job_policy::AttestationJobPolicy;

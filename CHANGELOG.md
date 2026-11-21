@@ -7,8 +7,18 @@ stable API policy is published.
 
 ## Unreleased
 
+v0.8.6 is the pre-pivot pin tag. Downstream consumers should pin it before
+upgrading to the v0.9 line.
+
 ### Removed
 
+- **External anchoring and federation cross-anchoring (scope reduction).** The
+  Internet Archive, Trillian, DNS TXT, and Ethereum anchor providers,
+  `/v1/federation/*` routes, and federation cross-anchor verification are
+  removed. `federation` and `external_anchors` keys in `network.json` are inert
+  but tolerated so existing deployments keep loading; the keys may be dropped
+  in a later release. Product scope is now self-hosted m-of-N co-signed
+  timestamp receipts. See `docs/migration-0.9.md`.
 - Removed the pre-launch Freebird integration, token-bearing request/config
   claims, guide, and smoke test. Public deployments now use bounded gateway
   admission and deployment-level controls.
@@ -43,6 +53,71 @@ stable API policy is published.
 
 ### Changed
 
+- **Terminology (docs and public claims):** the product is described as a
+  self-hosted timestamp service whose receipts need a minimum number of
+  signatures from separate signing servers. Headline and claim positions no longer say threshold
+  signature, quorum, or federation, and service claims no longer describe the
+  service as anonymous. `docs/concepts/threshold-signatures.md` is the canonical
+  definition: counted individual Ed25519 signatures, not a single cryptographic
+  threshold signature. Config keywords and wire field names keep their existing
+  spelling (`threshold`, `witnesses`, `witness_id`) because those are frozen.
+- **Frozen wire contract:** the attestation-job API is public API for v0.9 and
+  will not change shape: `POST /v1/attestations`, `GET /v1/attestations/:hash`,
+  the `signed_attestation` and `witness_id` fields, `/v1/verify`, and the
+  `/v1/network` verification-config fields. `docs/migration-0.9.md` records the
+  full list for downstream consumers.
+- **WebSocket:** pre-confirmation reservation broadcasts are removed and only
+  confirmed attestations are broadcast; `WITNESS_WS_AUTH_TOKEN` is required,
+  and when it is unset `/ws/events` is disabled with HTTP 503 rather than
+  falling back to an unauthenticated stream.
+- **Read-endpoint rate limiting:** unauthenticated `GET /v1/*` routes now use
+  per-client-IP governor token buckets in two classes. Attestation polling
+  (`GET /v1/attestations/{hash}`) defaults to
+  `WITNESS_RATE_LIMIT_ATTESTATION_POLL_RPS=20` /
+  `WITNESS_RATE_LIMIT_ATTESTATION_POLL_BURST=40`; the remaining read routes
+  (config, network, anchors, proof, bundle, log sth/sth-at-size/consistency/
+  proof) default to `WITNESS_RATE_LIMIT_READ_RPS=5` /
+  `WITNESS_RATE_LIMIT_READ_BURST=10`. A rate of `0` disables that class.
+  `/health`, `/metrics`, `/admin/*`, all POST routes, and `/ws/events` are
+  exempt. Rejections return HTTP 429 with a `Retry-After` header, and the
+  client IP is resolved with the same trusted-proxy-aware `real_ip` rules as
+  attestation admission.
+- **Batching (fix):** batch closure and signed checkpoints no longer depend on
+  federation mode. Previously the documented v0.9 config (no federation block)
+  issued receipts but never batched them or published checkpoints. The period
+  is now `WITNESS_BATCH_PERIOD_SECS` / `--batch-period-secs` (default `60`, `0`
+  disables); `federation.batch_period` is ignored.
+- **Checkpoint reliability (fix):** checkpoint signing now verifies each
+  signer response before counting it, so one bad response no longer causes a
+  missed checkpoint when enough healthy signers exist. A missing or failed
+  checkpoint is retried on every tick and at startup, without needing new
+  submissions, and is never stored twice for the same tree size.
+- **Breaking — verification defaults (security):** `witness verify` requires
+  `--network-config` (pinned keys) or an explicit `--trust-gateway`, and accepts
+  `--hash`/`--data` to bind the receipt to the expected file. `verify-proof`
+  fails (non-zero) when any present proof layer fails and gains
+  `--require-log-inclusion`, which requires an inclusion proof under a signed
+  checkpoint. `log sth|consistency --verify` require a pin or
+  `--trust-gateway`. `status`/`attest` no longer call an unverified signature
+  count "verified".
+- **Breaking — SDK hash binding (security):** the Rust and TypeScript clients
+  reject attestation responses whose hash or inner attestation differs from the
+  request. Added `verify_for_hash` / `verifyForHash`. Rust
+  `verify_log_inclusion` now takes a `NetworkVerificationConfig` and checks the
+  checkpoint signatures; the unauthenticated check is renamed
+  `verify_log_inclusion_path`.
+- **Deployment (security):** Docker Compose no longer mounts every signer's
+  private key into every signer and the gateway; each signer has its own
+  volume and the gateway sees only public keys and bearer tokens.
+- **Docs:** README claims corrected — removed "instant receipts", the
+  unbenchmarked 100–500 req/s figure, and "clock manipulation requires
+  collusion"; added what a receipt does and does not prove, timestamp
+  tolerance, and an accurate RFC 3161 comparison.
+- **Repo hygiene:** documentation is reconciled with the v0.9 scope — removed
+  anchor and federation guides are retitled as historical, stale threat-model
+  claims about anchoring mitigations are dropped, and the "CI gates" gap entry
+  is corrected (`.forgejo/workflows/ci.yml` runs fmt, clippy, workspace tests,
+  and a release build).
 - **Phase 3 verification contracts:** `witness-auditor check` and `watch` now
   require an independently supplied, validated network configuration and never
   use the audited gateway's `/v1/network` as a trust anchor. `witness verify`

@@ -1,8 +1,11 @@
 use anyhow::{Context, Result};
 use std::fs;
-use witness_core::{NetworkVerificationConfig, ProofBundle, ProofVerificationConfig};
+use witness_client::{
+    verify_log_inclusion, verify_proof_bundle, NetworkVerificationConfig, ProofBundle,
+    ProofBundleVerification, ProofVerificationConfig, WitnessClient,
+};
 
-use witness_client::WitnessClient;
+use super::{decode_hash, verification_config::load_network_config};
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
@@ -12,6 +15,7 @@ pub async fn run(
     network_config_path: Option<String>,
     peer_config_paths: Vec<String>,
     online: bool,
+    require_log_inclusion: bool,
     output_format: &str,
 ) -> Result<()> {
     validate_output_format(output_format)?;
@@ -37,7 +41,7 @@ pub async fn run(
     // any home or peer verification configuration.  A gateway must not be able
     // to substitute a valid proof for a different requested hash.
     if let Err(error) = ensure_requested_hash(&bundle, requested_hash) {
-        return verification_failure(output_format, &error.to_string());
+        return Report::default().render(output_format, &bundle, Err(error));
     }
 
     // 2. Resolve the home network's config: from file (offline) or fetched (online).
@@ -101,72 +105,150 @@ pub async fn run(
     }
 
     let config = ProofVerificationConfig { network, peers };
+    let mut report = Report::default();
+    let verdict = async {
+        let verification = verify_proof_bundle(&bundle, &config)?;
+        let optional_layers = check_optional_layers(&verification);
+        report.bundle_verification = Some(verification);
+        optional_layers?;
+        if require_log_inclusion {
+            report
+                .check_log_inclusion(
+                    gateway_url,
+                    bundle.signed_attestation.attestation.hash,
+                    &config.network,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+    .await;
+    report.render(output_format, &bundle, verdict)
+}
 
-    let result = witness_core::verify_proof_bundle(&bundle, &config);
+fn check_optional_layers(verification: &ProofBundleVerification) -> Result<()> {
+    anyhow::ensure!(
+        verification.batch_inclusion_verified != Some(false),
+        "Batch inclusion path does not match the bundle"
+    );
+    if let Some((peer, _)) = verification
+        .cross_anchors_verified
+        .iter()
+        .find(|(_, ok)| !ok)
+    {
+        anyhow::bail!("Cross-anchor from {peer} could not be verified");
+    }
+    Ok(())
+}
 
-    match output_format {
-        "json" => match result {
-            Ok(verification) => {
-                let response = serde_json::json!({
-                    "valid": true,
-                    "verified_signatures": verification.verified_signatures,
-                    "required_signatures": verification.required_signatures,
-                    "batch_inclusion_verified": verification.batch_inclusion_verified,
-                    "cross_anchors_verified": verification.cross_anchors_verified,
-                    "external_anchors_present": verification.external_anchors_present,
-                    "level": verification.level.to_string(),
-                });
-                println!("{}", serde_json::to_string_pretty(&response)?);
-            }
-            Err(e) => {
-                return verification_failure(output_format, &e.to_string());
-            }
-        },
-        "text" => match result {
-            Ok(verification) => {
-                println!("VALID");
-                println!();
-                println!(
-                    "Hash:         {}",
-                    hex::encode(bundle.signed_attestation.attestation.hash)
-                );
-                println!(
-                    "Network:      {}",
-                    bundle.signed_attestation.attestation.network_id
-                );
-                println!(
-                    "Threshold:    {} of {} signatures verified ({} required)",
-                    verification.verified_signatures,
-                    bundle.signed_attestation.signature_count(),
-                    verification.required_signatures
-                );
-                match verification.batch_inclusion_verified {
-                    Some(true) => println!("Batch:        merkle inclusion verified"),
-                    Some(false) => println!("Batch:        merkle inclusion FAILED"),
-                    None => println!("Batch:        not yet batched"),
-                }
-                if verification.cross_anchors_verified.is_empty() {
-                    println!("Cross-anchors: none");
-                } else {
-                    println!("Cross-anchors:");
-                    for (peer, ok) in &verification.cross_anchors_verified {
-                        println!("  - {} {}", peer, if *ok { "OK" } else { "FAILED" });
-                    }
-                }
-                println!(
-                    "External anchors: {}",
-                    verification.external_anchors_present
-                );
-                println!("Level:        {}", verification.level);
-            }
-            Err(e) => {
-                return verification_failure(output_format, &e.to_string());
-            }
-        },
-        _ => unreachable!("output format was validated above"),
+#[derive(Default)]
+struct Report {
+    bundle_verification: Option<ProofBundleVerification>,
+    log_inclusion_verified: Option<bool>,
+    tree_size: Option<u64>,
+}
+
+impl Report {
+    async fn check_log_inclusion(
+        &mut self,
+        gateway_url: &str,
+        hash: [u8; 32],
+        config: &NetworkVerificationConfig,
+    ) -> Result<()> {
+        self.log_inclusion_verified = Some(false);
+        let client = WitnessClient::new(gateway_url)?;
+        let sth = client.sth().await.context(
+            "Required log inclusion unavailable: could not fetch latest signed tree head",
+        )?;
+        let tree_size = sth.tree_size();
+        self.tree_size = Some(tree_size);
+        let proof = client.log_proof(hash, tree_size).await.with_context(|| {
+            format!(
+                "Required log inclusion proof unavailable at tree size {tree_size} \
+                 (attestation may not yet be logged)"
+            )
+        })?;
+
+        // Authenticate the very head we requested. A response with a different
+        // signed root at the same size is not a proof against the fetched head.
+        anyhow::ensure!(
+            proof.sth.tree_head == sth.tree_head,
+            "Log inclusion proof tree head does not match the latest tree head at size {tree_size}"
+        );
+        verify_log_inclusion(&proof, hash, config).with_context(|| {
+            format!("Required log inclusion verification failed at tree size {tree_size}")
+        })?;
+        self.log_inclusion_verified = Some(true);
+        Ok(())
     }
 
-    Ok(())
+    fn render(&self, output_format: &str, bundle: &ProofBundle, verdict: Result<()>) -> Result<()> {
+        let error = verdict.as_ref().err().map(|error| format!("{error:#}"));
+        let verification = self.bundle_verification.as_ref();
+        if output_format == "json" {
+            let mut response = serde_json::json!({
+                "valid": verdict.is_ok(),
+                "log_inclusion_verified": self.log_inclusion_verified,
+                "tree_size": self.tree_size,
+            });
+            if let Some(verification) = verification {
+                response["verified_signatures"] = verification.verified_signatures.into();
+                response["required_signatures"] = verification.required_signatures.into();
+                response["batch_inclusion_verified"] =
+                    serde_json::json!(verification.batch_inclusion_verified);
+                response["cross_anchors_verified"] =
+                    serde_json::json!(verification.cross_anchors_verified);
+                response["external_anchors_present"] = verification.external_anchors_present.into();
+                if verdict.is_ok() {
+                    response["level"] = verification.level.to_string().into();
+                }
+            }
+            if let Some(error) = error {
+                response["error"] = error.into();
+            }
+            println!("{}", serde_json::to_string_pretty(&response)?);
+        } else if let Some(error) = error {
+            println!("INVALID: {error}");
+        } else if let Some(verification) = verification {
+            println!("VALID");
+            println!();
+            println!(
+                "Hash: {}",
+                hex::encode(bundle.signed_attestation.attestation.hash)
+            );
+            println!(
+                "Network: {}",
+                bundle.signed_attestation.attestation.network_id
+            );
+            println!(
+                "Signatures: {} valid of {}, {} required",
+                verification.verified_signatures,
+                bundle.signed_attestation.signature_count(),
+                verification.required_signatures
+            );
+            if verification.batch_inclusion_verified == Some(true) {
+                println!("Batch path: matches bundle root (not proof of publication)");
+            } else {
+                println!("Batch path: not provided");
+            }
+            if verification.cross_anchors_verified.is_empty() {
+                println!("Cross-anchors: none");
+            } else {
+                println!("Cross-anchors:");
+                for (peer, _) in &verification.cross_anchors_verified {
+                    println!("  - {peer} OK");
+                }
+            }
+            println!(
+                "External anchor proofs present (not verified): {}",
+                verification.external_anchors_present
+            );
+            if let Some(size) = self.tree_size {
+                println!("Log inclusion: verified at tree size {size}");
+            }
+        }
+        verdict.context("Proof bundle verification failed")
+    }
 }
 
 fn validate_output_format(output_format: &str) -> Result<()> {
@@ -188,42 +270,6 @@ fn ensure_requested_hash(bundle: &ProofBundle, requested_hash: Option<[u8; 32]>)
         }
     }
     Ok(())
-}
-
-fn verification_failure(output_format: &str, message: &str) -> Result<()> {
-    match output_format {
-        "json" => {
-            let response = serde_json::json!({
-                "valid": false,
-                "error": message,
-            });
-            println!("{}", serde_json::to_string_pretty(&response)?);
-        }
-        "text" => {
-            println!("INVALID");
-            println!();
-            println!("{}", message);
-        }
-        _ => anyhow::bail!("Invalid output format: {}", output_format),
-    }
-
-    anyhow::bail!("Proof bundle verification failed: {}", message)
-}
-
-fn load_network_config(path: &str) -> Result<NetworkVerificationConfig> {
-    let content = fs::read_to_string(path)
-        .with_context(|| format!("Failed to read network config: {}", path))?;
-    serde_json::from_str(&content)
-        .with_context(|| format!("Failed to parse network config: {}", path))
-}
-
-fn decode_hash(hash_hex: &str) -> Result<[u8; 32]> {
-    let bytes =
-        hex::decode(hash_hex).context("Invalid hash format: must be hex encoded SHA-256")?;
-    let arr: [u8; 32] = bytes.try_into().map_err(|_| {
-        anyhow::anyhow!("Invalid hash length: must be 64 hex characters (32 bytes)")
-    })?;
-    Ok(arr)
 }
 
 #[cfg(test)]
@@ -260,7 +306,10 @@ mod tests {
 
     #[test]
     fn both_output_modes_return_errors_after_rendering_failure() {
-        assert!(verification_failure("text", "hash mismatch").is_err());
-        assert!(verification_failure("json", "hash mismatch").is_err());
+        let bundle = bundle_with_hash([2; 32]);
+        for format in ["text", "json"] {
+            let verdict = ensure_requested_hash(&bundle, Some([1; 32]));
+            assert!(Report::default().render(format, &bundle, verdict).is_err());
+        }
     }
 }

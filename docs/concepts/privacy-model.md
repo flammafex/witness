@@ -3,19 +3,20 @@
 ## Implemented behavior
 
 Witness accepts a SHA-256 hash rather than the content being timestamped. The
-gateway forwards and persists the attestation fields and signatures; witness
-nodes sign those fields. The normal API therefore does not require the
-document, file bytes, or a user account. Public verification configurations
-omit witness endpoints and bearer tokens.
+gateway forwards and persists the attestation fields and signatures; signing
+servers sign those fields. The normal API therefore does not require the
+document, file bytes, or a user account. Public verification configurations omit
+signer endpoints and bearer tokens.
 
 Admission controls are deployment policy, not a privacy guarantee. The gateway
 applies bounded per-IP/global limits, while operators may add reverse-proxy or
 network controls. None of these controls hide transport metadata.
 
-By default, `/ws/events` is unauthenticated. The gateway immediately broadcasts
-the lowercase digest and reserved timestamp for each new reservation, before
-threshold confirmation. Operators and anyone able to reach that route can use
-it to observe submission timing and newly reserved hashes.
+As of v0.9, `/ws/events` requires an auth token by default and broadcasts only
+confirmed attestations. Previously the gateway broadcast each newly reserved
+digest and timestamp before confirmation, unauthenticated, which let anyone
+able to reach the route observe submission activity. Read receipts as
+content-private, not anonymous: the gateway still sees who asked and when.
 
 ## Assumptions
 
@@ -38,7 +39,7 @@ An operator or infrastructure provider may correlate these signals.
 
 ## Non-goals
 
-“Content-private” is not content confidentiality, metadata anonymity,
+"Content-private" is not content confidentiality, metadata anonymity,
 unlinkability against an operator, or protection from a compromised deployment.
 Witness does not provide accounts, identity proof, authorship proof, or a
 guarantee that a hash cannot be guessed.
@@ -46,5 +47,5 @@ guarantee that a hash cannot be guessed.
 ## TODO — maintainer review
 
 Add a concrete data-retention and log-redaction policy, and review whether
-batch publication, duplicate handling, and WebSocket/metrics behavior create
-additional observable metadata that should be documented here.
+batch publication, duplicate handling, and metrics behavior create additional
+observable metadata that should be documented here.

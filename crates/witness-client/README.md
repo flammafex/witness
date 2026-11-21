@@ -20,50 +20,33 @@ the default, trust-minimizing path. Talking to `POST /v1/verify` is available
 only under the explicitly-labelled `WitnessClient::verify_remote` ("the
 gateway's opinion"), which is **non-authoritative**.
 
-Verification functions take a caller-supplied `NetworkVerificationConfig` as a parameter —
-they never silently fetch one. Fetching a config from a gateway is a
-trust-on-first-use (TOFU) convenience, so the recommended pattern is to fetch a
-`NetworkVerificationConfig` **once**, pin it, and verify against that pinned config.
-Existing operator `network.json` files are accepted as a superset when loaded
-for offline verification:
+Authenticated verification takes a caller-supplied `NetworkVerificationConfig`.
+Obtain it from a trusted source independently of the gateway and pin it locally.
+Existing operator `network.json` files are accepted as a superset, but prefer a
+secret-free verification config.
 
 ```rust,no_run
-use witness_client::{WitnessClient, verify, verify_proof_bundle};
-use witness_core::{NetworkVerificationConfig, ProofVerificationConfig};
+use witness_client::{verify_for_hash, NetworkVerificationConfig, WitnessClient};
 
 #[tokio::main]
-async fn main() -> Result<(), witness_client::Error> {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let pinned: NetworkVerificationConfig =
+        serde_json::from_slice(&std::fs::read("pinned-network.json")?)?;
     let client = WitnessClient::new("https://gateway.example.com")?;
 
-    // 1. Fetch the secret-free verification config ONCE (witness pubkeys,
-    //    threshold, scheme, federation peers). Operational fields are never
-    //    returned. Prefer pinning a network.json-derived config checked in.
-    let network: NetworkVerificationConfig = client.network().await?;
-
-    // 2. Submit a hash and wait for confirmation.
     let hash = [0u8; 32]; // your SHA-256 content hash
     client.create_attestation(hash).await?;
     let signed = client.wait_for_confirmation(hash, Default::default()).await?;
-
-    // 3. Verify LOCALLY against the pinned config — never trust the gateway's
-    //    verdict. Returns the number of valid signatures.
-    let count = verify(&signed, &network)?;
-    assert!(count >= network.threshold);
-
-    // 4. Fetch a self-contained proof bundle and verify it offline.
-    let bundle = client.get_bundle(hash).await?;
-    let config = ProofVerificationConfig { network, peers: vec![] };
-    let result = verify_proof_bundle(&bundle, &config)?;
-    println!("bundle verification level: {:?}", result.level);
+    let count = verify_for_hash(&signed, hash, &pinned)?;
+    println!("Verified {count} witness signatures for the submitted hash");
 
     Ok(())
 }
 ```
 
-Fetching a config from the same gateway you are verifying against is
-trust-on-first-use; for a stronger guarantee, pin a `network.json`-derived
-config. `public_config()` (`/v1/config`) is **informational only** (witness
-count, scheme, threshold) and is **not** a trust anchor — it is insufficient
+Use `client.network().await?` in place of the pinned file only if you explicitly
+trust that gateway to choose the network's keys and signature threshold.
+`public_config()` (`/v1/config`) is **informational only** and is insufficient
 for verification.
 
 ## Client surface
@@ -76,7 +59,7 @@ not client endpoint choice.
 |---|---|
 | Write | `create_attestation(hash)` — idempotent on duplicate hash |
 | Read | `get_attestation(hash)`, `wait_for_confirmation(hash, poll)`, `get_bundle(hash)`, `get_proof(hash)`, `get_anchors(hash)`, `health()` |
-| Config | `public_config()` (informational), `network()`, `network_from(url)` (trust-anchor fetch) |
+| Config | `public_config()` (informational), `network()`, `network_from(url)` (explicit gateway trust) |
 | Log | `sth()`, `sth_at_size(size)`, `consistency(first, second)`, `log_proof(hash, size)` |
 | Push (`ws` feature) | `subscribe_events(token)` |
 | Remote (non-authoritative) | `verify_remote(&signed)` — the gateway's opinion |
@@ -87,6 +70,8 @@ clamped to the configured timeout. `confirmed` without a `signed_attestation`
 is a protocol violation and returns a `Decode` error (never a silent success);
 `failed` returns `Error::JobFailed`; timeout returns `Error::ConfirmationTimeout`
 carrying the last observed status. Dropping the future stops polling.
+Submission, lookup, and polling reject a job for another hash or a nested receipt
+that doesn't match the job's attestation. None of these methods verify signatures.
 
 `get_anchors` distinguishes an *unknown attestation* (404 → `Error::NotFound`)
 from a *known but unbatched* one (200 with `[]`); it does **not** normalize 404
@@ -102,15 +87,22 @@ never re-implements any cryptography.
 
 | Function | Verifies | Returns |
 |---|---|---|
-| `verify(&signed, &config)` | threshold-signed attestation | number of valid signatures |
+| `verify_for_hash(&signed, hash, &config)` | threshold-signed attestation for the expected content hash | number of valid signatures |
+| `verify(&signed, &config)` | threshold-signed attestation, without comparing an expected hash | number of valid signatures |
 | `verify_proof_bundle(&bundle, &config)` | self-contained proof bundle (home network + batch + cross-anchors) | `ProofBundleVerification` (level: none/basic/merkle-consistent/federated) |
 | `verify_sth(&sth, &config)` | signed tree head | number of valid signatures |
 | `verify_consistency(&proof, &config)` | RFC 9162 consistency between two STHs | `()` |
-| `verify_log_inclusion(&proof, leaf)` | RFC 9162 inclusion proof against the STH in the response | `()` |
+| `verify_log_inclusion(&proof, leaf, &config)` | RFC 9162 inclusion of the expected leaf against a signature-verified STH | number of valid STH signatures |
+| `verify_log_inclusion_path(&proof, leaf)` | only the path against the response's root; authenticates nothing | `()` |
 
-`verify_proof_bundle` reaches `VerificationLevel::Federated` only when the
-`ProofVerificationConfig` carries peer `NetworkVerificationConfig`s — fetch them with
-`network_from(url)` for each cross-anchor peer.
+The old two-argument `verify_log_inclusion` was renamed to
+`verify_log_inclusion_path`; prefer the authenticated version. An authenticated
+inclusion check does not establish that the head is fresh or that it is consistent
+with a previously trusted head.
+
+`verify_proof_bundle` reports optional verification results individually. Check
+`batch_inclusion_verified` and `cross_anchors_verified` before relying on those
+layers. The bundle's batch path is structural evidence, not proof of publication.
 
 ## Error handling
 
@@ -124,7 +116,9 @@ Every gateway failure mode a consumer must branch on is a typed variant of the
 - `JobFailed { hash, attempts, last_error }` — the job reached the terminal `failed` state.
 - `ConfirmationTimeout { hash, elapsed, last_status }` — polling timed out.
 - `Decode` — undecodable response, or a protocol violation (e.g. `confirmed` without signatures).
+- `ResponseMismatch` — the gateway job doesn't match the requested hash or contains a mismatched receipt.
 - `WebSocket` — a WebSocket-level failure.
+- `HashMismatch` — a receipt doesn't cover the expected hash passed to `verify_for_hash`.
 - `Verification` — local verification failed (wrapped from `witness_core`).
 
 `Result<T>` is an alias for `std::result::Result<T, Error>`.
@@ -142,8 +136,8 @@ within the server's 5s window). A close code of 4001 indicates an auth failure.
 ## Security notes
 
 - Never log WS auth tokens.
-- Verification against a config fetched from the same gateway is
-  trust-on-first-use; pin `network.json`-derived configs for a stronger anchor.
+- Verification against a gateway-supplied config trusts that gateway to choose
+  the keys and threshold; prefer an independently pinned config.
 - The SDK accepts a caller-supplied gateway URL and performs no URL filtering.
 
 ## License

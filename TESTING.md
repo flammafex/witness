@@ -82,11 +82,18 @@ cargo run -p witness-cli -- status $HASH
 
 # Once confirmed, save the latest snapshot; verify accepts the confirmed snapshot
 curl http://localhost:8080/v1/attestations/$HASH > /tmp/attestation-job.json
-cargo run -p witness-cli -- verify /tmp/attestation-job.json
+curl http://localhost:8080/v1/network > /tmp/pinned-network.json
+cargo run -p witness-cli -- verify /tmp/attestation-job.json \
+  --network-config /tmp/pinned-network.json --data /tmp/test.txt
 
 # A standalone signed object remains accepted
 jq '.signed_attestation' /tmp/attestation-job.json > /tmp/attestation.json
-cargo run -p witness-cli -- verify /tmp/attestation.json
+cargo run -p witness-cli -- verify /tmp/attestation.json \
+  --network-config /tmp/pinned-network.json --hash $HASH
+
+# After the batch period, require inclusion under a signed checkpoint
+cargo run -p witness-cli -- verify-proof --hash $HASH \
+  --network-config /tmp/pinned-network.json --require-log-inclusion
 ```
 
 ## API Testing

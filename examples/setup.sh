@@ -2,6 +2,8 @@
 
 # Setup script for Witness example network
 # This creates a 3-witness network with threshold=2
+# The local demo co-locates all signer seeds and the gateway config under
+# examples/ and runs them as the same user. This is not a custody boundary.
 
 set -e
 
@@ -11,6 +13,14 @@ echo
 # Build the binaries first
 echo "Building witness-node..."
 cargo build --release -p witness-node
+
+umask 077
+write_config() {
+    local dest=$1 tmp
+    tmp=$(mktemp "${dest}.XXXXXX")
+    cat > "$tmp"
+    mv -f "$tmp" "$dest"
+}
 
 echo "Generating keypairs for 3 witnesses..."
 echo
@@ -27,11 +37,10 @@ for i in 1 2 3; do
     AUTH_TOKEN=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
 
     echo "Public key:  $PUBKEY"
-    echo "Private key: $PRIVKEY"
     echo
 
     # Create witness config
-    cat > "examples/witness$i.json" <<EOF
+    write_config "examples/witness$i.json" <<EOF
 {
   "id": "witness-$i",
   "private_key": "$PRIVKEY",
@@ -44,15 +53,15 @@ for i in 1 2 3; do
 EOF
 
     # Store for network config
-    eval "WITNESS${i}_PUBKEY=$PUBKEY"
-    eval "WITNESS${i}_PORT=$((3000 + i))"
-    eval "WITNESS${i}_AUTH_TOKEN=$AUTH_TOKEN"
+    printf -v "WITNESS${i}_PUBKEY" '%s' "$PUBKEY"
+    printf -v "WITNESS${i}_PORT" '%s' "$((3000 + i))"
+    printf -v "WITNESS${i}_AUTH_TOKEN" '%s' "$AUTH_TOKEN"
 done
 
 echo "Creating network configuration..."
 
 # Create network config
-cat > "examples/network.json" <<EOF
+write_config "examples/network.json" <<EOF
 {
   "id": "example-network",
   "threshold": 2,
@@ -75,8 +84,7 @@ cat > "examples/network.json" <<EOF
       "endpoint": "http://127.0.0.1:$WITNESS3_PORT",
       "auth_token": "$WITNESS3_AUTH_TOKEN"
     }
-  ],
-  "federation_peers": []
+  ]
 }
 EOF
 

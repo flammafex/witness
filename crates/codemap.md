@@ -2,11 +2,12 @@
 
 ## Responsibility
 
-The Rust workspace — five crates implementing Witness with strict boundary
+The Rust workspace — seven crates implementing Witness with strict boundary
 rules: `witness-core` is the shared trust root (types, crypto, proof
 verification), `witness-node` and `witness-gateway` are the only crates allowed
-to contain signing logic, and `witness-cli` / `witness-auditor` are HTTP
-clients only. Workspace dependencies are centralized in the root `Cargo.toml`
+to contain signing logic, `witness-cli` / `witness-auditor` are HTTP clients
+only, and `witness-client` / `witness-core-wasm` are the keyless SDK and WASM
+verifier built on the same trust root. Workspace dependencies are centralized in the root `Cargo.toml`
 `[workspace.dependencies]`.
 
 ## Design
@@ -18,7 +19,7 @@ clients only. Workspace dependencies are centralized in the root `Cargo.toml`
 ## Flow
 
 1. Client → gateway API (`witness-gateway`).
-2. Gateway → witness nodes (`witness-node`) collect signature shares, threshold-verify, close batches, issue STHs.
+2. Gateway → signing servers (`witness-node`) collect individual Ed25519 signatures, verify the required signer count, close batches, issue STHs.
 3. Verification of returned attestations / proof bundles happens locally via `witness-cli`; `witness-auditor` independently audits the STH chain.
 
 ## Integration
@@ -27,9 +28,11 @@ clients only. Workspace dependencies are centralized in the root `Cargo.toml`
 |-------|------|----------|--------------|
 | `witness-core` | Trust root: types, Ed25519 multisignatures, Merkle/log/proofs | — (no deps on other crates) | [View Map](witness-core/codemap.md) |
 | `witness-node` | Signing service (holds private key) | `witness-core` | [View Map](witness-node/codemap.md) |
-| `witness-gateway` | Main binary: API, threshold signing, storage, anchoring | `witness-core` | [View Map](witness-gateway/codemap.md) |
+| `witness-gateway` | Main binary: API, signature collection, storage, batching | `witness-core` | [View Map](witness-gateway/codemap.md) |
 | `witness-cli` | Client binary with local verification | `witness-core` | [View Map](witness-cli/codemap.md) |
 | `witness-auditor` | Independent STH-chain auditor | `witness-core` | [View Map](witness-auditor/codemap.md) |
+| `witness-client` | Rust SDK: typed HTTP client + local verification wrappers | `witness-core` | — |
+| `witness-core-wasm` | WASM build of `witness-core` verification functions | `witness-core` | — |
 
 ## Security-Sensitive Areas
 

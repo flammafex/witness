@@ -1235,16 +1235,18 @@ impl Storage {
 
     /// Persist a [`SignedTreeHead`] alongside the batch it was issued for.
     /// `tree_size` is the global log size after `batch_id` was appended;
-    /// each closed batch produces exactly one STH.
-    pub async fn store_sth(&self, sth: &SignedTreeHead, batch_id: i64) -> Result<()> {
+    /// return whether a head was inserted. Keep the first checkpoint for each
+    /// size even if another manager finished signing it concurrently.
+    pub async fn store_sth(&self, sth: &SignedTreeHead, batch_id: i64) -> Result<bool> {
         let signed_json = serde_json::to_string(&sth.signed_attestation)?;
 
-        sqlx::query(
+        let result = sqlx::query(
             r#"
             INSERT INTO signed_tree_heads (
                 tree_size, network_id, timestamp, root_hash,
                 batch_id, signed_attestation_json, created_at
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ON CONFLICT(network_id, tree_size) DO NOTHING
             "#,
         )
         .bind(sth.tree_head.tree_size as i64)
@@ -1257,11 +1259,10 @@ impl Storage {
         .execute(&self.pool)
         .await?;
 
-        Ok(())
+        Ok(result.rows_affected() == 1)
     }
 
-    /// Most-recent STH for `network_id`, or `None` if no batches have closed
-    /// yet (the log is empty).
+    /// Most-recent STH for `network_id`, or `None` if none has been issued.
     pub async fn get_latest_sth(&self, network_id: &str) -> Result<Option<SignedTreeHead>> {
         let row = sqlx::query(
             r#"
@@ -1283,7 +1284,7 @@ impl Storage {
         Self::row_to_sth(network_id, row)
     }
 
-    /// Look up the STH for a specific `tree_size` (one per closed batch).
+    /// Look up the STH for a specific `tree_size` (at most one per log size).
     pub async fn get_sth(
         &self,
         network_id: &str,
@@ -1333,15 +1334,36 @@ impl Storage {
         }))
     }
 
+    /// Count closed log leaves using the counts validated by `store_batch`.
+    pub(crate) async fn get_closed_log_size(&self, network_id: &str) -> Result<u64> {
+        let size: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(attestation_count), 0) FROM batches WHERE network_id = ?1",
+        )
+        .bind(network_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(u64::try_from(size)?)
+    }
+
     /// All log leaves for `network_id` in append order
     /// `(batch_id ASC, merkle_index ASC)`. This is confirmation/batch order,
     /// not global reservation-sequence order: a recovered lower sequence may
     /// append in a later batch. Used to compute the global Merkle Tree Hash and
     /// inclusion / consistency proofs.
     pub async fn get_log_leaves(&self, network_id: &str) -> Result<Vec<[u8; 32]>> {
+        let (leaves, _) = self.get_log_leaves_with_batch_id(network_id).await?;
+        Ok(leaves)
+    }
+
+    /// Read the log and its last batch ID together so a concurrent append
+    /// cannot make the checkpoint record refer to a batch outside its tree.
+    pub(crate) async fn get_log_leaves_with_batch_id(
+        &self,
+        network_id: &str,
+    ) -> Result<(Vec<[u8; 32]>, Option<i64>)> {
         let rows = sqlx::query(
             r#"
-            SELECT ba.hash AS hash
+            SELECT ba.hash AS hash, ba.batch_id
             FROM batch_attestations ba
             JOIN batches b ON ba.batch_id = b.id
             JOIN attestations a ON a.hash = ba.hash AND a.batch_id = ba.batch_id
@@ -1353,6 +1375,7 @@ impl Storage {
         .fetch_all(&self.pool)
         .await?;
 
+        let last_batch_id = rows.last().map(|row| row.get("batch_id"));
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let hash_hex: String = row.get("hash");
@@ -1362,7 +1385,7 @@ impl Storage {
                 .map_err(|_| anyhow::anyhow!("Invalid leaf hash length"))?;
             out.push(arr);
         }
-        Ok(out)
+        Ok((out, last_batch_id))
     }
 
     /// Position of `attestation_hash` in the global log, if it has been

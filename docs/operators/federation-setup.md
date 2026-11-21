@@ -1,5 +1,10 @@
 # Federation setup
 
+> **Status: historical (removed in v0.9).** Federation cross-anchoring is no
+> longer part of Witness. This page is retained for operators running a pinned
+> pre-v0.9 tag. `federation` config keys are inert but tolerated; see the
+> [v0.9 migration note](../migration-0.9.md).
+
 Federation is optional cross-anchoring between independent Witness gateways. A
 gateway submits a closed batch to configured peer gateways at
 `POST /v1/federation/anchor`; returned cross-anchors are stored with the batch.

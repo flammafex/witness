@@ -17,6 +17,7 @@ export {
   JobFailedError,
   ConfirmationTimeoutError,
   DecodeError,
+  ResponseMismatchError,
   VerificationError,
   AuthRequiredError,
 } from './errors.js';
@@ -34,7 +35,7 @@ export {
 export { subscribeEvents } from './ws.js';
 export type { SubscribeOptions, EventsSubscription } from './ws.js';
 
-export { WitnessVerifier, decodeAttestationSignatures, decodeHex } from './verify/index.js';
+export { WitnessVerifier, verifyForHash, decodeAttestationSignatures, decodeHex } from './verify/index.js';
 export type { DecodedAttestationSignatures } from './verify/index.js';
 
 export { loadWitnessCore } from './wasm/loader.js';

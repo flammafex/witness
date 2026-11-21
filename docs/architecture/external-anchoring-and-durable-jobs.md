@@ -1,6 +1,6 @@
 # Design RFC: External Anchoring v2 and Durable Jobs
 
-**Status:** proposed pre-1.0 breaking design
+**Status:** withdrawn — external anchoring is removed in v0.9
 
 This RFC defines the v2 external-anchor objects, APIs, and durable job
 processing model. It is a proposal for a future implementation, not a

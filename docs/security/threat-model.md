@@ -1,22 +1,20 @@
 # Threat model
 
 This is the current security model for Witness, not a formal security audit.
-Witness is pre-1.0, unaudited, and not Byzantine-fault-tolerant. Its guarantees
-come from the configured threshold, witness keys, client verification, and
-operational controls.
+Witness is pre-1.0, unaudited, and not Byzantine-fault-tolerant; it does not
+implement consensus. Its guarantees come from the configured required signer
+count, the signing keys, client verification, and operational controls.
 
 ## Security goals
 
 Witness aims to provide:
 
-- threshold-signed evidence that a SHA-256 hash existed at or before a stated
-  time;
+- evidence that a SHA-256 hash existed at or before a stated time, carried in a
+  receipt co-signed by a configured set of independent signing servers;
 - content privacy by accepting hashes instead of user content;
 - public verification of attestations against a network configuration;
 - secret-free distribution of public verification configuration;
-- append-only log proofs for light clients and auditors;
-- optional cross-network federation and external anchoring for independent
-  durability; and
+- append-only log proofs for light clients and auditors; and
 - bounded admission and deployment-level abuse control on public gateways.
 
 ## Non-goals
@@ -25,24 +23,25 @@ Witness does not currently provide:
 
 - proof of content authorship or ownership;
 - global ordering across independent Witness networks;
-- Byzantine consensus or finality beyond configured threshold signatures;
+- consensus, finality, or Byzantine fault tolerance beyond the configured
+  required signer count;
 - content confidentiality if clients upload content elsewhere or include
   identifying metadata;
 - anonymity against an operator that correlates IP addresses, timing,
   User-Agent strings, application identifiers, or reverse-proxy logs;
-- protection from timestamp spam beyond configured admission controls; or
-- tamper-evident operator logs outside the signed tree-head/proof model.
+- protection from timestamp spam beyond configured admission controls;
+- tamper-evident operator logs outside the signed tree-head/proof model; or
+- third-party durability from anchor providers or peer networks (both removed
+  in v0.9).
 
 ## Assets
 
 Important assets include:
 
-- witness node private signing keys;
-- witness signing bearer tokens;
+- signing server private keys;
+- signing bearer tokens;
 - gateway SQLite databases;
 - gateway network configuration files;
-- federation inbound and outbound auth tokens;
-- external anchor provider credentials and private keys;
 - admin API keys, metrics tokens, and WebSocket tokens;
 - release artifacts and container image provenance; and
 - published SDK contents and dependency metadata.
@@ -54,10 +53,8 @@ Important assets include:
 | Honest client | Submits a hash and verifies the returned attestation. |
 | Spam client | Attempts to create many attestations cheaply. |
 | Malicious gateway | Attempts to omit data, equivocate, or expose metadata. |
-| Compromised witness | Signs invalid or misleading attestations. |
-| Threshold collusion | Controls enough witnesses to satisfy the network threshold. |
-| Federation peer | Cross-anchors batches or submits malformed anchor requests. |
-| External anchor provider | Accepts or rejects batch roots and may be unavailable. |
+| Compromised signer | Signs invalid or misleading attestations. |
+| Signer collusion | Controls enough signers to satisfy the required signer count. |
 | Network attacker | Observes or modifies traffic when TLS/proxy policy is wrong. |
 | Admin attacker | Obtains an admin key/session, database access, or deployment config. |
 
@@ -65,39 +62,38 @@ Important assets include:
 
 - Clients verify returned attestations against the correct network
   configuration.
-- `GET /v1/network` is a source for a secret-free
-  `NetworkVerificationConfig`; `/v1/config` is informational and is not a
-  trust anchor. Clients pin or independently review verification configs when
-  stronger trust is required.
-- Witness signing keys are generated with a secure RNG and stored on protected
-  hosts.
-- Witness bearer tokens are high entropy and are not reused across unrelated
+- `GET /v1/network` is a source for a secret-free `NetworkVerificationConfig`;
+  `/v1/config` is informational and is not a trust anchor. Clients pin or
+  independently review verification configs when stronger trust is required.
+- Signing keys are generated with a secure RNG and stored on protected hosts.
+- Signing bearer tokens are high entropy and are not reused across unrelated
   deployments.
 - Production traffic uses HTTPS at the edge.
 - Reverse proxies forward client IP headers only when their CIDRs are explicitly
   configured in `WITNESS_TRUSTED_PROXIES`.
 - Public gateways require an operator-controlled admission boundary.
 - Operators back up gateway databases and configuration before upgrades.
+- Operators verify that signing servers are operationally independent; the
+  protocol cannot detect a stacked deployment.
 
 ## Threats and mitigations
 
 ### Key and credential compromise
 
-Loss of a witness private key or signing bearer token can let an attacker
-impersonate a witness or influence attestations. Admin, metrics, WebSocket,
-federation, and external-provider credentials expose additional control or
+Loss of a signing private key or bearer token can let an attacker impersonate a
+signer. Admin, metrics, and WebSocket credentials expose additional control or
 metadata. Keep secrets out of source control and logs, restrict filesystem and
 network access, use distinct high-entropy values, and review configuration
-changes. Thresholds reduce dependence on one witness but do not protect
-against compromise or collusion of enough witnesses.
+changes. Counting individual signatures reduces dependence on one signer but
+does not protect against compromise of enough signers.
 
-### Compromised witnesses and threshold collusion
+### Compromised signers and signer collusion
 
-A compromised witness can sign invalid or misleading attestations. A colluding
-set that controls enough configured witnesses can satisfy the threshold and
-produce evidence that clients may accept. The threshold is an operator-chosen
-trust assumption, not Byzantine agreement; use independent operators and
-client-side verification where that distinction matters.
+A compromised signer can sign invalid or misleading attestations. A colluding
+set that controls enough configured signers can satisfy the required count and
+produce evidence that clients may accept. That count is an operator-chosen trust
+assumption, not agreement; use independent operators and client-side
+verification where the distinction matters.
 
 ### Gateway omission, equivocation, and database compromise
 
@@ -105,9 +101,9 @@ A gateway may omit records, expose metadata, or present inconsistent views.
 Gateway SQLite state is persistent operational data, not automatically a
 tamper-evident log. Clients should verify attestations and proof bundles;
 auditors should independently verify signed tree-head and consistency-proof
-chains. Federation and external anchors can add independent durability, but
-they do not create BFT consensus or protect against enough colluding
-witnesses/operators.
+chains. Federation cross-anchors are no longer available as a second network's
+view of a batch, so local verification and independent auditing carry the whole
+burden.
 
 ### Admin compromise
 
@@ -125,38 +121,26 @@ operator-controlled admission boundary.
 
 ### Network interception and proxy confusion
 
-Without TLS, a network attacker can observe or modify traffic, including
-hashes and bearer credentials. A misconfigured proxy can also make forwarded
-client IPs spoofable. Terminate TLS at a trusted edge, keep internal paths
-trusted, and configure only authoritative proxy CIDRs in
-`WITNESS_TRUSTED_PROXIES`.
+Without TLS, a network attacker can observe or modify traffic, including hashes
+and bearer credentials. A misconfigured proxy can also make forwarded client IPs
+spoofable. Terminate TLS at a trusted edge, keep internal paths trusted, and
+configure only authoritative proxy CIDRs in `WITNESS_TRUSTED_PROXIES`.
 
 ### SSRF and malicious outbound destinations
 
-External anchors make outbound requests. The hardened client and resolver cover
-witness, federation, and Internet Archive paths, but
-Trillian and DNS currently use unrestricted `reqwest`; Ethereum validates its
-RPC URL before initialization only. A malicious or mistaken provider URL could
-therefore target internal services. Review provider URLs as an
-operational control, and treat the filter as defense in depth rather than a
-universal guarantee for external anchoring.
-
-### Federation and external-anchor abuse
-
-A federation peer may submit malformed anchor requests, and an external anchor
-provider may accept, reject, or simply fail to process a batch root. Federation
-and external anchors add independent durability signals but do not establish
-global ordering, guarantee availability, or provide BFT protection. Validate
-peer authentication and configurations, review provider credentials and URLs,
-and treat missing peers or providers as reduced verification or durability.
+The gateway makes outbound requests to configured signing servers. The hardened
+client and resolver cover those paths; review signer URLs as an operational
+control and treat the filter as defense in depth. The anchor-provider paths that
+used unrestricted HTTP clients and preflight-only URL checks were removed with
+anchoring in v0.9.
 
 ### Availability and durability failure
 
-Witnesses or external providers may be unavailable, and a gateway or disk may
-fail. Use threshold-aware monitoring, persistent local SQLite storage, tested
-backups, and deliberate forward-only upgrades. Availability failure does not
-automatically invalidate previously verified signatures, while a database
-backup does not prove historical honesty.
+Signing servers may be unavailable, and a gateway or disk may fail. Use
+signer-count-aware monitoring, persistent local SQLite storage, tested backups,
+and deliberate forward-only upgrades. Availability failure below the required
+signer count prevents new receipts; it does not invalidate already-verified
+receipts, while a database backup does not prove historical honesty.
 
 ## Privacy model
 
@@ -164,20 +148,9 @@ Witness receives SHA-256 hashes. Hash privacy depends on the entropy and
 guessability of the underlying content: a public document or small dictionary
 value can be guessed by anyone who knows candidate content. Witness does not
 hide source IP, timing/frequency, User-Agent, application identifiers, or
-reverse-proxy/load-balancer logs. In addition, without
-`WITNESS_WS_AUTH_TOKEN`, `/ws/events` immediately broadcasts each newly
-reserved digest and timestamp, exposing submission activity before
-confirmation. Admission controls do not hide transport metadata.
+reverse-proxy/load-balancer logs. As of v0.9, `/ws/events` requires an auth token
+by default and broadcasts confirmed attestations only.
 See [Privacy properties](privacy-properties.md).
-
-## Federation boundary
-
-Federated verification requires structurally valid home Merkle inclusion, valid
-signatures from configured peer networks, the configured peer threshold, and
-caller-supplied peer verification configurations. Missing or unavailable peers
-reduce the achieved verification level. Federation improves independent
-durability; it is not Byzantine consensus and does not protect against
-collusion by enough witnesses or operators.
 
 ## SDK and release controls
 
@@ -185,19 +158,18 @@ The TypeScript SDK uses `lossless-json` for HTTP responses, request bodies,
 WebSocket events, and WASM JSON inputs. Generated Rust `u64` values use
 `number | bigint`; unsafe JavaScript numbers and invalid values are rejected.
 The explicit `AttestationSignatures` decoder rejects partial and ambiguous
-multi-signature shapes and rejects legacy BLS aggregate receipts. Hashes emitted or echoed by the SDK are
-canonical lowercase hex, but representation is not cryptographic verification.
-WebSocket authentication challenges without a token stop reconnecting and
-raise `AuthRequiredError`.
+multi-signature shapes and rejects legacy BLS aggregate receipts. Hashes emitted
+or echoed by the SDK are canonical lowercase hex, but representation is not
+cryptographic verification. WebSocket authentication challenges without a token
+stop reconnecting and raise `AuthRequiredError`.
 
 The npm package is public, pre-1.0, and unaudited. Its release gate covers
 build, tests, typecheck, generation-drift checks, and `npm pack --dry-run`;
-publishing does not imply an audit or BFT tolerance.
+publishing does not imply an audit or Byzantine-fault tolerance.
 
 ## Current high-priority gaps
 
 - external cryptographic and protocol audit;
-- CI gates for formatting, clippy, tests, and release builds;
 - signed release artifacts and image provenance;
 - public API schemas and versioned test vectors;
-- clearer operator guidance for federation token rotation.
+- an operator-facing rule for choosing signer count and signer independence.

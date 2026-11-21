@@ -39,19 +39,38 @@ the bundle.
 
 ## Interpret the result
 
-A successful text result begins with `VALID` and reports the home hash and
-network, verified and required signatures, batch status, each peer result,
-external-anchor count, and a level. JSON reports `valid`,
-`verified_signatures`, `required_signatures`, `batch_inclusion_verified`,
-`cross_anchors_verified`, `external_anchors_present`, and `level`.
+The command fails (`INVALID: <reason>`, or `"valid": false` with an `error`
+field, and a non-zero exit) if the receipt signatures fail **or if any other
+layer present in the bundle fails** — an invalid batch path or cross-anchor is
+no longer reported as `VALID` with a warning.
 
-`Basic` means the home threshold signature verified. `MerkleConsistent` means
-the supplied home Merkle inclusion data is internally self-consistent as well;
-it is not authenticated batching or proof of publication in a signed log.
-`Federated` additionally requires that structural inclusion and the configured
-number of distinct peer networks verify their cross-anchor signatures and
-minimums. External anchors are counted as present only; this command does not
-validate provider-specific evidence.
+A successful text result begins with `VALID` and reports the hash, network,
+`Signatures: X valid of Y, Z required`, the batch path status, peer results,
+and the number of historical external-anchor records (counted, not verified).
+JSON reports `valid`, `verified_signatures`, `required_signatures`,
+`batch_inclusion_verified`, `cross_anchors_verified`,
+`external_anchors_present`, `log_inclusion_verified`, `tree_size`, and the
+legacy `level` field.
+
+"Batch path matches bundle root" means the Merkle path in the bundle leads to
+the root that the bundle itself supplies. It is **not** proof that the hash was
+published in the signed log.
+
+## Require publication in the signed log
+
+```bash
+witness verify-proof --hash <hash> \
+  --network-config pinned-network.json --require-log-inclusion
+```
+
+With `--require-log-inclusion`, the CLI fetches the gateway's latest signed
+checkpoint, fetches an inclusion proof for the hash at that tree size, checks
+that the proof refers to the same checkpoint, verifies the checkpoint's
+signatures against your pinned keys, and checks the path. If the hash is not
+yet in a checkpoint (the gateway batches every `WITNESS_BATCH_PERIOD_SECS`,
+default 60), the command fails. This shows the hash is in the history the
+gateway showed you; it does not show that other observers see the same history.
+Use `witness-auditor` to watch the checkpoint chain over time.
 
 This is evidence about signed digests and commitments. It does not prove the
 source content, its ownership, a globally agreed time, or future availability.

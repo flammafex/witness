@@ -9,8 +9,8 @@
 // or `WitnessVerifier.fetch` (both async) to guarantee it is ready before
 // calling the synchronous `verify*` methods.
 
-import { VerificationError } from '../errors.js';
-import type { VerificationFailureReason } from '../errors.js';
+import { VerificationError, type VerificationFailureReason } from '../errors.js';
+import { toHex } from '../decode.js';
 import type {
   LogConsistencyProof,
   LogInclusionProofResponse,
@@ -32,7 +32,7 @@ function getCore(): WitnessCoreModule {
   if (!core) {
     throw new VerificationError(
       'bad-signature',
-      'WASM verifier not loaded; await WitnessVerifier.create() or WitnessVerifier.fetch() first',
+      'WASM verifier not loaded; await loadWitnessCore() or WitnessVerifier.create() first',
     );
   }
   return core;
@@ -43,6 +43,39 @@ function throwErr(result: { err: { reason: string; message: string } }): never {
     result.err.reason as VerificationFailureReason,
     result.err.message,
   );
+}
+
+function verifySignedAttestation(signed: SignedAttestation, config: NetworkVerificationConfig): number {
+  const result = getCore().verifySignedAttestation(
+    stringifyWitnessJson(signed),
+    stringifyWitnessJson(config),
+  );
+  if ('err' in result) throwErr(result);
+  return result.ok;
+}
+
+/**
+ * Bind an attestation to an expected SHA-256 digest, then verify its signatures.
+ *
+ * `expectedHash` is 32 bytes or 64 hexadecimal characters (mixed case accepted).
+ * A different digest throws `VerificationError` with reason `hash-mismatch`
+ * before any signature verification. Returns the number of valid signatures.
+ * Await `loadWitnessCore()` or `WitnessVerifier.create()` before calling.
+ */
+export function verifyForHash(
+  signed: SignedAttestation,
+  expectedHash: Uint8Array | string,
+  config: NetworkVerificationConfig,
+): number {
+  const expectedHex = typeof expectedHash === 'string' ? expectedHash : toHex(expectedHash);
+  if (expectedHex.length !== 64 || /[^0-9a-f]/i.test(expectedHex)) {
+    throw new TypeError('expected a 32-byte hash or a 64-character hexadecimal hash');
+  }
+  const signedHash = signed?.attestation?.hash;
+  if (typeof signedHash !== 'string' || signedHash.toLowerCase() !== expectedHex.toLowerCase()) {
+    throw new VerificationError('hash-mismatch', 'signed attestation does not match the expected hash');
+  }
+  return verifySignedAttestation(signed, config);
 }
 
 /**
@@ -73,8 +106,9 @@ export class WitnessVerifier {
   }
 
   /**
-   * Explicit TOFU convenience: fetches the home network config (and each
-   * cross-anchor peer's config) from the gateway, then loads the WASM module.
+   * Explicit trust-the-gateway convenience: fetches the home network config
+   * (and each cross-anchor peer's config), then loads the WASM module.
+   * Prefer `create()` with an independently pinned config.
    */
   static async fetch(client: WitnessClient): Promise<WitnessVerifier> {
     const network = await client.network();
@@ -108,12 +142,12 @@ export class WitnessVerifier {
    * bad-signature, ambiguous-signature-encoding).
    */
   verifyAttestation(signed: SignedAttestation): number {
-    const result = getCore().verifySignedAttestation(
-      stringifyWitnessJson(signed),
-      stringifyWitnessJson(this.network),
-    );
-    if ('err' in result) throwErr(result);
-    return result.ok;
+    return verifySignedAttestation(signed, this.network);
+  }
+
+  /** Bind to the caller's expected digest before verifying against the pinned network. */
+  verifyForHash(signed: SignedAttestation, expectedHash: Uint8Array | string): number {
+    return verifyForHash(signed, expectedHash, this.network);
   }
 
   /**
@@ -182,7 +216,7 @@ export class WitnessVerifier {
         `proof tree_size ${proofTreeSize} does not match STH tree_size ${sthTreeSize}`,
       );
     }
-    const result = getCore().verifyInclusion(
+    const result = getCore().verifyInclusionPathOnly(
       leafHex,
       proof.leaf_index,
       proof.tree_size,

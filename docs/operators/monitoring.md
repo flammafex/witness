@@ -21,25 +21,27 @@ Useful signals include:
 
 - total attestations and attestations in the last 24 hours;
 - signatures collected per witness;
-- batch and external-anchor counts;
+- batch counts;
 - witness health;
 - request duration and process uptime.
 
 The currently documented metric names include
 `witness_attestations_total`, `witness_signatures_collected`,
-`witness_batches_total`, `witness_external_anchors_total`,
-`witness_attestations_24h`, `witness_witness_health`,
-`witness_uptime_seconds`, and `witness_request_duration_seconds`.
+`witness_batches_total`, `witness_attestations_24h`,
+`witness_witness_health`, `witness_uptime_seconds`, and
+`witness_request_duration_seconds`.
 
 Watch for threshold failures, witness availability changes, unusual admission
-volume, anchor failures, database errors, and unexpected authentication
-failures. Per-IP limits are only defense in depth and should not be treated as
-an abuse-control perimeter.
+volume, database errors, and unexpected authentication failures. Per-IP limits
+are only defense in depth and should not be treated as an abuse-control
+perimeter.
 
-Monitor WebSocket connections and route exposure as well. Without
-`WITNESS_WS_AUTH_TOKEN`, each new reservation is broadcast immediately with its
-lowercase digest and timestamp, so an internet-reachable `/ws/events` can expose
-submission activity even before an attestation is confirmed.
+Monitor WebSocket connections and route exposure as well. `/ws/events` requires
+`WITNESS_WS_AUTH_TOKEN`; when it is unset the endpoint is disabled (HTTP 503 on
+upgrade) and startup logs a warning. There is no unauthenticated stream.
+Authenticated subscribers receive confirmed attestations only — one event after
+the reconciler persists a signed, servable attestation — so there is no
+pre-confirmation reservation or submission-timing feed.
 
 ## Independent STH auditing
 
@@ -82,11 +84,10 @@ the window expires, the stable terminal result is
 The expired job remains canonical for its hash, so a duplicate submission
 returns the same failed job rather than creating a replacement tuple.
 
-For external anchors, do not infer the same protection from a successful
-configuration review: Trillian and DNS use unrestricted `reqwest`, and
-Ethereum validates the RPC URL before initialization but does not use the
-hardened client for subsequent RPC traffic. Review and monitor these paths as
-an operational risk; provider-specific SSRF handling remains a TODO.
+External anchoring was removed in v0.9. Any `external_anchors` block in a
+configuration is inert: it produces no outbound provider traffic, so there is
+no provider-specific SSRF path to review, and no anchor driver to monitor.
+Historical anchor proof rows remain readable through `/v1/anchors/{hash}`.
 
 ## Logs
 
