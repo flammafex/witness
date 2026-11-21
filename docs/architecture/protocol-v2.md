@@ -172,24 +172,75 @@ directory) and handles requests one at a time:
 | `tree_size == stored.tree_size` and root equal | sign (re-sign same tree) |
 | stored size 0 (no state) | accept any head as first (trust on first checkpoint) |
 | consistency proof fails | **422** |
-| otherwise | persist new state, **then** sign |
+| otherwise | sign, persist new state and the signed checkpoint, **then** reply |
 
-`GET /v1/checkpoint/state` returns the stored `CheckpointState`
-(`tree_size: 0` and zero root when empty).
+A signature is never returned before the state it implies is on disk. The
+signer rechecks its clock after the write; if that check fails it replies 503
+without the signature, but the saved checkpoint is still a legitimately signed
+one and is what `GET /v1/checkpoint` serves.
+
+`GET /v1/checkpoint/state` (bearer-authenticated) returns the stored
+`CheckpointState` (`tree_size: 0` and zero root when empty).
+
+`GET /v1/checkpoint` (**public**, rate-limited) returns the latest checkpoint
+this signer signed, as `SignerCheckpoint { tree_head, signature }` (404 before
+the first one). It is evidence of what *this signer* saw, independent of the
+gateway, and verifies with `verify_signer_checkpoint` against the signer's key.
 
 The gateway sends `from_tree_size` = its latest stored checkpoint size and, on
 409, retries once using the signer's reported size.
+
+### Comparing signers (split-view detection)
+
+`witness-auditor --signer <id>=<url>` fetches each signer's
+`SignerCheckpoint` and checks it against the gateway's latest verified
+checkpoint:
+
+| Signer size vs gateway | Check |
+| --- | --- |
+| equal | roots must match |
+| smaller | `GET /v1/log/consistency-proof?first=<signer>&second=<gateway>` must show the gateway's tree extends the signer's root |
+| larger (signer ahead) | consistency proof from the gateway's size to the signer's root |
+
+It also compares signers with each other at equal sizes. A failure is recorded
+as a `split_view` anomaly with both signed objects as evidence. `/v1/log/consistency-proof`
+returns a bare `ConsistencyProof { first, second, hashes }` between any two
+sizes, including sizes the gateway never published a checkpoint for, because a
+signer may have signed a checkpoint that never reached the threshold.
+
+This turns the `2m - N` overlap below from undetectable into detectable: the
+honest signers on the two sides of a split each publish a checkpoint, and at
+least one of them is inconsistent with whatever history the auditor is shown.
+Detection needs an auditor that can reach the signers directly, and it happens
+after the fact; it does not stop the split from being signed.
+
+### Checkpoint freshness
+
+The gateway re-signs the current tree (same size and root, new timestamp)
+every `WITNESS_CHECKPOINT_REFRESH_SECS` (default 600; `0` disables) even when
+nothing new was logged, and replaces the stored checkpoint for that size.
+Signers accept a same-size, same-root re-sign. A checkpoint is therefore never
+older than the refresh interval unless the gateway or a majority of signers has
+stopped.
+
+The auditor reports a `stale_checkpoint` anomaly when the latest checkpoint is
+older than `--max-checkpoint-age` (default 3600 s). `witness verify-proof` and
+`witness log sth --verify` accept `--max-checkpoint-age` to reject stale
+checkpoints. Age is measured from the checkpoint's `timestamp`, which every
+counted signer checked against its own clock within `max_skew_secs`. An empty
+log has no checkpoint to refresh.
 
 **What this buys.** To get valid checkpoints for two different histories, the
 gateway needs at least `2m - N` signers (threshold `m` of `N`) to sign both,
 which means those signers must be dishonest or have lost their state. That is
 only **one** signer for 2 of 3 or 3 of 5, two for 4 of 6 or 4 of 5, and three
 for 5 of 7. The honest signers on each side each see a consistent history and
-cannot tell, because signers do not compare state with each other. Use a higher
+cannot tell, because signers do not compare state with each other; an auditor
+comparing the signers' published checkpoints (above) can. Use a higher
 threshold to raise the bar (`m = N` makes every signer an overlap, at the cost
-of availability). It does not prove the log is complete (the
-gateway can withhold entries from the log) and it does not detect a frozen log;
-the auditor and `--require-log-inclusion` cover those.
+of availability). It does not prove the log is complete (the gateway can
+withhold entries from the log); `--require-log-inclusion` covers that for a
+given receipt, and checkpoint freshness covers a log that stops.
 
 ## Key epochs and transitions
 
@@ -298,6 +349,9 @@ inclusion proof is invalid. The leaf is always recomputed from the receipt.
   federation code and tables.
 - `GET /v1/log/proof?hash=&tree_size=` returns `LogInclusionProof` for the
   receipt leaf of that hash.
+- New: `GET /v1/log/consistency-proof?first=&second=` — bare consistency
+  proof between any two log sizes (used by the auditor to check signers'
+  checkpoints).
 - New: `GET /v1/key-history` — the gateway's `KeyHistory` (a single-entry
   history derived from `network.json` if no file is configured). It is safe to
   fetch from an untrusted gateway because clients verify it against their pin.

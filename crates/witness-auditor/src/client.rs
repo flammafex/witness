@@ -1,9 +1,11 @@
-//! HTTP client for polling a witness gateway's RFC 9162 endpoints.
+//! HTTP client for polling a witness gateway and its signers.
 
 use anyhow::{Context, Result};
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use std::time::Duration;
-use witness_core::{KeyHistory, LogConsistencyProof, SignedTreeHead};
+use witness_core::{
+    ConsistencyProof, KeyHistory, LogConsistencyProof, SignedTreeHead, SignerCheckpoint,
+};
 
 pub struct GatewayClient {
     client: Client,
@@ -85,5 +87,37 @@ impl GatewayClient {
             .json()
             .await
             .context("Failed to parse consistency proof response")
+    }
+
+    /// Fetch a bare proof between sizes, even when one has no published STH.
+    pub async fn consistency_proof(&self, first: u64, second: u64) -> Result<ConsistencyProof> {
+        self.client
+            .get(format!("{}/v1/log/consistency-proof", self.gateway_url))
+            .query(&[("first", first), ("second", second)])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await
+            .context("Failed to parse bare consistency proof response")
+    }
+
+    /// Fetch a directly published checkpoint. No checkpoint yet is normal.
+    pub async fn signer_checkpoint(
+        &self,
+        signer_base_url: &str,
+    ) -> reqwest::Result<Option<SignerCheckpoint>> {
+        let response = self
+            .client
+            .get(format!(
+                "{}/v1/checkpoint",
+                signer_base_url.trim_end_matches('/')
+            ))
+            .send()
+            .await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        response.error_for_status()?.json().await.map(Some)
     }
 }

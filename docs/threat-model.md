@@ -127,15 +127,26 @@ and sign a new one only with a valid consistency proof from it, and the
 threshold must be a majority, so two conflicting histories can both be signed
 only if at least `2m - N` signers sign both (dishonest or with lost state).
 **For 2 of 3 that is a single signer**: one dishonest signer plus a different
-honest signer on each side is enough, and the honest signers cannot tell
-because signers do not compare state. Higher thresholds raise the number. Log
+honest signer on each side is enough, and the signers themselves cannot tell
+because they do not compare state. Each signer publishes the latest
+checkpoint it signed (`GET /v1/checkpoint`), and `witness-auditor --signer`
+checks every signer against the gateway's history, so such a split is
+**detected after the fact** by an auditor that can reach the signers. It is not
+prevented. Higher thresholds raise the number of signers needed. Log
 leaves commit to the full receipt record (hash, timestamp, sequence, network,
 epoch), so an inclusion proof shows that exact receipt was logged.
 
-Residual risk: the gateway can omit a receipt from the log or stop publishing
-checkpoints. Clients that need logging should require an inclusion proof, and
-the auditor should watch for a log that stops growing. Gateway SQLite state is
-operational data, not itself tamper-evident.
+The gateway re-signs the current tree every `WITNESS_CHECKPOINT_REFRESH_SECS`
+(default 600) even without new entries, and the auditor reports a stale
+checkpoint after `--max-checkpoint-age` (default 3600). A gateway that stops
+publishing is therefore noticed.
+
+Residual risk: the gateway can omit a receipt from the log; clients that need
+logging should require an inclusion proof. A gateway can keep refreshing a log
+while withholding new submissions; freshness shows the log is alive, not that it
+is complete. Detection of a split depends on someone running the auditor with
+access to the signers. Gateway SQLite state is operational data, not itself
+tamper-evident.
 
 ### Metadata exposure
 
@@ -233,11 +244,11 @@ admission controls and should not rely on these limits alone.
 
 - external cryptographic and protocol audit of protocol v2
 - signed release artifacts (binary archives are checksummed but unsigned)
-- signers do not compare checkpoint state with each other, so with 2 of 3 a
-  single dishonest signer can help produce two conflicting histories;
-  signer-to-signer state exchange (gossip) or independent checkpoint witnesses
-  outside the signer set would close this
-- detection of a frozen log (the auditor sees no growth but cannot tell whether
-  submissions were withheld)
+- split views using the `2m - N` signer overlap (one signer for 2 of 3) are
+  detected by the auditor after the fact, not prevented; independent
+  checkpoint witnesses outside the signer set (C2SP `tlog-witness`) would let
+  clients refuse such checkpoints up front
+- withheld submissions: a gateway can keep a log fresh while leaving receipts
+  out of it
 - checkpoint and proof serving reads the full leaf list, which will not scale to
   large logs

@@ -377,6 +377,10 @@ impl GatewayServer {
                 "/v1/log/consistency",
                 get(self::routes::get_consistency_handler),
             )
+            .route(
+                "/v1/log/consistency-proof",
+                get(self::routes::get_consistency_proof_handler),
+            )
             .route("/v1/log/proof", get(self::routes::get_log_proof_handler))
             .with_state(core_state.clone())
             .layer(middleware::from_fn_with_state(

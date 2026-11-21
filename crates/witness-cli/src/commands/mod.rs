@@ -9,6 +9,21 @@ mod verification_config;
 
 pub use verification_config::{HistorySource, VerificationTrust};
 
+fn checkpoint_age_secs(timestamp: u64) -> anyhow::Result<u64> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    Ok(now.as_secs().saturating_sub(timestamp))
+}
+
+fn check_checkpoint_age(age: u64, max: Option<u64>) -> anyhow::Result<()> {
+    if let Some(max) = max {
+        anyhow::ensure!(
+            age <= max,
+            "Stale checkpoint: checkpoint is {age}s old (maximum {max}s)"
+        );
+    }
+    Ok(())
+}
+
 fn print_time_bound(timestamp: u64, anchored: bool) {
     let time = i64::try_from(timestamp)
         .ok()

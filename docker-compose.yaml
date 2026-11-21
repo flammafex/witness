@@ -84,6 +84,7 @@ services:
       - RUST_LOG=info,witness_gateway=debug
       - WITNESS_JOB_SIGNING_WINDOW_SECS=${WITNESS_JOB_SIGNING_WINDOW_SECS:-300}
       - WITNESS_BATCH_PERIOD_SECS=${WITNESS_BATCH_PERIOD_SECS:-60}
+      - WITNESS_CHECKPOINT_REFRESH_SECS=${WITNESS_CHECKPOINT_REFRESH_SECS:-600}
       - WITNESS_ATTESTATION_WORKERS=${WITNESS_ATTESTATION_WORKERS:-4}
       - WITNESS_MAX_ACTIVE_JOBS=${WITNESS_MAX_ACTIVE_JOBS:-1000}
     command: ["witness-gateway", "--config", "/run/witness/network.json", "--host", "0.0.0.0", "--port", "8080", "--database", "/data/gateway.db"]

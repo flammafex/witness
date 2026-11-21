@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use witness_core::{KeyHistory, NetworkConfig};
 use witness_gateway::{
     admin::AdminState,
-    batch_manager::BatchManager,
+    batch_manager::{BatchManager, DEFAULT_CHECKPOINT_REFRESH_SECS},
     job_policy::AttestationJobPolicy,
     metrics,
     node_client::NodeClient,
@@ -62,6 +62,10 @@ struct Args {
     /// Batch closure and log checkpoint interval in seconds; 0 disables both.
     #[arg(long, env = "WITNESS_BATCH_PERIOD_SECS", default_value_t = 60)]
     batch_period_secs: u64,
+
+    /// Re-sign idle checkpoints on batch ticks once older than this interval; 0 disables refresh.
+    #[arg(long, env = "WITNESS_CHECKPOINT_REFRESH_SECS", default_value_t = DEFAULT_CHECKPOINT_REFRESH_SECS)]
+    checkpoint_refresh_secs: u64,
 
     /// Enable admin dashboard UI at /admin
     #[arg(long, default_value = "false")]
@@ -232,12 +236,17 @@ async fn main() -> Result<()> {
     let witness_client = Arc::new(NodeClient::new());
 
     // Start periodic batch closure and log checkpointing.
+    tracing::info!(
+        checkpoint_refresh_secs = args.checkpoint_refresh_secs,
+        "Configured checkpoint refresh interval (0 = disabled)"
+    );
     let mut batch_manager = BatchManager::new(
         network_config.clone(),
         storage.clone(),
         witness_client.clone(),
         Duration::from_secs(args.batch_period_secs),
-    );
+    )
+    .with_checkpoint_refresh(Duration::from_secs(args.checkpoint_refresh_secs));
     if let Some(history) = server.verified_key_history() {
         batch_manager = batch_manager.with_key_history(history);
     }

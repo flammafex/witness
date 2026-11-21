@@ -22,6 +22,7 @@ export type WitnessWireTypes =
   | AttestationJobStatus
   | CheckpointSignRequest
   | CheckpointState
+  | ConsistencyProof
   | CreateAttestationRequest
   | KeyHistory
   | KeySet
@@ -43,6 +44,7 @@ export type WitnessWireTypes =
   | SignatureScheme
   | SignedAttestation
   | SignedTreeHead
+  | SignerCheckpoint
   | TimePolicy
   | TransitionReason
   | TreeHead
@@ -149,6 +151,14 @@ export interface CheckpointState {
   network_id: string;
   root_hash: string;
   tree_size: U64;
+}
+/**
+ * A bare RFC 9162 consistency proof between two log sizes, with no signed checkpoints attached (`GET /v1/log/consistency-proof`). Verify it with [`checkpoint_extends`] against roots you obtained elsewhere, for example a [`SignerCheckpoint`] and a verified [`SignedTreeHead`].
+ */
+export interface ConsistencyProof {
+  first: U64;
+  hashes: string[];
+  second: U64;
 }
 /**
  * Request to create or retrieve the canonical attestation job for a hash.
@@ -326,6 +336,13 @@ export interface SignResponse {
   signature: string;
   signed_at: U64;
   witness_id: string;
+}
+/**
+ * The latest checkpoint one signer signed, as published by that signer at `GET /v1/checkpoint`. It is evidence of what that signer saw, independent of what the gateway serves.
+ */
+export interface SignerCheckpoint {
+  signature: WitnessSignature;
+  tree_head: TreeHead;
 }
 export interface VerifyRequest {
   attestation: SignedAttestation;

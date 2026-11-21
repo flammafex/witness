@@ -1,11 +1,17 @@
 use super::*;
 use crate::clock::tests::FakeClock;
+use crate::clock::{ClockSample, ClockSource};
 use crate::test_support::{write_private, TestDir};
+use axum::{body::Body, http::Request};
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use std::path::Path;
-use std::time::Duration;
-use witness_core::{Attestation, MerkleTree, SignatureScheme, TreeHead, WitnessSignature};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tower::Service;
+use witness_core::{
+    verify_signer_checkpoint, Attestation, MerkleTree, NetworkVerificationConfig, SignatureScheme,
+    TreeHead, VerificationWitnessInfo,
+};
 
 const NETWORK_ID: &str = "test-net";
 const EPOCH: u64 = 1;
@@ -125,6 +131,42 @@ async fn get_state(server: &WitnessServer) -> CheckpointState {
     .await
 }
 
+async fn public_get(
+    server: &WitnessServer,
+    path: &str,
+    peer: ConnectInfo<SocketAddr>,
+) -> axum::response::Response {
+    server
+        .clone()
+        .router()
+        .call(
+            Request::builder()
+                .uri(path)
+                .extension(peer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn get_signed_checkpoint(server: &WitnessServer) -> SignerCheckpoint {
+    json_body(
+        public_get(server, "/v1/checkpoint", caller()).await,
+        StatusCode::OK,
+    )
+    .await
+}
+
+async fn assert_no_checkpoint(server: &WitnessServer) {
+    let body: serde_json::Value = json_body(
+        public_get(server, "/v1/checkpoint", caller()).await,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    assert_eq!(body, json!({"error":"No checkpoint signed yet"}));
+}
+
 async fn json_body<T: DeserializeOwned>(
     response: axum::response::Response,
     status: StatusCode,
@@ -235,23 +277,41 @@ async fn health_and_both_signing_routes_report_unhealthy_clock() {
     assert_eq!(get_state(&server).await.tree_size, 0);
 }
 
-async fn verify_checkpoint(server: &WitnessServer, request: CheckpointSignRequest, signed_at: u64) {
+fn verification_config(server: &WitnessServer) -> NetworkVerificationConfig {
+    NetworkVerificationConfig {
+        id: server.config.network_id.clone(),
+        key_epoch: server.config.key_epoch,
+        witnesses: vec![VerificationWitnessInfo {
+            id: server.config.id.clone(),
+            pubkey: server.config.public_key(),
+        }],
+        threshold: 1,
+        signature_scheme: server.config.signature_scheme,
+        time_policy: Default::default(),
+    }
+}
+
+async fn verify_checkpoint(
+    server: &WitnessServer,
+    request: CheckpointSignRequest,
+    signed_at: u64,
+) -> SignerCheckpoint {
     let response = json_body(checkpoint(server, request.clone()).await, StatusCode::OK).await;
     let signature = as_signature(response);
     assert_eq!(signature.witness_id, server.config.id);
     assert_eq!(signature.signed_at, signed_at);
-    witness_core::verify_checkpoint_signature(
-        &request.tree_head,
-        &signature,
-        &server.config.ed25519_verifying_key().unwrap(),
-    )
-    .unwrap();
+    let published = get_signed_checkpoint(server).await;
+    assert_eq!(published.tree_head, request.tree_head);
+    assert_eq!(published.signature, signature);
+    verify_signer_checkpoint(&published, &verification_config(server)).unwrap();
+    published
 }
 
 #[tokio::test]
 async fn checkpoint_first_extend_resign_and_reload() {
     let dir = TestDir::new();
     let (server, source) = test_server(&dir);
+    assert_no_checkpoint(&server).await;
     assert_eq!(
         get_state(&server).await,
         CheckpointState {
@@ -269,15 +329,24 @@ async fn checkpoint_first_extend_resign_and_reload() {
         get_state(&server).await.root_hash,
         first.tree_head.root_hash
     );
-    verify_checkpoint(&server, extended.clone(), NOW).await;
+    let signed_extension = verify_checkpoint(&server, extended, NOW).await;
     source.advance(Duration::from_secs(1), Duration::from_secs(1));
-    verify_checkpoint(&server, checkpoint_request(&leaves, 3, NOW + 1), NOW + 1).await;
+    let refreshed =
+        verify_checkpoint(&server, checkpoint_request(&leaves, 3, NOW + 1), NOW + 1).await;
+    assert_eq!(
+        refreshed.tree_head.timestamp,
+        signed_extension.tree_head.timestamp + 1
+    );
+    assert_eq!(
+        refreshed.signature.signed_at,
+        signed_extension.signature.signed_at + 1
+    );
 
     let config = server.config.as_ref().clone();
     let expected = CheckpointState {
         network_id: NETWORK_ID.into(),
         tree_size: 3,
-        root_hash: extended.tree_head.root_hash,
+        root_hash: signed_extension.tree_head.root_hash,
     };
     let persisted: CheckpointState =
         serde_json::from_slice(&std::fs::read(&config.checkpoint_state_path).unwrap()).unwrap();
@@ -293,6 +362,7 @@ async fn checkpoint_first_extend_resign_and_reload() {
     drop(server);
     let restarted = WitnessServer::new(config).unwrap();
     assert_eq!(get_state(&restarted).await, expected);
+    assert_eq!(get_signed_checkpoint(&restarted).await, refreshed);
 }
 
 #[tokio::test]
@@ -301,13 +371,16 @@ async fn checkpoint_rejects_stale_from_rollback_fork_and_bad_proof() {
     let (server, _) = test_server(&dir);
     let leaves = [[1; 32], [2; 32], [3; 32]];
     let first = checkpoint_request(&leaves[..2], 0, NOW);
-    verify_checkpoint(&server, first.clone(), NOW).await;
+    let expected_signed = verify_checkpoint(&server, first, NOW).await;
     let expected = get_state(&server).await;
+    let path = &server.config.checkpoint_state_path;
+    let expected_disk = std::fs::read(path).unwrap();
 
     let stale = checkpoint_request(&leaves, 0, NOW);
     let conflict: CheckpointState =
         json_body(checkpoint(&server, stale).await, StatusCode::CONFLICT).await;
     assert_eq!(conflict, expected);
+    assert_eq!(get_signed_checkpoint(&server).await, expected_signed);
 
     let rollback = checkpoint_request(&leaves[..1], 2, NOW);
     let fork = checkpoint_request(&[[1; 32], [9; 32]], 2, NOW);
@@ -324,12 +397,14 @@ async fn checkpoint_rejects_stale_from_rollback_fork_and_bad_proof() {
         )
         .await;
         assert_eq!(body, json!({"error": reason}));
+        assert_eq!(get_signed_checkpoint(&server).await, expected_signed);
     }
     assert_eq!(get_state(&server).await, expected);
+    assert_eq!(std::fs::read(path).unwrap(), expected_disk);
 }
 
 #[tokio::test]
-async fn checkpoint_routes_require_auth_and_signing_applies_identity_and_time_policy() {
+async fn checkpoint_post_and_state_require_auth_but_latest_is_public() {
     let dir = TestDir::new();
     let (server, _) = test_server(&dir);
     let request = checkpoint_request(&[[1; 32]], 0, NOW);
@@ -346,12 +421,12 @@ async fn checkpoint_routes_require_auth_and_signing_applies_identity_and_time_po
         StatusCode::UNAUTHORIZED,
     );
     assert_eq!(
-        checkpoint_state_handler(State(server.clone()), auth(None))
+        public_get(&server, "/v1/checkpoint/state", caller())
             .await
-            .into_response()
             .status(),
         StatusCode::UNAUTHORIZED,
     );
+    assert_no_checkpoint(&server).await;
     for tree_head in [
         TreeHead {
             network_id: "other-net".into(),
@@ -380,6 +455,37 @@ async fn checkpoint_routes_require_auth_and_signing_applies_identity_and_time_po
         );
     }
     assert_eq!(get_state(&server).await.tree_size, 0);
+    verify_checkpoint(&server, request, NOW).await;
+}
+
+#[tokio::test]
+async fn public_checkpoint_read_limit_is_per_ip_and_separate_from_signing() {
+    let dir = TestDir::new();
+    let (mut server, _) = test_server(&dir);
+    server.checkpoint_read_rate_limiter = Arc::new(RateLimiter::dashmap(Quota::per_minute(
+        NonZeroU32::new(1).unwrap(),
+    )));
+    assert_no_checkpoint(&server).await;
+    let same_ip = ConnectInfo("127.0.0.1:4001".parse().unwrap());
+    let other_ip = ConnectInfo("127.0.0.2:4000".parse().unwrap());
+    assert_eq!(
+        public_get(&server, "/v1/checkpoint", same_ip)
+            .await
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS,
+    );
+    assert_eq!(
+        checkpoint(&server, checkpoint_request(&[[1; 32]], 0, NOW))
+            .await
+            .status(),
+        StatusCode::OK,
+    );
+    assert_eq!(
+        public_get(&server, "/v1/checkpoint", other_ip)
+            .await
+            .status(),
+        StatusCode::OK,
+    );
 }
 
 #[tokio::test]
@@ -396,7 +502,7 @@ async fn parallel_first_checkpoints_cannot_both_advance_state() {
 }
 
 #[tokio::test]
-async fn failing_to_persist_checkpoint_prevents_signing_and_advancing() {
+async fn failing_to_persist_checkpoint_prevents_signature_publication_and_advancement() {
     let dir = TestDir::new();
     let mut config = test_config(dir.path());
     config.checkpoint_state_path = dir.path().join("missing/checkpoint.json");
@@ -409,6 +515,101 @@ async fn failing_to_persist_checkpoint_prevents_signing_and_advancing() {
         StatusCode::INTERNAL_SERVER_ERROR,
     );
     assert_eq!(get_state(&server).await.tree_size, 0);
+    assert_no_checkpoint(&server).await;
+}
+
+#[tokio::test]
+async fn failing_to_persist_refresh_keeps_previous_checkpoint() {
+    let dir = TestDir::new();
+    let (server, source) = test_server(&dir);
+    let leaves = [[1; 32]];
+    let signed = verify_checkpoint(&server, checkpoint_request(&leaves, 0, NOW), NOW).await;
+    // A directory at the destination makes the atomic rename fail.
+    let path = &server.config.checkpoint_state_path;
+    let backup = dir.path().join("backup.json");
+    std::fs::rename(path, backup).unwrap();
+    std::fs::create_dir(path).unwrap();
+    source.advance(Duration::from_secs(1), Duration::from_secs(1));
+    assert_eq!(
+        checkpoint(&server, checkpoint_request(&leaves, 1, NOW + 1))
+            .await
+            .status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+    );
+    assert_eq!(get_signed_checkpoint(&server).await, signed);
+}
+
+struct RecheckClock {
+    source: FakeClock,
+    samples: AtomicUsize,
+    monotonic_advance: Duration,
+    wall_advance: Duration,
+}
+
+impl ClockSource for RecheckClock {
+    fn sample(&self) -> ClockSample {
+        // First two samples are for baseline and initial signing time.
+        if self.samples.fetch_add(1, Ordering::Relaxed) == 2 {
+            self.source
+                .advance(self.monotonic_advance, self.wall_advance);
+        }
+        self.source.sample()
+    }
+
+    fn is_synchronized(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn failed_post_persist_clock_recheck_still_publishes_legitimate_checkpoint() {
+    for (monotonic_secs, wall_secs) in [(0, 2), (301, 301)] {
+        let dir = TestDir::new();
+        let source = RecheckClock {
+            source: FakeClock::new(NOW),
+            samples: AtomicUsize::new(0),
+            monotonic_advance: Duration::from_secs(monotonic_secs),
+            wall_advance: Duration::from_secs(wall_secs),
+        };
+        let clock = Clock::with_source(Box::new(source), false, 60);
+        let config = test_config(dir.path());
+        let server = WitnessServer::with_clock(config.clone(), clock).unwrap();
+        let request = checkpoint_request(&[[1; 32]], 0, NOW);
+        let body: serde_json::Value = json_body(
+            checkpoint(&server, request.clone()).await,
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+        .await;
+        assert_eq!(
+            body,
+            json!({"error":"Clock or timestamp check failed after saving checkpoint"})
+        );
+        let published = get_signed_checkpoint(&server).await;
+        assert_eq!(published.tree_head, request.tree_head);
+        assert_eq!(published.signature.signed_at, NOW);
+        verify_signer_checkpoint(&published, &verification_config(&server)).unwrap();
+        drop(server);
+        let restarted = WitnessServer::new(config).unwrap();
+        assert_eq!(get_signed_checkpoint(&restarted).await, published);
+    }
+}
+
+#[tokio::test]
+async fn checkpoint_state_without_signed_evidence_loads() {
+    let dir = TestDir::new();
+    let config = test_config(dir.path());
+    let state = CheckpointState {
+        network_id: config.network_id.clone(),
+        tree_size: 1,
+        root_hash: [1; 32],
+    };
+    write_private(
+        &config.checkpoint_state_path,
+        &serde_json::to_vec(&state).unwrap(),
+    );
+    let server = WitnessServer::new(config).unwrap();
+    assert_eq!(get_state(&server).await, state);
+    assert_no_checkpoint(&server).await;
 }
 
 #[test]

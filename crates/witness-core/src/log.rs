@@ -67,6 +67,73 @@ pub fn verify_signed_tree_head(
     Ok(verified.verified_signatures)
 }
 
+/// The latest checkpoint one signer signed, as published by that signer at
+/// `GET /v1/checkpoint`. It is evidence of what that signer saw, independent
+/// of what the gateway serves.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct SignerCheckpoint {
+    pub tree_head: TreeHead,
+    pub signature: WitnessSignature,
+}
+
+/// Verify that the named, configured signer signed this checkpoint under the
+/// config's network and epoch. No skew rule applies: a published checkpoint
+/// may legitimately be old, and freshness is the caller's policy.
+pub fn verify_signer_checkpoint(
+    checkpoint: &SignerCheckpoint,
+    config: &NetworkVerificationConfig,
+) -> Result<()> {
+    config.validate()?;
+    let head = &checkpoint.tree_head;
+    verify_identity(&head.network_id, head.key_epoch, config)?;
+    let witness = config
+        .find_witness(&checkpoint.signature.witness_id)
+        .ok_or_else(|| WitnessError::WitnessNotFound(checkpoint.signature.witness_id.clone()))?;
+    let key = crate::decode_public_key(&witness.pubkey)?;
+    crate::verify_checkpoint_signature(head, &checkpoint.signature, &key)
+}
+
+/// True when two tree heads cannot belong to the same log: same network and
+/// size but different roots. Different sizes need a consistency proof instead
+/// (see [`checkpoint_extends`]).
+pub fn checkpoints_conflict(a: &TreeHead, b: &TreeHead) -> bool {
+    a.network_id == b.network_id && a.tree_size == b.tree_size && a.root_hash != b.root_hash
+}
+
+/// True when `newer` extends `older` according to an RFC 9162 consistency
+/// proof (equal sizes require equal roots and an empty proof).
+pub fn checkpoint_extends(older: &TreeHead, newer: &TreeHead, proof: &[[u8; 32]]) -> bool {
+    if older.network_id != newer.network_id || older.tree_size > newer.tree_size {
+        return false;
+    }
+    if older.tree_size == newer.tree_size {
+        return older.root_hash == newer.root_hash && proof.is_empty();
+    }
+    verify_consistency(
+        older.tree_size,
+        newer.tree_size,
+        &older.root_hash,
+        &newer.root_hash,
+        proof,
+    )
+}
+
+/// A bare RFC 9162 consistency proof between two log sizes, with no signed
+/// checkpoints attached (`GET /v1/log/consistency-proof`). Verify it with
+/// [`checkpoint_extends`] against roots you obtained elsewhere, for example a
+/// [`SignerCheckpoint`] and a verified [`SignedTreeHead`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ConsistencyProof {
+    pub first: u64,
+    pub second: u64,
+    #[serde(with = "crate::merkle::hex_bytes_vec")]
+    #[schemars(with = "Vec<String>")]
+    #[cfg_attr(feature = "openapi", schema(value_type = Vec<String>))]
+    pub hashes: Vec<[u8; 32]>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct LogConsistencyProof {

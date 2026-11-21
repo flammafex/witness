@@ -118,9 +118,8 @@ enum Commands {
         #[command(flatten)]
         history: HistorySource,
 
-        /// Require authenticated inclusion (fetch a proof if missing)
-        #[arg(long)]
-        require_log_inclusion: bool,
+        #[command(flatten)]
+        inclusion: verify_proof::InclusionPolicy,
 
         /// Output format: json or text
         #[arg(short, long, default_value = "text")]
@@ -138,6 +137,10 @@ enum LogCommands {
 
         #[command(flatten)]
         verification: log::LogVerification,
+
+        /// Reject a verified checkpoint older than this many seconds
+        #[arg(long, value_name = "SECS", requires = "verify")]
+        max_checkpoint_age: Option<u64>,
     },
 
     /// Fetch and (optionally) verify an RFC 9162 consistency proof
@@ -206,8 +209,9 @@ async fn main() -> Result<()> {
             LogCommands::Sth {
                 output,
                 verification,
+                max_checkpoint_age,
             } => {
-                log::sth(&cli.gateway, &output, &verification).await?;
+                log::sth(&cli.gateway, &output, &verification, max_checkpoint_age).await?;
             }
             LogCommands::Consistency {
                 first,
@@ -223,7 +227,7 @@ async fn main() -> Result<()> {
             hash,
             trust,
             history,
-            require_log_inclusion,
+            inclusion,
             output,
         } => {
             verify_proof::run(
@@ -232,7 +236,7 @@ async fn main() -> Result<()> {
                 hash,
                 &trust,
                 &history,
-                require_log_inclusion,
+                &inclusion,
                 &output,
             )
             .await?;

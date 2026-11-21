@@ -32,6 +32,20 @@ Breaking: nothing signed or stored by earlier versions verifies or loads. See
   at the transition's final checkpoint. `witness-node sign-key-transition`,
   `witness keys verify`, `witness keys digest`.
 
+- **Signer checkpoint publication and split-view detection (security).**
+  Signers publish the latest checkpoint they signed at public
+  `GET /v1/checkpoint` (`SignerCheckpoint`), persisted together with their
+  checkpoint state before any signature is returned. The gateway adds
+  `GET /v1/log/consistency-proof` (bare proofs between any two sizes).
+  `witness-auditor --signer <id>=<url>` checks every signer's checkpoint
+  against the gateway's history and records `split_view` anomalies with
+  signed evidence.
+- **Checkpoint freshness (security).** The gateway re-signs the current tree
+  every `WITNESS_CHECKPOINT_REFRESH_SECS` (default 600, `0` disables) and
+  replaces the stored checkpoint for that size. The auditor reports
+  `stale_checkpoint` after `--max-checkpoint-age` (default 3600);
+  `witness verify-proof` and `log sth --verify` accept `--max-checkpoint-age`.
+
 ### Changed
 
 - Signing messages are domain-separated per object kind (receipt, checkpoint,

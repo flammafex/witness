@@ -3,15 +3,16 @@ use clap::{Parser, Subcommand};
 use std::path::Path;
 use std::time::Duration;
 use tracing::{error, info};
+use tracing_subscriber::{filter::LevelFilter, EnvFilter};
 use witness_auditor::{audit, storage};
 use witness_core::NetworkVerificationConfig;
 
-use audit::{Auditor, TickResult};
+use audit::{Auditor, SignerEndpoint, TickResult, DEFAULT_MAX_CHECKPOINT_AGE_SECS};
 use storage::Storage;
 
 #[derive(Parser)]
 #[command(name = "witness-auditor")]
-#[command(about = "Independent auditor for witness gateway STH chains", long_about = None)]
+#[command(about = "Audit witness gateway checkpoints for consistency, freshness, and split views", long_about = None)]
 #[command(version)]
 struct Cli {
     /// Gateway URL to audit
@@ -30,6 +31,14 @@ struct Cli {
     /// Pinned network verification config for check/watch
     #[arg(long, env = "WITNESS_NETWORK_CONFIG", global = true)]
     network_config: Option<String>,
+
+    /// Also check a signer's public base URL in check/watch (repeatable)
+    #[arg(long, value_name = "ID=URL", global = true)]
+    signer: Vec<SignerEndpoint>,
+
+    /// Maximum gateway checkpoint age in check/watch (0 disables the check)
+    #[arg(long, value_name = "SECS", default_value_t = DEFAULT_MAX_CHECKPOINT_AGE_SECS, global = true)]
+    max_checkpoint_age: u64,
 
     #[command(subcommand)]
     command: Commands,
@@ -77,7 +86,13 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt::init();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::builder()
+                .with_default_directive(LevelFilter::WARN.into())
+                .from_env_lossy(),
+        )
+        .init();
     let cli = Cli::parse();
 
     let pinned_config = if matches!(&cli.command, Commands::Check | Commands::Watch { .. }) {
@@ -97,7 +112,9 @@ async fn main() -> Result<()> {
                 &cli.gateway,
                 storage,
                 pinned_config.expect("pinned config required for check"),
-            );
+            )
+            .with_signers(cli.signer)
+            .with_max_checkpoint_age(cli.max_checkpoint_age);
             match auditor.tick().await? {
                 TickResult::NoChange => {
                     println!("No change — latest STH matches stored state.");
@@ -119,7 +136,9 @@ async fn main() -> Result<()> {
                 &cli.gateway,
                 storage,
                 pinned_config.expect("pinned config required for watch"),
-            );
+            )
+            .with_signers(cli.signer)
+            .with_max_checkpoint_age(cli.max_checkpoint_age);
             let duration = Duration::from_secs(interval);
             info!(
                 "Starting watch loop for {} (interval: {}s)",

@@ -24,9 +24,10 @@ pub use keys::{
     KeyTransitionBody, LogCheckpointRef, Retirement, TransitionReason, VerifiedKeyHistory,
 };
 pub use log::{
-    verify_inclusion_path, verify_log_consistency, verify_log_consistency_with,
-    verify_log_inclusion, verify_signed_tree_head, LogConsistencyProof, LogInclusionProof,
-    SignedTreeHead, TreeHead,
+    checkpoint_extends, checkpoints_conflict, verify_inclusion_path, verify_log_consistency,
+    verify_log_consistency_with, verify_log_inclusion, verify_signed_tree_head,
+    verify_signer_checkpoint, ConsistencyProof, LogConsistencyProof, LogInclusionProof,
+    SignedTreeHead, SignerCheckpoint, TreeHead,
 };
 pub use merkle::{MerkleProof, MerkleTree};
 pub use message::{

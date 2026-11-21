@@ -22,6 +22,9 @@
       "$ref": "#/definitions/CheckpointState"
     },
     {
+      "$ref": "#/definitions/ConsistencyProof"
+    },
+    {
       "$ref": "#/definitions/CreateAttestationRequest"
     },
     {
@@ -83,6 +86,9 @@
     },
     {
       "$ref": "#/definitions/SignedTreeHead"
+    },
+    {
+      "$ref": "#/definitions/SignerCheckpoint"
     },
     {
       "$ref": "#/definitions/TimePolicy"
@@ -331,6 +337,36 @@
         "tree_size"
       ],
       "title": "CheckpointState",
+      "type": "object"
+    },
+    "ConsistencyProof": {
+      "description": "A bare RFC 9162 consistency proof between two log sizes, with no signed checkpoints attached (`GET /v1/log/consistency-proof`). Verify it with [`checkpoint_extends`] against roots you obtained elsewhere, for example a [`SignerCheckpoint`] and a verified [`SignedTreeHead`].",
+      "properties": {
+        "first": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "tsType": "U64",
+          "type": "integer"
+        },
+        "hashes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "second": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "tsType": "U64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "first",
+        "hashes",
+        "second"
+      ],
+      "title": "ConsistencyProof",
       "type": "object"
     },
     "CreateAttestationRequest": {
@@ -935,6 +971,23 @@
         "tree_head"
       ],
       "title": "SignedTreeHead",
+      "type": "object"
+    },
+    "SignerCheckpoint": {
+      "description": "The latest checkpoint one signer signed, as published by that signer at `GET /v1/checkpoint`. It is evidence of what that signer saw, independent of what the gateway serves.",
+      "properties": {
+        "signature": {
+          "$ref": "#/definitions/WitnessSignature"
+        },
+        "tree_head": {
+          "$ref": "#/definitions/TreeHead"
+        }
+      },
+      "required": [
+        "signature",
+        "tree_head"
+      ],
+      "title": "SignerCheckpoint",
       "type": "object"
     },
     "TimePolicy": {

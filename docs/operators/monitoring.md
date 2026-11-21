@@ -62,9 +62,40 @@ The auditor never uses the target gateway's `/v1/network` response as its trust
 anchor. Keep its SQLite database on persistent storage, preferably in a
 separate failure domain from the gateway. Use `status` and `history` to inspect
 accepted checkpoints and recorded anomalies; those read-only commands do not
-require a network pin. Alert on stalled publication when you expect new
-receipts, and require inclusion for receipts that must be logged. The
-auditor cannot prove the log is complete.
+require a network pin.
+
+### Compare signers (split-view detection)
+
+Give the auditor each signer's public URL so it can fetch the checkpoint each
+signer last signed (`GET /v1/checkpoint` on the signer) and check it against
+the gateway's history:
+
+```bash
+witness-auditor --gateway https://gateway.example.com \
+  --network-config /etc/witness/network-verification.json \
+  watch --interval 60 \
+  --signer signer-1=https://signer1.example.org \
+  --signer signer-2=https://signer2.example.org \
+  --signer signer-3=https://signer3.example.org
+```
+
+A signer whose signed checkpoint is not consistent with the gateway's history
+(or with another signer's at the same size) is recorded as a `split_view`
+anomaly. The anomaly keeps both signed objects as evidence, and `check` exits
+non-zero. An unreachable signer is reported as a warning. Run the auditor from
+somewhere that reaches the signers **directly**, not through the gateway.
+Otherwise a dishonest gateway can control what the auditor sees.
+
+### Freshness
+
+The gateway re-signs the current tree every `WITNESS_CHECKPOINT_REFRESH_SECS`
+(default 600). The auditor records a `stale_checkpoint` anomaly when the latest
+checkpoint is older than `--max-checkpoint-age` (default 3600; `0` disables).
+Keep the age comfortably above the refresh interval plus the batch period.
+
+Alert on any anomaly. Require inclusion for receipts that must be logged: the
+auditor cannot prove the log is complete, only that it is alive and that the
+signers saw the same history.
 
 ## Common operational symptoms
 

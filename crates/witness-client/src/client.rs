@@ -6,9 +6,9 @@ use reqwest::{Client, RequestBuilder, StatusCode};
 use serde::de::{DeserializeOwned, Error as _};
 use witness_core::types::{AttestationJobResponse, AttestationJobStatus, CreateAttestationRequest};
 use witness_core::{
-    KeyHistory, LogConsistencyProof, LogInclusionProof, NetworkConfigPublic,
-    NetworkVerificationConfig, ProofBundle, SignedAttestation, SignedTreeHead, VerifyRequest,
-    VerifyResponse,
+    ConsistencyProof, KeyHistory, LogConsistencyProof, LogInclusionProof, NetworkConfigPublic,
+    NetworkVerificationConfig, ProofBundle, SignedAttestation, SignedTreeHead, SignerCheckpoint,
+    VerifyRequest, VerifyResponse,
 };
 
 use crate::error::{Error, Result};
@@ -394,6 +394,32 @@ impl WitnessClient {
         let path = format!("/v1/log/consistency?first={}&second={}", first, second);
         let req = self.client.get(self.url(&path));
         self.send_json(req, true).await
+    }
+
+    /// Fetch a bare RFC 9162 consistency proof, without requiring STHs at
+    /// either size. Verify the hashes against independently obtained heads.
+    pub async fn consistency_proof(&self, first: u64, second: u64) -> Result<ConsistencyProof> {
+        let req = self
+            .client
+            .get(self.url("/v1/log/consistency-proof"))
+            .query(&[("first", first), ("second", second)]);
+        let proof: ConsistencyProof = self.send_json(req, true).await?;
+        if (proof.first, proof.second) != (first, second) {
+            return Err(Error::ResponseMismatch {
+                reason: format!(
+                    "consistency proof is not for the requested sizes {first}→{second}"
+                ),
+            });
+        }
+        Ok(proof)
+    }
+
+    /// Fetch a signer's latest checkpoint directly from its public base URL.
+    /// A signer with no checkpoint returns [`Error::NotFound`]. This does not
+    /// authenticate the checkpoint; verify the signature against trusted keys.
+    pub async fn signer_checkpoint(&self, signer_base_url: &str) -> Result<SignerCheckpoint> {
+        let url = format!("{}/v1/checkpoint", signer_base_url.trim_end_matches('/'));
+        self.send_json(self.client.get(url), true).await
     }
 
     /// RFC 9162 inclusion proof for the receipt leaf at `tree_size`.

@@ -6,12 +6,16 @@ use axum::{
     Json, Router,
 };
 use ed25519_dalek::SigningKey;
-use governor::{clock::DefaultClock, state::keyed::DashMapStateStore, Quota, RateLimiter};
+use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Mutex;
-use witness_core::{CheckpointSignRequest, CheckpointState, SignRequest, SignResponse};
+use witness_core::{
+    CheckpointSignRequest, CheckpointState, SignRequest, SignResponse, SignerCheckpoint,
+    WitnessSignature,
+};
 
 use crate::checkpoint::CheckpointStore;
 use crate::clock::Clock;
@@ -22,7 +26,8 @@ pub struct WitnessServer {
     config: Arc<WitnessNodeConfig>,
     clock: Arc<Clock>,
     checkpoint: Arc<Mutex<CheckpointStore>>,
-    sign_rate_limiter: Arc<RateLimiter<IpAddr, DashMapStateStore<IpAddr>, DefaultClock>>,
+    sign_rate_limiter: Arc<DefaultKeyedRateLimiter<IpAddr>>,
+    checkpoint_read_rate_limiter: Arc<DefaultKeyedRateLimiter<IpAddr>>,
 }
 
 impl WitnessServer {
@@ -34,38 +39,58 @@ impl WitnessServer {
     fn with_clock(config: WitnessNodeConfig, clock: Clock) -> anyhow::Result<Self> {
         let checkpoint =
             CheckpointStore::load(config.checkpoint_state_path.clone(), &config.network_id)?;
+        let quota = Quota::per_minute(NonZeroU32::new(60).unwrap());
         Ok(Self {
             config: Arc::new(config),
             clock: Arc::new(clock),
             checkpoint: Arc::new(Mutex::new(checkpoint)),
-            sign_rate_limiter: Arc::new(RateLimiter::dashmap(Quota::per_minute(
-                NonZeroU32::new(60).unwrap(),
-            ))),
+            sign_rate_limiter: Arc::new(RateLimiter::dashmap(quota)),
+            checkpoint_read_rate_limiter: Arc::new(RateLimiter::dashmap(quota)),
         })
+    }
+
+    fn router(self) -> Router {
+        Router::new()
+            .route("/health", get(health_handler))
+            .route("/v1/sign", post(sign_handler))
+            .route(
+                "/v1/checkpoint",
+                get(latest_checkpoint_handler).post(checkpoint_handler),
+            )
+            .route("/v1/checkpoint/state", get(checkpoint_state_handler))
+            .route("/v1/info", get(info_handler))
+            .with_state(self)
     }
 
     pub async fn run(self, host: &str, port: u16) -> anyhow::Result<()> {
         tracing::info!("Starting witness node: {}", self.config.id);
         tracing::info!("Public key: {}", self.config.public_key());
 
-        let app = Router::new()
-            .route("/health", get(health_handler))
-            .route("/v1/sign", post(sign_handler))
-            .route("/v1/checkpoint", post(checkpoint_handler))
-            .route("/v1/checkpoint/state", get(checkpoint_state_handler))
-            .route("/v1/info", get(info_handler))
-            .with_state(self);
+        let limiter = self.checkpoint_read_rate_limiter.clone();
+        let app = self.router();
 
         let addr = format!("{}:{}", host, port);
         let listener = tokio::net::TcpListener::bind(&addr).await?;
 
         tracing::info!("Witness node listening on {}", addr);
 
-        axum::serve(
+        let server = axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await?;
+        );
+        let limit_cleanup = async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                limiter.retain_recent();
+                limiter.shrink_to_fit();
+            }
+        };
+        tokio::select! {
+            result = server => result?,
+            () = limit_cleanup => {}
+        }
         Ok(())
     }
 
@@ -131,8 +156,8 @@ impl WitnessServer {
         request: CheckpointSignRequest,
     ) -> Result<SignResponse, AppError> {
         let head = request.tree_head;
-        let mut signed_at = self.signing_time(&head.network_id, head.key_epoch, head.timestamp)?;
-        let stored = store.state().ok_or(AppError::InternalError)?;
+        let signed_at = self.signing_time(&head.network_id, head.key_epoch, head.timestamp)?;
+        let stored = &store.snapshot().ok_or(AppError::InternalError)?.state;
         if request.from_tree_size != stored.tree_size {
             return Err(AppError::CheckpointConflict(stored.clone()));
         }
@@ -156,25 +181,33 @@ impl WitnessServer {
             return Err(AppError::InvalidConsistencyProof);
         }
         let key = self.signing_key()?;
-        if advances {
-            store
-                .commit(CheckpointState {
-                    network_id: head.network_id.clone(),
-                    tree_size: head.tree_size,
-                    root_hash: head.root_hash,
-                })
-                .map_err(|e| {
-                    tracing::error!("Failed to persist checkpoint state: {e:#}");
-                    AppError::InternalError
-                })?;
-            // A slow disk operation may outlast the skew bound or a clock
-            // step may occur during it. Recheck before actually signing.
-            signed_at = self.signing_time(&head.network_id, head.key_epoch, head.timestamp)?;
-        }
-        Ok(SignResponse {
-            witness_id: self.config.id.clone(),
+        let checkpoint = SignerCheckpoint {
+            signature: WitnessSignature {
+                witness_id: self.config.id.clone(),
+                signed_at,
+                signature: witness_core::sign_checkpoint(&head, signed_at, &key),
+            },
+            tree_head: head,
+        };
+        store.commit(&checkpoint).map_err(|e| {
+            tracing::error!("Failed to persist checkpoint state: {e:#}");
+            AppError::InternalError
+        })?;
+        // A slow write or clock step may make the response untimely. The
+        // durable checkpoint was legitimately signed using the healthy earlier
+        // sample, so it remains available as evidence even if POST returns 503.
+        let head = &checkpoint.tree_head;
+        self.signing_time(&head.network_id, head.key_epoch, head.timestamp)
+            .map_err(|_| AppError::CheckpointClockChanged)?;
+        let WitnessSignature {
+            witness_id,
             signed_at,
-            signature: witness_core::sign_checkpoint(&head, signed_at, &key),
+            signature,
+        } = checkpoint.signature;
+        Ok(SignResponse {
+            witness_id,
+            signed_at,
+            signature,
         })
     }
 }
@@ -238,8 +271,8 @@ async fn checkpoint_handler(
 ) -> Result<Json<SignResponse>, AppError> {
     server.authorize_signing(&headers, addr.ip())?;
     let mut store = server.checkpoint.clone().lock_owned().await;
-    // The blocking job owns the lock through the write, in-memory state
-    // update, and signing, even if the caller disconnects mid-request.
+    // The blocking job owns the lock through validation, signing, and the
+    // durable update, even if the caller disconnects mid-request.
     tokio::task::spawn_blocking(move || server.sign_checkpoint(&mut store, request))
         .await
         .map_err(|e| {
@@ -249,13 +282,32 @@ async fn checkpoint_handler(
         .map(Json)
 }
 
+async fn latest_checkpoint_handler(
+    State(server): State<WitnessServer>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Result<Json<SignerCheckpoint>, AppError> {
+    server
+        .checkpoint_read_rate_limiter
+        .check_key(&addr.ip())
+        .map_err(|_| AppError::RateLimited)?;
+    let store = server.checkpoint.lock().await;
+    let snapshot = store.snapshot().ok_or(AppError::InternalError)?;
+    Ok(Json(
+        snapshot
+            .last_signed
+            .clone()
+            .ok_or(AppError::NoCheckpointSigned)?,
+    ))
+}
+
 async fn checkpoint_state_handler(
     State(server): State<WitnessServer>,
     headers: HeaderMap,
 ) -> Result<Json<CheckpointState>, AppError> {
     server.authenticate(&headers)?;
     let store = server.checkpoint.lock().await;
-    Ok(Json(store.state().cloned().ok_or(AppError::InternalError)?))
+    let snapshot = store.snapshot().ok_or(AppError::InternalError)?;
+    Ok(Json(snapshot.state.clone()))
 }
 
 #[derive(Debug)]
@@ -265,6 +317,8 @@ enum AppError {
     InvalidNetwork,
     InvalidEpoch,
     UnhealthyClock,
+    CheckpointClockChanged,
+    NoCheckpointSigned,
     CheckpointConflict(CheckpointState),
     CheckpointRollback,
     CheckpointFork,
@@ -281,6 +335,11 @@ impl IntoResponse for AppError {
             AppError::InvalidNetwork => (StatusCode::BAD_REQUEST, "Invalid network ID"),
             AppError::InvalidEpoch => (StatusCode::BAD_REQUEST, "Invalid key epoch"),
             AppError::UnhealthyClock => (StatusCode::SERVICE_UNAVAILABLE, "Clock is unhealthy"),
+            AppError::CheckpointClockChanged => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Clock or timestamp check failed after saving checkpoint",
+            ),
+            AppError::NoCheckpointSigned => (StatusCode::NOT_FOUND, "No checkpoint signed yet"),
             AppError::CheckpointConflict(state) => {
                 return (StatusCode::CONFLICT, Json(state)).into_response();
             }

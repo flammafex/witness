@@ -246,8 +246,8 @@ fn verify_proof_checks_included_evidence_offline() {
         "bundle.json",
         &json!({"signed_attestation": fixture["signed"], "log_inclusion": inclusion}),
     );
-    let command = |format| {
-        witness(
+    let command = |format, age: Option<&str>| {
+        let mut command = witness(
             "not-a-url",
             &[
                 "verify-proof",
@@ -261,15 +261,26 @@ fn verify_proof_checks_included_evidence_offline() {
                 "--output",
                 format,
             ],
-        )
-        .output()
-        .unwrap()
+        );
+        if let Some(age) = age {
+            command.args(["--max-checkpoint-age", age]);
+        }
+        command.output().unwrap()
     };
-    let verified = json_output(&command("json"), true);
+    let verified = json_output(&command("json", Some("18446744073709551615")), true);
     assert_eq!(verified["log_inclusion_verified"], true);
     assert_eq!(verified["key_history"], "verified");
-    let text = String::from_utf8(command("text").stdout).unwrap();
+    assert!(verified["checkpoint_age_secs"].as_u64().unwrap() > 3600);
+    let text = String::from_utf8(command("text", None).stdout).unwrap();
     assert!(text.contains("Log inclusion: verified at tree size 1"));
+    assert!(text.contains("Checkpoint age: "));
+
+    let stale = json_output(&command("json", Some("3600")), false);
+    assert!(stale["error"]
+        .as_str()
+        .unwrap()
+        .contains("Stale checkpoint"));
+    assert!(stale["checkpoint_age_secs"].as_u64().unwrap() > 3600);
 
     let mut invalid = inclusion;
     invalid["leaf_index"] = json!(1);
@@ -277,7 +288,7 @@ fn verify_proof_checks_included_evidence_offline() {
         "bundle.json",
         &json!({"signed_attestation": fixture["signed"], "log_inclusion": invalid}),
     );
-    let json = json_output(&command("json"), false);
+    let json = json_output(&command("json", None), false);
     assert!(json["error"]
         .as_str()
         .unwrap()
@@ -399,6 +410,47 @@ async fn log_checkpoints_check_key_history_at_same_epoch() {
                     String::from_utf8_lossy(&output.stderr).contains("retired due to compromise")
                 );
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn log_sth_enforces_optional_checkpoint_age() {
+    let dir = TestDir::new();
+    let f = fixture();
+    let pin = dir.json("pin.json", &f["network"]);
+    let history = dir.json("history.json", &f["routine"]);
+    let sth = f["sth"].clone();
+    let gateway =
+        serve(Router::new().route("/v1/log/sth", get(move || async move { Json(sth) }))).await;
+    for (max, valid) in [("3600", false), ("18446744073709551615", true)] {
+        let mut command = witness(
+            &gateway,
+            &[
+                "log",
+                "sth",
+                "--verify",
+                "--network-config",
+                &pin,
+                "--key-history",
+                &history,
+                "--max-checkpoint-age",
+                max,
+                "--output",
+                "json",
+            ],
+        );
+        let output = tokio::task::spawn_blocking(move || command.output().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(output.status.success(), valid, "{output:?}");
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(result["checkpoint_age_secs"].as_u64().unwrap() > 3600);
+        if !valid {
+            assert!(result["error"]
+                .as_str()
+                .unwrap()
+                .contains("Stale checkpoint"));
         }
     }
 }
@@ -557,10 +609,13 @@ async fn verify_proof_requires_a_log_proof_against_the_fetched_head() {
     );
     let hash = fixture["signed"]["attestation"]["hash"].as_str().unwrap();
 
+    let mut wrong_root = fixture["sth"].clone();
+    wrong_root["tree_head"]["root_hash"] = json!("00".repeat(32));
     for (proof_head, expected_error) in [
         (Some(fixture["sth"].clone()), None),
+        (Some(fixture["other_sth"].clone()), None), // same-tree refresh
         (
-            Some(fixture["other_sth"].clone()),
+            Some(wrong_root),
             Some("does not match the latest tree head"),
         ),
         (None, Some("attestation may not yet be logged")),

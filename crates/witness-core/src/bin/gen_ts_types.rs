@@ -19,12 +19,13 @@ use std::path::PathBuf;
 
 use witness_core::{
     Attestation, AttestationBatch, AttestationEvent, AttestationJobResponse, AttestationJobStatus,
-    CheckpointSignRequest, CheckpointState, CreateAttestationRequest, KeyHistory, KeySet,
-    KeyTransition, KeyTransitionBody, LogCheckpointRef, LogConsistencyProof, LogInclusionProof,
-    MerkleProof, NetworkConfig, NetworkConfigPublic, NetworkVerificationConfig, ProofBundle,
-    ProofBundleVerification, ReceiptVerification, Retirement, SignRequest, SignResponse,
-    SignatureScheme, SignedAttestation, SignedTreeHead, TimePolicy, TransitionReason, TreeHead,
-    VerificationWitnessInfo, VerifyRequest, VerifyResponse, WitnessInfo, WitnessSignature,
+    CheckpointSignRequest, CheckpointState, ConsistencyProof, CreateAttestationRequest, KeyHistory,
+    KeySet, KeyTransition, KeyTransitionBody, LogCheckpointRef, LogConsistencyProof,
+    LogInclusionProof, MerkleProof, NetworkConfig, NetworkConfigPublic, NetworkVerificationConfig,
+    ProofBundle, ProofBundleVerification, ReceiptVerification, Retirement, SignRequest,
+    SignResponse, SignatureScheme, SignedAttestation, SignedTreeHead, SignerCheckpoint, TimePolicy,
+    TransitionReason, TreeHead, VerificationWitnessInfo, VerifyRequest, VerifyResponse,
+    WitnessInfo, WitnessSignature,
 };
 
 /// Register a wire type as a named definition in the combined schema.
@@ -116,6 +117,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Merkle / log.
     add::<MerkleProof>(&mut root, "MerkleProof");
     add::<SignedTreeHead>(&mut root, "SignedTreeHead");
+    add::<SignerCheckpoint>(&mut root, "SignerCheckpoint");
+    add::<ConsistencyProof>(&mut root, "ConsistencyProof");
     add::<TreeHead>(&mut root, "TreeHead");
     add::<LogConsistencyProof>(&mut root, "LogConsistencyProof");
     add::<LogInclusionProof>(&mut root, "LogInclusionProof");

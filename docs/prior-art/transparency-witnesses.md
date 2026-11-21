@@ -70,24 +70,26 @@ with 2 of 3 one dishonest signer is enough for a split view.
 | Checkpoint format | `signed-note` text | Own JSON `TreeHead` |
 | Signature | Ed25519 or ML-DSA-44, timestamped | Ed25519 with `signed_at` |
 | Chosen by | The client's policy | The operator's `network.json` |
-| Public read of latest state | Monitoring endpoint | Bearer-authenticated `/v1/checkpoint/state` |
+| Public read of latest state | Monitoring endpoint | Public `GET /v1/checkpoint` (signed `SignerCheckpoint`) |
 
 The state machines match almost exactly. The differences are the format, and
 who chooses the witnesses.
 
 ## What Witness could borrow
 
-1. **Make each signer's latest checkpoint publicly readable** and have the
-   auditor compare signers. Honest signers on two sides of a split would show
-   different roots. This is small and uses code Witness already has.
+1. ✅ **Done in v0.10:** each signer's latest checkpoint is publicly readable
+   and `witness-auditor --signer` compares signers against the gateway's
+   history. Honest signers on two sides of a split show inconsistent roots,
+   so the split is detected after the fact.
 2. **Speak C2SP**: emit checkpoints as `tlog-checkpoint` signed notes, send
    them to external `tlog-witness` witnesses, and let clients require a k-of-n
    witness policy (Sigsum-style) in addition to the signer threshold.
    Independent witnesses would then check the log without the operator choosing
    them. The Witness Network production list is not yet available, so early
    use means named witnesses or the staging list.
-3. **Freshness**: re-sign periodically, and have clients reject checkpoints
-   older than a policy age, as cosignature timestamps allow.
+3. ✅ **Done in v0.10:** the gateway re-signs periodically
+   (`WITNESS_CHECKPOINT_REFRESH_SECS`), and the auditor and
+   `--max-checkpoint-age` reject stale checkpoints.
 4. **ML-DSA** alongside Ed25519 for checkpoint signatures.
 
 ## When to use these instead

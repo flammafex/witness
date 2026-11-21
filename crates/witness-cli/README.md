@@ -24,8 +24,11 @@ witness verify-proof --hash "$SHA256" --network-config pinned-network.json --req
 A bundle's inclusion proof, if present, is verified locally and commits to the
 entire receipt record, not just the hash. `--require-log-inclusion` requires such
 evidence; if absent, the CLI fetches a proof at the gateway's latest checkpoint.
-Inclusion does not establish the checkpoint's freshness or consistency with a
-prior head.
+Inclusion does not by itself establish freshness or consistency with a prior
+head. Use `--max-checkpoint-age SECS` to require inclusion under a verified
+STH no older than that limit. The CLI fetches inclusion evidence if missing.
+This age policy cannot be satisfied by a proof anchored solely by a key
+transition, which authenticates the root but not the embedded STH's timestamp.
 
 Unless you supply `--key-history FILE`, verification fetches and authenticates
 `/v1/key-history` even when every epoch matches the pin. If the gateway is
@@ -43,17 +46,21 @@ clock, assuming at least one was honest, or the transition's effective time for
 a compromise-anchored receipt. JSON reports Unix seconds under `signed_at_latest`
 and `existed_no_later_than`, plus `key_epoch` and `anchored_by_key_transition`.
 `verify-proof` additionally reports `log_inclusion_verified`, `log_tree_size`
-and `log_leaf_index` on success.
+and `log_leaf_index` on success. Text output shows the checkpoint age if an
+authenticated STH was used for inclusion; JSON reports `checkpoint_age_secs`
+(or `null` if there was no authenticated STH).
 
 ```sh
-witness log sth --verify --network-config pinned-network.json
+witness log sth --verify --network-config pinned-network.json --max-checkpoint-age 3600
 witness log consistency --first 10 --second 20 --verify --network-config pinned-network.json
 witness keys verify --network-config pinned-network.json --key-history history.json
 witness keys digest --network-config pinned-network.json
 ```
 
 For both `log` commands, `--verify` requires `--network-config` or an explicit
-`--trust-gateway`. `keys verify` prints the epochs and current epoch of the
+`--trust-gateway`. `log sth` prints the checkpoint age (`checkpoint_age_secs`
+in JSON); with `--verify`, `--max-checkpoint-age SECS` optionally rejects an
+older checkpoint. `keys verify` prints the epochs and current epoch of the
 authenticated history; omit `--key-history` to fetch it from the gateway.
 `keys digest` prints the key-set digest for drafting transitions.
 `attest` and `status` display what the gateway reports; they do not verify

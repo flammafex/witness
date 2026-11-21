@@ -1,4 +1,9 @@
-use axum::{extract::State, routing::get, Json, Router};
+use axum::{
+    extract::{Query, State},
+    http::StatusCode,
+    routing::get,
+    Json, Router,
+};
 use ed25519_dalek::SigningKey;
 use rand::rngs::OsRng;
 use std::sync::Arc;
@@ -8,12 +13,12 @@ use witness_core::log::LogConsistencyProof;
 use witness_core::{
     key_set_digest,
     merkle::{consistency_path, merkle_tree_hash},
-    sign_checkpoint, sign_key_transition, KeyHistory, KeySet, KeyTransition, KeyTransitionBody,
-    NetworkConfig, NetworkVerificationConfig, SignatureScheme, SignedTreeHead, TransitionReason,
-    TreeHead, WitnessInfo, WitnessSignature,
+    sign_checkpoint, sign_key_transition, ConsistencyProof, KeyHistory, KeySet, KeyTransition,
+    KeyTransitionBody, NetworkConfig, NetworkVerificationConfig, SignatureScheme, SignedTreeHead,
+    SignerCheckpoint, TransitionReason, TreeHead, WitnessInfo, WitnessSignature,
 };
 
-use witness_auditor::audit::{Auditor, TickResult};
+use witness_auditor::audit::{Auditor, SignerEndpoint, TickResult};
 use witness_auditor::storage::Storage;
 
 fn test_network() -> (NetworkConfig, SigningKey) {
@@ -80,6 +85,10 @@ async fn start_server_with_history(state: ServerState, history: KeyHistory) -> S
         .route("/v1/log/consistency", get(consistency_handler))
         .with_state(state);
 
+    serve(router).await
+}
+
+async fn serve(router: Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -121,6 +130,11 @@ async fn in_mem_storage() -> Storage {
     storage
 }
 
+fn chain_auditor(url: &str, storage: Storage, pin: NetworkVerificationConfig) -> Auditor {
+    // The existing chain tests use fixed, historical timestamps.
+    Auditor::new(url, storage, pin).with_max_checkpoint_age(0)
+}
+
 #[tokio::test]
 async fn test_first_sth_accepted() {
     let (network, key) = test_network();
@@ -135,7 +149,7 @@ async fn test_first_sth_accepted() {
     };
     let url = start_server(state).await;
     let storage = in_mem_storage().await;
-    let auditor = Auditor::new(&url, storage, pinned_config(&network));
+    let auditor = chain_auditor(&url, storage, pinned_config(&network));
 
     let result = auditor.tick().await.unwrap();
     assert!(matches!(result, TickResult::NewSth(_)), "expected NewSth");
@@ -154,7 +168,7 @@ async fn malicious_network_endpoint_cannot_change_pinned_verdict() {
         consistency_proof: Arc::new(Mutex::new(None)),
     };
     let url = start_server_with_history(state, KeyHistory::single(pinned_config(&network))).await;
-    let auditor = Auditor::new(&url, in_mem_storage().await, pinned_config(&network));
+    let auditor = chain_auditor(&url, in_mem_storage().await, pinned_config(&network));
 
     assert!(matches!(
         auditor.tick().await.unwrap(),
@@ -176,7 +190,7 @@ async fn test_no_change() {
     };
     let url = start_server(state).await;
     let storage = in_mem_storage().await;
-    let auditor = Auditor::new(&url, storage.clone(), pinned_config(&network));
+    let auditor = chain_auditor(&url, storage.clone(), pinned_config(&network));
 
     auditor.tick().await.unwrap();
 
@@ -198,12 +212,12 @@ async fn no_change_with_wrong_pin_fails_signature_verification() {
     };
     let url = start_server(state).await;
     let storage = in_mem_storage().await;
-    Auditor::new(&url, storage.clone(), pinned_config(&network))
+    chain_auditor(&url, storage.clone(), pinned_config(&network))
         .tick()
         .await
         .unwrap();
 
-    let result = Auditor::new(&url, storage.clone(), pinned_config(&wrong_network))
+    let result = chain_auditor(&url, storage.clone(), pinned_config(&wrong_network))
         .tick()
         .await
         .unwrap();
@@ -235,7 +249,7 @@ async fn test_new_sth_verified() {
     };
     let url = start_server(state.clone()).await;
     let storage = in_mem_storage().await;
-    let auditor = Auditor::new(&url, storage, pinned_config(&network));
+    let auditor = chain_auditor(&url, storage, pinned_config(&network));
 
     auditor.tick().await.unwrap();
 
@@ -295,7 +309,7 @@ async fn rotation_authenticates_both_checkpoint_epochs_and_flags_bad_signature()
     };
     let url = start_server_with_history(state.clone(), history).await;
     let storage = in_mem_storage().await;
-    let auditor = Auditor::new(&url, storage.clone(), genesis);
+    let auditor = chain_auditor(&url, storage.clone(), genesis);
     assert!(matches!(
         auditor.tick().await.unwrap(),
         TickResult::NewSth(_)
@@ -338,7 +352,7 @@ async fn test_tree_size_regression() {
     };
     let url = start_server(state.clone()).await;
     let storage = in_mem_storage().await;
-    let auditor = Auditor::new(&url, storage.clone(), pinned_config(&network));
+    let auditor = chain_auditor(&url, storage.clone(), pinned_config(&network));
 
     auditor.tick().await.unwrap();
 
@@ -366,7 +380,7 @@ async fn test_root_mismatch() {
     };
     let url = start_server(state.clone()).await;
     let storage = in_mem_storage().await;
-    let auditor = Auditor::new(&url, storage.clone(), pinned_config(&network));
+    let auditor = chain_auditor(&url, storage.clone(), pinned_config(&network));
 
     auditor.tick().await.unwrap();
 
@@ -401,7 +415,7 @@ async fn test_signature_failure() {
     };
     let url = start_server(state).await;
     let storage = in_mem_storage().await;
-    let auditor = Auditor::new(&url, storage.clone(), pinned_config(&network));
+    let auditor = chain_auditor(&url, storage.clone(), pinned_config(&network));
 
     let result = auditor.tick().await.unwrap();
     assert!(matches!(result, TickResult::Failed), "expected Failed");
@@ -434,7 +448,7 @@ async fn test_consistency_failure() {
     };
     let url = start_server(state.clone()).await;
     let storage = in_mem_storage().await;
-    let auditor = Auditor::new(&url, storage.clone(), pinned_config(&network));
+    let auditor = chain_auditor(&url, storage.clone(), pinned_config(&network));
 
     auditor.tick().await.unwrap();
 
@@ -478,7 +492,7 @@ async fn unrelated_valid_consistency_proof_heads_are_rejected() {
     };
     let url = start_server(state.clone()).await;
     let storage = in_mem_storage().await;
-    let auditor = Auditor::new(&url, storage.clone(), pinned_config(&network));
+    let auditor = chain_auditor(&url, storage.clone(), pinned_config(&network));
 
     auditor.tick().await.unwrap();
     *state.latest_sth.lock().await = new_sth;
@@ -489,4 +503,347 @@ async fn unrelated_valid_consistency_proof_heads_are_rejected() {
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0].failure_type, "consistency");
     assert!(failures[0].detail.contains("do not match observed chain"));
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn sign_for(id: &str, key: &SigningKey, tree_head: TreeHead) -> SignerCheckpoint {
+    let signed_at = tree_head.timestamp;
+    let signature = sign_checkpoint(&tree_head, signed_at, key);
+    SignerCheckpoint {
+        tree_head,
+        signature: WitnessSignature {
+            witness_id: id.into(),
+            signed_at,
+            signature,
+        },
+    }
+}
+
+async fn start_signer(checkpoint: SignerCheckpoint) -> SignerEndpoint {
+    let id = checkpoint.signature.witness_id.clone();
+    let url = serve(Router::new().route(
+        "/v1/checkpoint",
+        get(move || async move { Json(checkpoint) }),
+    ))
+    .await;
+    format!("{id}={url}/").parse().unwrap()
+}
+
+async fn start_checkpoint_gateway(
+    network: &NetworkConfig,
+    sth: SignedTreeHead,
+    proof: Option<ConsistencyProof>,
+) -> String {
+    let history = KeyHistory::single(pinned_config(network));
+    serve(
+        Router::new()
+            .route("/v1/key-history", get(move || async move { Json(history) }))
+            .route("/v1/log/sth", get(move || async move { Json(sth) }))
+            .route(
+                "/v1/log/consistency-proof",
+                get(move |Query(query): Query<ConsistencyQuery>| async move {
+                    let proof = proof.ok_or(StatusCode::NOT_FOUND)?;
+                    assert_eq!((query._first, query._second), (proof.first, proof.second));
+                    Ok::<_, StatusCode>(Json(proof))
+                }),
+            ),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn verifies_current_old_and_ahead_signers() {
+    let (network, key) = test_network();
+    let leaves = [[1; 32], [2; 32]];
+    let timestamp = now();
+    let proof = ConsistencyProof {
+        first: 1,
+        second: 2,
+        hashes: consistency_path(1, &leaves).unwrap(),
+    };
+    for (gateway_size, signer_size) in [(2, 2), (2, 1), (1, 2)] {
+        let sth = sign_sth(
+            &network,
+            &key,
+            make_head(&network, &leaves[..gateway_size], timestamp),
+        );
+        let checkpoint = sign_for(
+            "w1",
+            &key,
+            make_head(&network, &leaves[..signer_size], timestamp - 10),
+        );
+        let signer = start_signer(checkpoint).await;
+        let url = start_checkpoint_gateway(&network, sth, Some(proof.clone())).await;
+        let storage = in_mem_storage().await;
+        let auditor =
+            Auditor::new(&url, storage.clone(), pinned_config(&network)).with_signers(vec![signer]);
+        assert!(matches!(
+            auditor.tick().await.unwrap(),
+            TickResult::NewSth(_)
+        ));
+        assert!(storage.recent_failures(10).await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn conflicting_signer_heads_record_signed_evidence() {
+    let (network, key) = test_network();
+    let leaves = [[1; 32], [2; 32]];
+    let timestamp = now();
+    let sth = sign_sth(&network, &key, make_head(&network, &leaves, timestamp));
+    let proofs = [
+        (2, None),
+        (
+            1,
+            Some(ConsistencyProof {
+                first: 1,
+                second: 2,
+                hashes: consistency_path(1, &leaves).unwrap(),
+            }),
+        ),
+    ];
+    for (size, proof) in proofs {
+        let checkpoint = sign_for(
+            "w1",
+            &key,
+            make_head(&network, &[[9; 32]; 2][..size], timestamp),
+        );
+        let signer = start_signer(checkpoint.clone()).await;
+        let url = start_checkpoint_gateway(&network, sth.clone(), proof.clone()).await;
+        let storage = in_mem_storage().await;
+        let auditor =
+            Auditor::new(&url, storage.clone(), pinned_config(&network)).with_signers(vec![signer]);
+        assert!(matches!(auditor.tick().await.unwrap(), TickResult::Failed));
+        let failures = storage.recent_failures(10).await.unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].failure_type, "split_view");
+        let detail: serde_json::Value = serde_json::from_str(&failures[0].detail).unwrap();
+        assert_eq!(detail["evidence"]["gateway_sth"], serde_json::json!(sth));
+        assert_eq!(
+            detail["evidence"]["signer_checkpoint"],
+            serde_json::json!(checkpoint)
+        );
+        assert_eq!(detail["evidence"]["proof"], serde_json::json!(proof));
+    }
+}
+
+#[tokio::test]
+async fn checks_for_conflicting_roots_directly_between_signers() {
+    let (mut network, key) = test_network();
+    let other_key = SigningKey::generate(&mut OsRng);
+    let mut other = network.witnesses[0].clone();
+    other.id = "w2".into();
+    other.pubkey = hex::encode(other_key.verifying_key().as_bytes());
+    network.witnesses.push(other);
+    network.threshold = 2;
+
+    let timestamp = now();
+    let leaves = [[1; 32], [2; 32]];
+    let head = make_head(&network, &leaves[..1], timestamp);
+    let mut sth = sign_sth(&network, &key, head.clone());
+    sth.signatures
+        .push(sign_for("w2", &other_key, head).signature);
+    let first = sign_for("w1", &key, make_head(&network, &leaves, timestamp));
+    let second = sign_for(
+        "w2",
+        &other_key,
+        make_head(&network, &[[1; 32], [9; 32]], timestamp),
+    );
+    let signers = vec![
+        start_signer(first.clone()).await,
+        start_signer(second.clone()).await,
+    ];
+    let url = start_checkpoint_gateway(&network, sth, None).await;
+    let storage = in_mem_storage().await;
+    let auditor =
+        Auditor::new(&url, storage.clone(), pinned_config(&network)).with_signers(signers);
+    assert!(matches!(auditor.tick().await.unwrap(), TickResult::Failed));
+    let failures = storage.recent_failures(10).await.unwrap();
+    assert_eq!(
+        failures
+            .iter()
+            .filter(|failure| failure.failure_type == "unverifiable_signer_checkpoint")
+            .count(),
+        2
+    );
+    let pair = failures
+        .iter()
+        .find(|failure| failure.failure_type == "split_view")
+        .unwrap();
+    let detail: serde_json::Value = serde_json::from_str(&pair.detail).unwrap();
+    assert_eq!(
+        detail["evidence"]["signer_checkpoint"],
+        serde_json::json!(second)
+    );
+    assert_eq!(
+        detail["evidence"]["other_signer_checkpoint"],
+        serde_json::json!(first)
+    );
+}
+
+#[tokio::test]
+async fn rejects_bad_signatures_wrong_ids_and_unknown_epochs() {
+    let (network, key) = test_network();
+    let head = make_head(&network, &[[1; 32]], now());
+    let sth = sign_sth(&network, &key, head.clone());
+    let mut wrong_epoch = head.clone();
+    wrong_epoch.key_epoch += 1;
+
+    for (checkpoint, id, reason) in [
+        (
+            sign_for("w1", &SigningKey::generate(&mut OsRng), head.clone()),
+            "w1",
+            "signature",
+        ),
+        (
+            sign_for("w1", &key, head.clone()),
+            "w2",
+            "expected witness id",
+        ),
+        (sign_for("w1", &key, wrong_epoch), "w1", "unknown key epoch"),
+    ] {
+        let signer_url = serve(Router::new().route(
+            "/v1/checkpoint",
+            get(move || async move { Json(checkpoint) }),
+        ))
+        .await;
+        let url = start_checkpoint_gateway(&network, sth.clone(), None).await;
+        let storage = in_mem_storage().await;
+        let auditor = Auditor::new(&url, storage.clone(), pinned_config(&network))
+            .with_signers(vec![format!("{id}={signer_url}").parse().unwrap()]);
+        assert!(matches!(auditor.tick().await.unwrap(), TickResult::Failed));
+        let failures = storage.recent_failures(10).await.unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].failure_type, "split_view");
+        assert!(
+            failures[0].detail.to_lowercase().contains(reason),
+            "{failures:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unreachable_missing_and_stale_signers_warn_but_do_not_fail() {
+    let (network, key) = test_network();
+    let timestamp = now();
+    let leaves = [[1; 32]];
+    let sth = sign_sth(&network, &key, make_head(&network, &leaves, timestamp));
+    let stale = sign_for("w1", &key, make_head(&network, &leaves, timestamp - 3601));
+    let stale_url =
+        serve(Router::new().route("/v1/checkpoint", get(move || async move { Json(stale) }))).await;
+    let missing_url = serve(Router::new()).await;
+    let unavailable = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let unreachable_url = format!("http://{}", unavailable.local_addr().unwrap());
+    drop(unavailable);
+    let url = start_checkpoint_gateway(&network, sth, None).await;
+
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_witness-auditor"));
+    command.env_remove("RUST_LOG");
+    command.args([
+        "--gateway",
+        &url,
+        "--database",
+        ":memory:",
+        "check",
+        "--network-config",
+        "/dev/stdin",
+    ]);
+    for signer_url in [stale_url, missing_url, unreachable_url] {
+        command.args(["--signer", &format!("w1={signer_url}")]);
+    }
+    let pin = serde_json::to_vec(&pinned_config(&network)).unwrap();
+    let output = tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&pin).unwrap();
+        child.wait_with_output().unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    for warning in [
+        "Signer checkpoint is stale",
+        "Signer has no published checkpoint",
+        "Could not fetch signer checkpoint",
+    ] {
+        assert!(text.contains(warning), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn unavailable_required_proof_is_a_recorded_warning() {
+    let (network, key) = test_network();
+    let timestamp = now();
+    let leaves = [[1; 32], [2; 32]];
+    let sth = sign_sth(&network, &key, make_head(&network, &leaves[..1], timestamp));
+    let checkpoint = sign_for("w1", &key, make_head(&network, &leaves, timestamp));
+    let signer = start_signer(checkpoint.clone()).await;
+    let url = start_checkpoint_gateway(&network, sth.clone(), None).await;
+    let storage = in_mem_storage().await;
+    let auditor =
+        Auditor::new(&url, storage.clone(), pinned_config(&network)).with_signers(vec![signer]);
+    assert!(matches!(
+        auditor.tick().await.unwrap(),
+        TickResult::NewSth(_)
+    ));
+    let failures = storage.recent_failures(10).await.unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].failure_type, "unverifiable_signer_checkpoint");
+    let detail: serde_json::Value = serde_json::from_str(&failures[0].detail).unwrap();
+    assert_eq!(detail["evidence"]["gateway_sth"], serde_json::json!(sth));
+    assert_eq!(
+        detail["evidence"]["signer_checkpoint"],
+        serde_json::json!(checkpoint)
+    );
+}
+
+#[tokio::test]
+async fn stale_gateway_head_fails_by_default_and_fresh_refresh_succeeds() {
+    let (network, key) = test_network();
+    let timestamp = now();
+    let leaves = [[1; 32]];
+    let stale = sign_sth(
+        &network,
+        &key,
+        make_head(&network, &leaves, timestamp - 3601),
+    );
+    let fresh = sign_sth(&network, &key, make_head(&network, &leaves, timestamp));
+    let state = ServerState {
+        network: network.clone(),
+        latest_sth: Arc::new(Mutex::new(stale)),
+        consistency_proof: Arc::new(Mutex::new(None)),
+    };
+    let url = start_server(state.clone()).await;
+    let storage = in_mem_storage().await;
+    let auditor = Auditor::new(&url, storage.clone(), pinned_config(&network));
+    assert!(matches!(auditor.tick().await.unwrap(), TickResult::Failed));
+    assert_eq!(
+        storage.recent_failures(1).await.unwrap()[0].failure_type,
+        "stale_checkpoint"
+    );
+
+    let auditing_without_freshness = chain_auditor(&url, storage.clone(), pinned_config(&network));
+    assert!(matches!(
+        auditing_without_freshness.tick().await.unwrap(),
+        TickResult::NewSth(_)
+    ));
+    *state.latest_sth.lock().await = fresh.clone();
+    assert!(matches!(
+        auditor.tick().await.unwrap(),
+        TickResult::NewSth(_)
+    ));
+    assert_eq!(storage.latest_sth(&url).await.unwrap(), Some(fresh));
 }

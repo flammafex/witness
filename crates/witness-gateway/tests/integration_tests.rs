@@ -7,14 +7,16 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 use witness_core::{
-    encode_public_key, generate_keypair,
+    checkpoint_extends, encode_public_key, generate_keypair,
     merkle::{merkle_tree_hash, verify_consistency},
-    receipt_leaf, sign_checkpoint, sign_receipt, AttestationJobResponse, CheckpointSignRequest,
-    CheckpointState, KeyHistory, LogInclusionProof, NetworkConfig, NetworkConfigPublic,
-    ProofBundle, SignRequest, SignResponse, SignatureScheme, SignedAttestation, VerifyResponse,
-    WitnessInfo,
+    receipt_leaf, sign_checkpoint, sign_receipt, verify_signed_tree_head, AttestationBatch,
+    AttestationJobResponse, CheckpointSignRequest, CheckpointState, ConsistencyProof, KeyHistory,
+    LogInclusionProof, NetworkConfig, NetworkConfigPublic, ProofBundle, SignRequest, SignResponse,
+    SignatureScheme, SignedAttestation, SignedTreeHead, TreeHead, VerifyResponse, WitnessInfo,
+    WitnessSignature,
 };
-use witness_gateway::batch_manager::BatchManager;
+use witness_gateway::batch_manager::{BatchManager, DEFAULT_CHECKPOINT_REFRESH_SECS};
+use witness_gateway::epoch::epoch_secs;
 use witness_gateway::node_client::NodeClient;
 use witness_gateway::reconciler::{AttestationWorker, Reconciler};
 use witness_gateway::server::{GatewayServer, ReadRateLimits};
@@ -311,6 +313,76 @@ impl TestApp {
             Arc::new(NodeClient::new()),
             Duration::from_secs(60),
         )
+    }
+
+    async fn close_batch(&self, receipts: &[SignedAttestation]) -> (i64, [u8; 32]) {
+        let hashes: Vec<_> = receipts.iter().map(|r| r.attestation.hash).collect();
+        let leaves: Vec<_> = receipts
+            .iter()
+            .map(|r| receipt_leaf(&r.attestation))
+            .collect();
+        let now = epoch_secs();
+        let batch = AttestationBatch {
+            id: 0,
+            network_id: self.config.id.clone(),
+            merkle_root: merkle_tree_hash(&leaves),
+            period_start: now,
+            period_end: now,
+            attestation_count: leaves.len() as u64,
+        };
+        let batch_id = self.storage.store_batch(&batch, &hashes).await.unwrap();
+        (batch_id, batch.merkle_root)
+    }
+
+    // Seed a valid checkpoint at a known age without waiting for wall time.
+    async fn seed_checkpoint(&self, timestamp: u64) -> SignedTreeHead {
+        let receipt = self.confirm_receipt(&hex::encode([1; 32])).await;
+        let (batch_id, root_hash) = self.close_batch(&[receipt]).await;
+        let tree_head = TreeHead {
+            network_id: self.config.id.clone(),
+            key_epoch: self.config.key_epoch,
+            tree_size: 1,
+            timestamp,
+            root_hash,
+        };
+        let SignResponse {
+            witness_id,
+            signed_at,
+            signature,
+        } = NodeClient::new()
+            .request_checkpoint_signature(
+                &self.config.witnesses[0],
+                &CheckpointSignRequest {
+                    tree_head: tree_head.clone(),
+                    from_tree_size: 0,
+                    consistency_proof: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        let sth = SignedTreeHead {
+            tree_head,
+            signatures: vec![WitnessSignature {
+                witness_id,
+                signed_at,
+                signature,
+            }],
+        };
+        assert!(self.storage.store_sth(&sth, batch_id).await.unwrap());
+        sth
+    }
+
+    async fn latest_sth(&self) -> SignedTreeHead {
+        self.client
+            .get(format!("{}/v1/log/sth", self.gateway_url))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
     }
 
     async fn confirm_receipt(&self, hash: &str) -> SignedAttestation {
@@ -780,6 +852,146 @@ async fn checkpoint_retries_node_prefix_and_proves_the_receipt_leaf() {
 }
 
 #[tokio::test]
+async fn idle_tick_refreshes_stale_checkpoint_and_serves_its_replacement() {
+    let app = TestApp::new().await;
+    let old_timestamp = epoch_secs() - DEFAULT_CHECKPOINT_REFRESH_SECS - 1;
+    let old = app.seed_checkpoint(old_timestamp).await;
+    assert_eq!(app.latest_sth().await, old);
+
+    let manager = app.batch_manager();
+    manager.run_once().await.unwrap();
+
+    let refreshed = app.latest_sth().await;
+    assert_eq!(refreshed.tree_size(), old.tree_size());
+    assert_eq!(refreshed.root_hash(), old.root_hash());
+    assert!(refreshed.tree_head.timestamp > old.tree_head.timestamp);
+    verify_signed_tree_head(&refreshed, &app.config.verification_config().unwrap()).unwrap();
+    assert_eq!(
+        app.storage
+            .get_sth(&app.config.id, old.tree_size())
+            .await
+            .unwrap(),
+        Some(refreshed.clone())
+    );
+
+    manager.run_once().await.unwrap();
+    let mock = app.checkpoint.lock().unwrap();
+    assert_eq!(mock.requests.len(), 2, "only seed and refresh should sign");
+    let request = &mock.requests[1];
+    assert_eq!(request.from_tree_size, old.tree_size());
+    assert!(request.consistency_proof.is_empty());
+    assert_eq!(request.tree_head, refreshed.tree_head);
+}
+
+#[tokio::test]
+async fn zero_interval_disables_refresh_but_not_new_checkpoints() {
+    let app = TestApp::new().await;
+    let old = app
+        .seed_checkpoint(epoch_secs() - DEFAULT_CHECKPOINT_REFRESH_SECS - 1)
+        .await;
+    let manager = app.batch_manager().with_checkpoint_refresh(Duration::ZERO);
+
+    manager.run_once().await.unwrap();
+    assert_eq!(app.latest_sth().await, old);
+    assert_eq!(app.checkpoint.lock().unwrap().requests.len(), 1);
+
+    app.confirm_receipt(&hex::encode([2; 32])).await;
+    manager.run_once().await.unwrap();
+    assert_eq!(app.latest_sth().await.tree_size(), 2);
+    assert_eq!(app.checkpoint.lock().unwrap().requests.len(), 2);
+}
+
+#[tokio::test]
+async fn idle_tick_does_not_refresh_before_the_interval() {
+    let app = TestApp::new().await;
+    let fresh = app.seed_checkpoint(epoch_secs()).await;
+
+    app.batch_manager().run_once().await.unwrap();
+
+    assert_eq!(app.latest_sth().await, fresh);
+    assert_eq!(app.checkpoint.lock().unwrap().requests.len(), 1);
+}
+
+#[tokio::test]
+async fn bare_consistency_proofs_cover_arbitrary_closed_log_sizes() {
+    let app = TestApp::new().await;
+    let mut receipts = Vec::new();
+    for n in 1..=3 {
+        receipts.push(app.confirm_receipt(&hex::encode([n; 32])).await);
+    }
+    app.batch_manager().run_once().await.unwrap();
+    for n in 4..=5 {
+        receipts.push(app.confirm_receipt(&hex::encode([n; 32])).await);
+    }
+    app.close_batch(&receipts[3..]).await;
+
+    let latest = app.latest_sth().await;
+    assert_eq!(latest.tree_size(), 3);
+    for size in [1, 2, 4, 5] {
+        assert!(app
+            .storage
+            .get_sth(&app.config.id, size)
+            .await
+            .unwrap()
+            .is_none());
+    }
+    let leaves: Vec<_> = receipts
+        .iter()
+        .map(|r| receipt_leaf(&r.attestation))
+        .collect();
+    let head = |size: usize| TreeHead {
+        tree_size: size as u64,
+        root_hash: merkle_tree_hash(&leaves[..size]),
+        ..latest.tree_head.clone()
+    };
+    for (first, second) in [(1, 2), (2, 3), (3, 5), (4, 5), (2, 2), (5, 5)] {
+        let proof: ConsistencyProof = app
+            .client
+            .get(format!(
+                "{}/v1/log/consistency-proof?first={first}&second={second}",
+                app.gateway_url
+            ))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!((proof.first, proof.second), (first as u64, second as u64));
+        assert_eq!(proof.hashes.is_empty(), first == second);
+        assert!(checkpoint_extends(
+            &head(first),
+            &head(second),
+            &proof.hashes
+        ));
+    }
+
+    for query in [
+        "first=0&second=0",
+        "first=0&second=1",
+        "first=4&second=3",
+        "first=3&second=6",
+        "first=6&second=6",
+        "first=1&second=18446744073709551615",
+        "first=-1&second=3",
+        "first=1",
+    ] {
+        let response = app
+            .client
+            .get(format!(
+                "{}/v1/log/consistency-proof?{query}",
+                app.gateway_url
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400, "{query}");
+    }
+}
+
+#[tokio::test]
 async fn checkpoint_fork_refusal_does_not_count_toward_quorum() {
     let app = TestApp::new().await;
     app.confirm_receipt(&hex::encode([1; 32])).await;
@@ -1150,22 +1362,27 @@ async fn read_rate_limit_returns_429_with_retry_after() {
         .unwrap();
     assert_eq!(first.status(), 200);
 
-    let limited = app
-        .client
-        .get(format!("{}/v1/key-history", app.gateway_url))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(limited.status(), 429);
-    let retry_after = limited
-        .headers()
-        .get("retry-after")
-        .expect("429 must carry Retry-After")
-        .to_str()
-        .unwrap()
-        .parse::<u64>()
-        .unwrap();
-    assert!(retry_after >= 1);
+    for path in [
+        "/v1/key-history",
+        "/v1/log/consistency-proof?first=1&second=1",
+    ] {
+        let limited = app
+            .client
+            .get(format!("{}{path}", app.gateway_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), 429);
+        let retry_after = limited
+            .headers()
+            .get("retry-after")
+            .expect("429 must carry Retry-After")
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert!(retry_after >= 1);
+    }
 }
 
 #[tokio::test]

@@ -13,7 +13,8 @@ Receipts are also added to a Merkle log. Signers sign a new log checkpoint
 only if it extends the last one they signed, so to get two different histories
 signed the gateway needs some signers to sign both: at least `2m - N` of them
 for a threshold of `m` of `N` (just one for 2 of 3; more with a higher
-threshold).
+threshold). Each signer publishes the last checkpoint it signed, so an auditor
+that compares them detects such a split after the fact.
 
 **What a valid receipt proves:** a majority of the signing keys you trust
 signed this exact hash, gateway timestamp, network ID, sequence number, and key
@@ -389,7 +390,8 @@ locally.
 | Single signer compromise | m-of-N co-signing: the receipt needs the required signer count |
 | Signature forgery | Ed25519 cryptographic security |
 | Backdating | Each signer signs its own clock reading; the "existed no later than" bound is the latest counted reading, so all counted signers must collude to move it earlier |
-| Gateway showing different log histories | Signers only sign checkpoints that extend their last one; needs `2m - N` signers to sign both histories (1 for 2 of 3) |
+| Gateway showing different log histories | Signers only sign checkpoints that extend their last one; needs `2m - N` signers to sign both histories (1 for 2 of 3), and `witness-auditor --signer` compares every signer's published checkpoint to detect it |
+| Gateway that stops publishing | Checkpoints are re-signed every `WITNESS_CHECKPOINT_REFRESH_SECS`; the auditor and `--max-checkpoint-age` reject stale ones |
 | Signing key compromise | Signed key transitions; old-epoch receipts need log inclusion at the last trusted checkpoint |
 | Receipt for a different file | CLI/SDK verification checks the receipt hash against the expected hash |
 | Gateway serving false keys | Verify against a pinned public-key file, not the gateway's current list |

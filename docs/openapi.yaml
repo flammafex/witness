@@ -161,6 +161,42 @@ paths:
                 $ref: '#/components/schemas/LogConsistencyProof'
         '404':
           description: No STH at one of the requested tree sizes
+  /v1/log/consistency-proof:
+    get:
+      tags:
+      - super::routes
+      summary: |-
+        Return a bare RFC 9162 proof between any two sizes in the closed log.
+        Neither size needs a published checkpoint.
+      operationId: get_consistency_proof_handler
+      parameters:
+      - name: first
+        in: query
+        description: Old tree size (>= 1)
+        required: true
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
+      - name: second
+        in: query
+        description: New tree size (>= first, <= closed log size)
+        required: true
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
+      responses:
+        '200':
+          description: Consistency proof without signed tree heads; hashes is empty for equal sizes
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConsistencyProof'
+        '400':
+          description: Invalid tree size range
+        '429':
+          description: Rate limited
   /v1/log/proof:
     get:
       tags:
@@ -354,6 +390,30 @@ components:
       - retryable
       - confirmed
       - failed
+    ConsistencyProof:
+      type: object
+      description: |-
+        A bare RFC 9162 consistency proof between two log sizes, with no signed
+        checkpoints attached (`GET /v1/log/consistency-proof`). Verify it with
+        [`checkpoint_extends`] against roots you obtained elsewhere, for example a
+        [`SignerCheckpoint`] and a verified [`SignedTreeHead`].
+      required:
+      - first
+      - second
+      - hashes
+      properties:
+        first:
+          type: integer
+          format: int64
+          minimum: 0
+        hashes:
+          type: array
+          items:
+            type: string
+        second:
+          type: integer
+          format: int64
+          minimum: 0
     CreateAttestationRequest:
       type: object
       description: Request to create or retrieve the canonical attestation job for a hash.

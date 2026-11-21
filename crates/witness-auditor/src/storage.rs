@@ -32,6 +32,12 @@ pub enum FailureType {
     TreeSizeRegression,
     /// New STH at the same tree_size has a different root hash.
     RootMismatch,
+    /// A signer's checkpoint failed authentication or conflicts with another head.
+    SplitView,
+    /// A proof needed to compare a signer and a gateway was unavailable.
+    UnverifiableSignerCheckpoint,
+    /// The gateway's latest STH exceeds the maximum checkpoint age.
+    StaleCheckpoint,
 }
 
 impl FailureType {
@@ -42,6 +48,9 @@ impl FailureType {
             FailureType::Consistency => "consistency",
             FailureType::TreeSizeRegression => "tree_size_regression",
             FailureType::RootMismatch => "root_mismatch",
+            FailureType::SplitView => "split_view",
+            FailureType::UnverifiableSignerCheckpoint => "unverifiable_signer_checkpoint",
+            FailureType::StaleCheckpoint => "stale_checkpoint",
         }
     }
 }
@@ -80,10 +89,17 @@ impl Storage {
 
         sqlx::query(
             r#"
-            INSERT OR IGNORE INTO audited_sths (
+            INSERT INTO audited_sths (
                 gateway_url, network_id, tree_size, timestamp,
                 root_hash, signed_attestation_json, audited_at
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ON CONFLICT(gateway_url, tree_size) DO UPDATE SET
+                timestamp = excluded.timestamp,
+                signed_attestation_json = excluded.signed_attestation_json,
+                audited_at = excluded.audited_at
+            WHERE audited_sths.network_id = excluded.network_id
+                AND audited_sths.root_hash = excluded.root_hash
+                AND audited_sths.timestamp < excluded.timestamp
             "#,
         )
         .bind(gateway_url)
@@ -236,7 +252,7 @@ pub struct RecordedFailure {
     pub detail: String,
 }
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()

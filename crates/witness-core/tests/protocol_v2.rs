@@ -705,3 +705,98 @@ fn bundle_verifies_every_present_proof_against_trusted_checkpoint_epoch() {
         Err(WitnessError::EpochCompromised { epoch: 1 })
     ));
 }
+
+fn head(cfg: &NetworkVerificationConfig, leaves: &[[u8; 32]]) -> TreeHead {
+    TreeHead {
+        network_id: cfg.id.clone(),
+        key_epoch: cfg.key_epoch,
+        tree_size: leaves.len() as u64,
+        timestamp: TIMESTAMP,
+        root_hash: merkle_tree_hash(leaves),
+    }
+}
+
+fn signer_checkpoint(
+    cfg: &NetworkVerificationConfig,
+    key: &SigningKey,
+    index: usize,
+    tree_head: TreeHead,
+) -> SignerCheckpoint {
+    let signed_at = TIMESTAMP + 5_000; // old or late checkpoints still verify
+    SignerCheckpoint {
+        signature: WitnessSignature {
+            witness_id: cfg.witnesses[index].id.clone(),
+            signed_at,
+            signature: sign_checkpoint(&tree_head, signed_at, key),
+        },
+        tree_head,
+    }
+}
+
+#[test]
+fn signer_checkpoint_verifies_and_rejects_tampering() {
+    let (cfg, keys) = config(1, 50, 3, 2);
+    let leaves: Vec<[u8; 32]> = (0u8..4).map(|i| [i; 32]).collect();
+    let checkpoint = signer_checkpoint(&cfg, &keys[1], 1, head(&cfg, &leaves));
+    verify_signer_checkpoint(&checkpoint, &cfg).unwrap();
+
+    let mut wrong_root = checkpoint.clone();
+    wrong_root.tree_head.root_hash = [9; 32];
+    assert!(verify_signer_checkpoint(&wrong_root, &cfg).is_err());
+
+    let mut wrong_signer = checkpoint.clone();
+    wrong_signer.signature.witness_id = cfg.witnesses[0].id.clone();
+    assert!(verify_signer_checkpoint(&wrong_signer, &cfg).is_err());
+
+    let mut unknown = checkpoint.clone();
+    unknown.signature.witness_id = "nobody".into();
+    assert!(matches!(
+        verify_signer_checkpoint(&unknown, &cfg),
+        Err(WitnessError::WitnessNotFound(_))
+    ));
+
+    let (other_epoch, _) = config(2, 50, 3, 2);
+    assert!(matches!(
+        verify_signer_checkpoint(&checkpoint, &other_epoch),
+        Err(WitnessError::KeyEpochMismatch { .. })
+    ));
+
+    // A receipt signature over the same bytes is not a checkpoint signature.
+    let mut receipt_sig = checkpoint.clone();
+    let att = receipt(&cfg);
+    receipt_sig.signature.signature = sign_receipt(&att, receipt_sig.signature.signed_at, &keys[1]);
+    assert!(verify_signer_checkpoint(&receipt_sig, &cfg).is_err());
+}
+
+#[test]
+fn checkpoint_conflict_and_extension() {
+    let (cfg, _) = config(1, 60, 3, 2);
+    let leaves: Vec<[u8; 32]> = (0u8..7).map(|i| [i; 32]).collect();
+    let mut forked = leaves.clone();
+    forked[2] = [0xee; 32];
+
+    let small = head(&cfg, &leaves[..3]);
+    let big = head(&cfg, &leaves);
+    let big_fork = head(&cfg, &forked);
+
+    assert!(!checkpoints_conflict(&big, &big));
+    assert!(checkpoints_conflict(&big, &big_fork));
+    assert!(
+        !checkpoints_conflict(&small, &big),
+        "different sizes need a proof"
+    );
+
+    let proof = consistency_path(3, &leaves).unwrap();
+    assert!(checkpoint_extends(&small, &big, &proof));
+    assert!(checkpoint_extends(&big, &big, &[]));
+    assert!(
+        !checkpoint_extends(&big, &small, &proof),
+        "shrinking is never an extension"
+    );
+    assert!(!checkpoint_extends(
+        &small,
+        &big_fork,
+        &consistency_path(3, &forked).unwrap()
+    ));
+    assert!(!checkpoint_extends(&big, &big_fork, &[]));
+}

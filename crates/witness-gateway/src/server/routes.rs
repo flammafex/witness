@@ -8,8 +8,8 @@ use axum::{
 use witness_core::merkle::{consistency_path, inclusion_path};
 use witness_core::types::{AttestationJobResponse, AttestationJobStatus, CreateAttestationRequest};
 use witness_core::{
-    KeyHistory, LogConsistencyProof, LogInclusionProof, NetworkConfigPublic, ProofBundle,
-    SignedTreeHead, VerifyRequest, VerifyResponse,
+    ConsistencyProof, KeyHistory, LogConsistencyProof, LogInclusionProof, NetworkConfigPublic,
+    ProofBundle, SignedTreeHead, VerifyRequest, VerifyResponse,
 };
 
 // Types referenced only by the (feature-gated) `#[utoipa::path]` annotations.
@@ -317,6 +317,53 @@ pub(super) async fn get_consistency_handler(
     Ok(Json(LogConsistencyProof {
         old_sth,
         new_sth,
+        hashes,
+    }))
+}
+
+/// Return a bare RFC 9162 proof between any two sizes in the closed log.
+/// Neither size needs a published checkpoint.
+#[cfg_attr(feature = "openapi", utoipa::path(
+    get,
+    path = "/v1/log/consistency-proof",
+    params(
+        ("first" = u64, Query, description = "Old tree size (>= 1)"),
+        ("second" = u64, Query, description = "New tree size (>= first, <= closed log size)")
+    ),
+    responses(
+        (status = 200, description = "Consistency proof without signed tree heads; hashes is empty for equal sizes", body = ConsistencyProof),
+        (status = 400, description = "Invalid tree size range"),
+        (status = 429, description = "Rate limited")
+    )
+))]
+pub(super) async fn get_consistency_proof_handler(
+    State(state): State<CoreState>,
+    axum::extract::Query(query): axum::extract::Query<ConsistencyQuery>,
+) -> Result<Json<ConsistencyProof>, AppError> {
+    let ConsistencyQuery { first, second } = query;
+    let network_id = &state.config.id;
+    if first == 0
+        || first > second
+        || second > state.storage.get_closed_log_size(network_id).await?
+    {
+        return Err(AppError::InvalidConsistencyRange);
+    }
+
+    let hashes = if first == second {
+        Vec::new()
+    } else {
+        let leaves = state
+            .storage
+            .get_log_leaves_prefix(network_id, second)
+            .await?;
+        if leaves.len() as u64 != second {
+            return Err(AppError::InternalError);
+        }
+        consistency_path(first as usize, &leaves).ok_or(AppError::InternalError)?
+    };
+    Ok(Json(ConsistencyProof {
+        first,
+        second,
         hashes,
     }))
 }

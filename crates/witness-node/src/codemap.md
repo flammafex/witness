@@ -22,10 +22,10 @@ Protocol v2 signing service and key transition CLI.
 ### `clock.rs` and `checkpoint.rs`
 
 - **Clock**: injectable wall and monotonic samples; rejects wall-clock steps until recovery and optionally queries Linux kernel synchronization. Returns a timestamp from the same sample used to check clock health.
-- **Checkpoint store**: loads durable state, rejects corruption and network mismatch. Writes a same-directory temp file at mode 0600, fsyncs, renames, then fsyncs the directory. If post-rename durability is uncertain, refuses checkpoint operations until restart.
+- **Checkpoint store**: loads durable state and the optional last signed checkpoint, rejects malformed or mismatched state. Writes both as one snapshot in a same-directory temp file at mode 0600, fsyncs, renames, then fsyncs the directory. If post-rename durability is uncertain, refuses checkpoint operations until restart.
 
 ### `server.rs`
 
-- **Responsibility**: Axum routes for receipt signing, checkpoint signing and state, `/health`, and `/v1/info`.
-- **State**: `WitnessServer` holds configuration, a clock, a per-IP `RateLimiter` shared by the signing endpoints, and a checkpoint store protected by a `tokio::sync::Mutex`.
-- **Checkpoint flow**: authenticate and rate limit → lock store → verify identity and clock → resolve size conflicts, rollback, fork, and proof checks → persist extension → recheck time and sign. A blocking worker owns the mutex through the disk operation and signing.
+- **Responsibility**: Axum routes for receipt signing, checkpoint signing, authenticated checkpoint state, public signed checkpoint evidence, `/health`, and `/v1/info`.
+- **State**: `WitnessServer` holds configuration, a clock, a per-IP `RateLimiter` shared by the signing endpoints, a separate per-IP limiter for public checkpoint reads, and a checkpoint store protected by a `tokio::sync::Mutex`.
+- **Checkpoint flow**: authenticate and rate limit → lock store → verify identity and clock → resolve size conflicts, rollback, fork, and proof checks → sign → atomically persist state and signed evidence → recheck time before returning. A blocking worker owns the mutex through signing and the disk operation.

@@ -29,6 +29,7 @@ The gateway's relevant flags are:
 | `--trusted-proxy` | none | Repeatable trusted reverse-proxy CIDR |
 | `--global-rate-limit-per-minute` | `600` | Global attestation admission limit |
 | `--batch-period-secs` (`WITNESS_BATCH_PERIOD_SECS`) | `60` | Seconds between Merkle batches and signed checkpoints; `0` disables both |
+| `--checkpoint-refresh-secs` (`WITNESS_CHECKPOINT_REFRESH_SECS`) | `600` | Re-sign the current tree when the latest checkpoint is older than this, even with no new entries, so auditors can tell the log is alive; `0` disables. Checked on each batch tick |
 
 Example with persistent local storage:
 

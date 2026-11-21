@@ -4,6 +4,7 @@ use crate::storage::ReserveJobError;
 
 pub enum AppError {
     InvalidHash,
+    InvalidConsistencyRange,
     NotFound,
     InvalidSignature,
     InsufficientSignatures { got: usize, required: usize },
@@ -41,6 +42,10 @@ impl IntoResponse for AppError {
     fn into_response(self) -> axum::response::Response {
         let (status, message) = match self {
             AppError::InvalidHash => (StatusCode::BAD_REQUEST, "Invalid hash format".to_string()),
+            AppError::InvalidConsistencyRange => (
+                StatusCode::BAD_REQUEST,
+                "Expected 1 <= first <= second <= closed log size".to_string(),
+            ),
             AppError::NotFound => (StatusCode::NOT_FOUND, "Attestation not found".to_string()),
             AppError::InvalidSignature => {
                 (StatusCode::BAD_REQUEST, "Invalid signature".to_string())

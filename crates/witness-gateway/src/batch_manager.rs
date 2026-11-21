@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time;
 use witness_core::{
+    checkpoints_conflict,
     merkle::{consistency_path, merkle_tree_hash},
     receipt_leaf, AttestationBatch, CheckpointSignRequest, NetworkConfig, SignResponse,
     SignedTreeHead, TreeHead, VerifiedKeyHistory, WitnessSignature,
@@ -15,12 +16,15 @@ use crate::metrics;
 use crate::storage::Storage;
 use crate::traits::{CheckpointError, WitnessClientTrait};
 
+pub const DEFAULT_CHECKPOINT_REFRESH_SECS: u64 = 600;
+
 /// Manages periodic batch closure and log checkpointing.
 pub struct BatchManager {
     config: Arc<NetworkConfig>,
     storage: Arc<Storage>,
     witness_client: Arc<dyn WitnessClientTrait>,
     batch_period: Duration,
+    checkpoint_refresh: Duration,
     last_batch_close_time: tokio::sync::Mutex<u64>,
     key_history: Option<Arc<VerifiedKeyHistory>>,
 }
@@ -37,9 +41,15 @@ impl BatchManager {
             storage,
             witness_client,
             batch_period,
+            checkpoint_refresh: Duration::from_secs(DEFAULT_CHECKPOINT_REFRESH_SECS),
             last_batch_close_time: tokio::sync::Mutex::new(epoch_secs()),
             key_history: None,
         }
+    }
+
+    pub fn with_checkpoint_refresh(mut self, interval: Duration) -> Self {
+        self.checkpoint_refresh = interval;
+        self
     }
 
     pub fn with_key_history(mut self, history: Arc<VerifiedKeyHistory>) -> Self {
@@ -73,7 +83,8 @@ impl BatchManager {
         });
     }
 
-    /// Close any pending batch, then checkpoint any uncovered log leaves.
+    /// Close any pending batch, then checkpoint uncovered leaves or refresh a
+    /// stale checkpoint over the same tree.
     /// A failed checkpoint does not roll back the batch; even an idle tick
     /// will retry it. Does nothing if the batch period is zero.
     pub async fn run_once(&self) -> anyhow::Result<()> {
@@ -179,25 +190,39 @@ impl BatchManager {
     }
 
     async fn ensure_checkpoint(&self) -> anyhow::Result<()> {
-        // Avoid materializing the entire log on ticks that are already covered.
+        // Avoid materializing the entire log if it already has a fresh checkpoint.
         let tree_size = self.storage.get_closed_log_size(&self.config.id).await?;
         if tree_size == 0 {
             return Ok(());
         }
-        let from_tree_size = self
-            .storage
-            .get_latest_sth(&self.config.id)
-            .await?
-            .map_or(0, |sth| sth.tree_size());
-        if from_tree_size >= tree_size {
-            return Ok(());
+        let latest_sth = self.storage.get_latest_sth(&self.config.id).await?;
+        let previous = latest_sth.as_ref().map(|sth| &sth.tree_head);
+        let refreshing = previous.is_some_and(|head| head.tree_size == tree_size);
+        if let Some(head) = previous {
+            let age = Duration::from_secs(epoch_secs().saturating_sub(head.timestamp));
+            if head.tree_size > tree_size
+                || (refreshing
+                    && (self.checkpoint_refresh.is_zero() || age <= self.checkpoint_refresh))
+            {
+                return Ok(());
+            }
         }
         let (leaves, batch_id) = self
             .storage
             .get_log_leaves_with_batch_id(&self.config.id)
             .await?;
+        let snapshot_size = leaves.len() as u64;
+        anyhow::ensure!(
+            snapshot_size >= tree_size,
+            "Closed log size exceeds the number of available leaves"
+        );
+        if refreshing && snapshot_size != tree_size {
+            // Another manager appended after the size check. Let the next
+            // tick checkpoint the larger tree instead of refreshing it here.
+            return Ok(());
+        }
         let batch_id = batch_id.context("Nonempty closed log has no leaves")?;
-        self.sign_and_store_sth(&leaves, batch_id, from_tree_size, epoch_secs())
+        self.sign_and_store_sth(&leaves, batch_id, previous, epoch_secs())
             .await
     }
 
@@ -206,7 +231,7 @@ impl BatchManager {
         &self,
         leaves: &[[u8; 32]],
         batch_id: i64,
-        from_tree_size: u64,
+        previous: Option<&TreeHead>,
         timestamp: u64,
     ) -> anyhow::Result<()> {
         let tree_head = TreeHead {
@@ -216,6 +241,13 @@ impl BatchManager {
             timestamp,
             root_hash: merkle_tree_hash(leaves),
         };
+        if previous.is_some_and(|head| checkpoints_conflict(head, &tree_head)) {
+            anyhow::bail!(
+                "Refusing to refresh checkpoint at size {}: reconstructed root differs from the published root",
+                tree_head.tree_size
+            );
+        }
+        let from_tree_size = previous.map_or(0, |head| head.tree_size);
         let verification_config = self.config.verification_config()?;
         let signatures = self
             .collect_checkpoint_signatures(&tree_head, from_tree_size, leaves)
@@ -528,7 +560,7 @@ mod tests {
             Duration::from_secs(60),
         );
 
-        bm.sign_and_store_sth(&leaves, batch_id, 0, 12345)
+        bm.sign_and_store_sth(&leaves, batch_id, None, 12345)
             .await
             .unwrap();
 
@@ -574,7 +606,7 @@ mod tests {
         );
 
         assert!(bm
-            .sign_and_store_sth(&leaves, batch_id, 0, 12345)
+            .sign_and_store_sth(&leaves, batch_id, None, 12345)
             .await
             .is_err());
         assert!(
@@ -607,7 +639,7 @@ mod tests {
         );
 
         assert!(bm
-            .sign_and_store_sth(&leaves, batch_id, 0, 12345)
+            .sign_and_store_sth(&leaves, batch_id, None, 12345)
             .await
             .is_err());
         assert!(

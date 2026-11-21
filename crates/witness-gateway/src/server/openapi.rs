@@ -13,10 +13,11 @@ use utoipa::OpenApi;
 
 use witness_core::types::{AttestationJobResponse, AttestationJobStatus, CreateAttestationRequest};
 use witness_core::{
-    Attestation, KeyHistory, KeySet, KeyTransition, KeyTransitionBody, LogCheckpointRef,
-    LogConsistencyProof, LogInclusionProof, NetworkConfigPublic, NetworkVerificationConfig,
-    ProofBundle, SignatureScheme, SignedAttestation, SignedTreeHead, TimePolicy, TransitionReason,
-    TreeHead, VerificationWitnessInfo, VerifyRequest, VerifyResponse, WitnessSignature,
+    Attestation, ConsistencyProof, KeyHistory, KeySet, KeyTransition, KeyTransitionBody,
+    LogCheckpointRef, LogConsistencyProof, LogInclusionProof, NetworkConfigPublic,
+    NetworkVerificationConfig, ProofBundle, SignatureScheme, SignedAttestation, SignedTreeHead,
+    TimePolicy, TransitionReason, TreeHead, VerificationWitnessInfo, VerifyRequest, VerifyResponse,
+    WitnessSignature,
 };
 
 use super::routes::HealthResponse;
@@ -47,6 +48,7 @@ use super::routes::HealthResponse;
         super::routes::get_latest_sth_handler,
         super::routes::get_sth_at_size_handler,
         super::routes::get_consistency_handler,
+        super::routes::get_consistency_proof_handler,
         super::routes::get_log_proof_handler,
         super::ws::ws_events_handler,
     ),
@@ -76,6 +78,7 @@ use super::routes::HealthResponse;
             SignedTreeHead,
             TreeHead,
             LogConsistencyProof,
+            ConsistencyProof,
             LogInclusionProof,
         )
     ),
