@@ -5,6 +5,15 @@ pub enum WitnessError {
     #[error("Invalid signature")]
     InvalidSignature,
 
+    #[error("Invalid signed note: {0}")]
+    InvalidNote(String),
+
+    #[error("Invalid checkpoint: {0}")]
+    InvalidCheckpoint(String),
+
+    #[error("Invalid witness policy: {0}")]
+    InvalidWitnessPolicy(String),
+
     #[error("Insufficient signatures: got {got}, required {required}")]
     InsufficientSignatures { got: usize, required: usize },
 

@@ -26,7 +26,7 @@ Useful reports include:
 Until tagged stable releases exist, security fixes target the main development
 branch. Operators should pin a reviewed commit or release tag and update
 deliberately after reading the changelog or commit diff. See the
-[v0.10 migration guide](docs/migration-0.10.md) for the protocol v2 break.
+[v0.11 migration guide](docs/migration-0.11.md) for the log checkpoint changes.
 
 ## Known Security Boundaries
 
@@ -34,8 +34,8 @@ Witness separates four concerns:
 
 - signers hold private keys, sign records with their own clock readings,
   and remember the last checkpoint they signed
-- gateways confirm receipts at the majority threshold and serve log proofs
-  and signed key history
+- gateways confirm receipts at the majority threshold, sign checkpoints with
+  a separate log key, and serve log proofs and signed key history
 - auditors check that new checkpoints extend previously accepted checkpoints
 - clients verify receipts, log proofs, and key history against independently
   pinned keys
@@ -57,12 +57,15 @@ transport metadata, logs, or application-specific identifiers.
   from the compromised epoch require inclusion at the exact checkpoint in
   the signed key transition.
 - Gateway compromise is mitigated by independent signers and client-side
-  verification, but it is not eliminated.
+  verification, but it is not eliminated. A 2-of-3 network can sign two
+  histories if just one signer helps the gateway sign both. Clients can
+  require extra signatures from independent witnesses they choose.
 - Public gateways need an operator-controlled admission and abuse-control layer.
   Built-in IP/global limits are defense in depth and are not sufficient for
   internet-scale abuse.
-- Signing endpoints require bearer tokens, but signing servers still should be
-  reachable only from trusted gateways or private networks.
+- Receipt signing requires a bearer token; checkpoint signing requires the
+  gateway's log signature. Restrict both signing endpoints to trusted
+  gateways or private networks. Checkpoint reads can be public.
 - Admin routes require an API key when enabled, but public deployments should
   also restrict them at the reverse proxy, VPN, or network-policy layer.
 - Metrics are public unless `WITNESS_METRICS_TOKEN` is configured or `/metrics`
@@ -93,7 +96,8 @@ For an internet-exposed gateway:
 - set `WITNESS_WS_AUTH_TOKEN` (without it `/ws/events` is disabled with a 503)
   and give it only to intended subscribers
 - keep the SSRF filter enabled for outbound requests
-- back up SQLite, deployment configuration, signed key history, and each
+- protect the gateway log seed in a separate, access-controlled file
+- back up SQLite, deployment configuration, log key, signed key history, and each
   signer's checkpoint state; do not roll state back to old snapshots
 - pin container images or release artifacts by version or digest
 

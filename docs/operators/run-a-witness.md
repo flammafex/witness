@@ -36,6 +36,8 @@ these operational fields:
   "port": 3000,
   "network_id": "my-network",
   "key_epoch": 1,
+  "log_origin": "example.org/witness/my-network",
+  "log_public_key": "<32-byte-hex-log-public-key>",
   "checkpoint_state_path": "/var/lib/witness/checkpoint.json",
   "signing_auth_token": "<high-entropy-secret>",
   "max_clock_skew": 300,
@@ -49,6 +51,9 @@ and must be non-empty. `previous_signing_auth_token` allows temporary overlap
 while rotating that token. The `network_id` and `key_epoch` must match the
 gateway's config. Set `max_clock_skew` (default 300 seconds) no higher
 than the network's `time_policy.max_skew_secs`.
+Set `log_origin` and `log_public_key` to the gateway's `log.origin` and
+`log.public_key`. The signer ID becomes its C2SP name; see
+[the naming rules](../architecture/checkpoints.md#the-log-and-its-key).
 
 `checkpoint_state_path` is required. A relative path is resolved next to
 the config. Create its parent directory, writable by the service account,
@@ -78,22 +83,23 @@ target/release/witness-node \
   --port 3000
 ```
 
-The node speaks plain HTTP and defaults to loopback. Restrict `/v1/sign`,
-`/v1/checkpoint`, and `/v1/checkpoint/state` to trusted gateways. The
-gateway must send the matching bearer token.
+The node speaks plain HTTP and defaults to loopback. Restrict `/v1/sign`
+and `/add-checkpoint` to trusted gateways.
 
 ## Endpoints and checks
 
 - `GET /health` reports `clock: "ok"` or `"unhealthy"`; an unhealthy
   clock returns `503` and the signer refuses signing requests.
 - `GET /v1/info` reports the node ID, public key, and network ID.
-- `POST /v1/sign` signs a receipt. `POST /v1/checkpoint` signs a valid
-  log checkpoint. `GET /v1/checkpoint/state` reads the stored checkpoint.
-  All three require `Authorization: Bearer <signing_auth_token>`.
+- `POST /v1/sign` signs a receipt and requires
+  `Authorization: Bearer <signing_auth_token>`.
+- `POST /add-checkpoint` checks the log signature, then checks and signs the
+  checkpoint. It does not take a bearer token.
+- `GET /<origin hash>/checkpoint` returns the latest note this signer signed.
+  The origin hash is the lowercase hex SHA-256 of `log_origin`.
 
-Both signing routes share a 60 requests/minute/IP limit, applied after
-authentication. They reject requests outside `max_clock_skew` or for a
-different network or epoch.
+Each of these routes has its own 60 requests/minute/IP limit.
+Receipt signing checks the network, epoch, and `max_clock_skew`.
 
 After detecting a wall-clock jump the signer pauses for
 `clock_recovery_secs` (default 60). On Linux you can set

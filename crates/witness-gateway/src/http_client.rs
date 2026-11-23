@@ -8,6 +8,9 @@ pub fn build_client(allow_http: bool) -> reqwest::Client {
     reqwest::Client::builder()
         .https_only(!allow_http)
         .timeout(std::time::Duration::from_secs(10))
+        // Signers and witnesses never need to redirect; following redirects
+        // would let one send the gateway's requests somewhere else.
+        .redirect(reqwest::redirect::Policy::none())
         .dns_resolver(resolver)
         .build()
         .expect("Failed to build HTTP client")

@@ -16,7 +16,7 @@
    `signed_attestation`.
 4. **Publish the log checkpoint.** The gateway batches confirmed receipts
    using leaves built from their full records. It asks signers to sign the
-   new tree through `POST /v1/checkpoint`, with a consistency proof from
+   new tree through `POST /add-checkpoint`, with a consistency proof from
    their prior checkpoint. A signer records an accepted extension before
    signing. The gateway publishes after meeting the checkpoint threshold.
 5. **Verify independently.** A client checks the receipt's hash and

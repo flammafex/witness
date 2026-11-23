@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use crate::crypto::{verify_message, verify_quorum};
 use crate::message::{signed_message, write_str, KEY_SET_DOMAIN, KEY_TRANSITION_DOMAIN};
 use crate::{
-    decode_public_key, hash_content, verify_signed_attestation, NetworkVerificationConfig,
+    decode_public_key, hash_content, verify_signed_attestation, LogInfo, NetworkVerificationConfig,
     ReceiptVerification, Result, SignatureScheme, SignedAttestation, VerificationWitnessInfo,
     WitnessError, WitnessSignature,
 };
@@ -17,6 +17,7 @@ pub struct KeySet {
     pub key_epoch: u64,
     pub witnesses: Vec<VerificationWitnessInfo>,
     pub threshold: usize,
+    pub log_public_key: String,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
@@ -63,6 +64,7 @@ impl KeyTransitionBody {
         bytes.extend_from_slice(&self.from_key_set_digest);
         bytes.extend_from_slice(&self.to.key_epoch.to_le_bytes());
         write_witnesses(&mut bytes, &self.to.witnesses, self.to.threshold)?;
+        bytes.extend_from_slice(decode_public_key(&self.to.log_public_key)?.as_bytes());
         bytes.extend_from_slice(&self.effective_at.to_le_bytes());
         bytes.push(match self.reason {
             TransitionReason::Routine => 0,
@@ -85,6 +87,8 @@ pub fn key_set_digest(config: &NetworkVerificationConfig) -> Result<[u8; 32]> {
     write_str(&mut bytes, &config.id);
     bytes.extend_from_slice(&config.key_epoch.to_le_bytes());
     write_witnesses(&mut bytes, &config.witnesses, config.threshold)?;
+    write_str(&mut bytes, &config.log.origin);
+    bytes.extend_from_slice(decode_public_key(&config.log.public_key)?.as_bytes());
     bytes.extend_from_slice(&config.time_policy.max_skew_secs.to_le_bytes());
     bytes.push(match config.signature_scheme {
         SignatureScheme::Ed25519 => 0,
@@ -168,6 +172,10 @@ impl KeyHistory {
             let next = NetworkVerificationConfig {
                 id: self.genesis.id.clone(),
                 key_epoch: body.to.key_epoch,
+                log: LogInfo {
+                    origin: self.genesis.log.origin.clone(),
+                    public_key: body.to.log_public_key.clone(),
+                },
                 witnesses: body.to.witnesses.clone(),
                 threshold: body.to.threshold,
                 signature_scheme: self.genesis.signature_scheme,
@@ -226,11 +234,17 @@ impl VerifiedKeyHistory {
         self.configs.last_key_value().unwrap().1
     }
 
+    /// Iterate over the authenticated key sets, including retired sets.
+    pub fn configs_newest_first(&self) -> impl Iterator<Item = &NetworkVerificationConfig> {
+        self.configs.values().rev()
+    }
+
     pub fn retirement(&self, epoch: u64) -> Option<&Retirement> {
         self.retirements.get(&epoch)
     }
 
-    pub(crate) fn is_compromised(&self, epoch: u64) -> bool {
+    /// Whether the authenticated history marks this key set as compromised.
+    pub fn is_compromised(&self, epoch: u64) -> bool {
         self.retirement(epoch)
             .is_some_and(|retirement| retirement.reason == TransitionReason::Compromise)
     }

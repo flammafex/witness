@@ -16,7 +16,14 @@ use sqlx::{
     Row,
 };
 use std::str::FromStr;
-use witness_core::SignedTreeHead;
+use witness_core::VerifiedCheckpoint;
+
+/// Verified position and its original, independently verifiable signed note.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct StoredCheckpoint {
+    pub verified: VerifiedCheckpoint,
+    pub note: String,
+}
 
 /// Why an audit run failed.  Stored as a string so adding new variants is
 /// not a schema migration.
@@ -25,7 +32,7 @@ pub enum FailureType {
     /// Could not reach the gateway / parse its response.
     Fetch,
     /// STH signature did not verify against the network config.
-    SthSignature,
+    CheckpointSignature,
     /// Consistency proof did not link the previous STH to the new one.
     Consistency,
     /// New STH had `tree_size < last_known` — the operator rolled back.
@@ -44,7 +51,7 @@ impl FailureType {
     pub fn as_str(&self) -> &'static str {
         match self {
             FailureType::Fetch => "fetch",
-            FailureType::SthSignature => "sth_signature",
+            FailureType::CheckpointSignature => "checkpoint_signature",
             FailureType::Consistency => "consistency",
             FailureType::TreeSizeRegression => "tree_size_regression",
             FailureType::RootMismatch => "root_mismatch",
@@ -81,10 +88,19 @@ impl Storage {
     /// Persist a verified STH for `gateway_url`.  Returning `Ok(())` is the
     /// auditor's positive ack: this STH happened, this is the chain we're
     /// committing to.
-    pub async fn record_sth(&self, gateway_url: &str, sth: &SignedTreeHead) -> Result<()> {
-        // Keep the SQL schema; the former signed attestation column now stores
-        // the complete v2 checkpoint, including its key epoch.
-        let signed_json = serde_json::to_string(sth).context("serializing signed tree head")?;
+    pub async fn record_checkpoint(
+        &self,
+        gateway_url: &str,
+        sth: &VerifiedCheckpoint,
+        note: &str,
+    ) -> Result<()> {
+        // SQL names are internal; store the C2SP position, verified epoch and
+        // threshold freshness. Legacy checkpoint JSON is not accepted.
+        let signed_json = serde_json::to_string(&StoredCheckpoint {
+            verified: sth.clone(),
+            note: note.into(),
+        })
+        .context("serializing verified checkpoint")?;
         let now = unix_now() as i64;
 
         sqlx::query(
@@ -103,10 +119,10 @@ impl Storage {
             "#,
         )
         .bind(gateway_url)
-        .bind(&sth.tree_head.network_id)
-        .bind(sth.tree_head.tree_size as i64)
-        .bind(sth.tree_head.timestamp as i64)
-        .bind(&sth.tree_head.root_hash[..])
+        .bind(&sth.checkpoint.origin)
+        .bind(i64::try_from(sth.checkpoint.tree_size)?)
+        .bind(i64::try_from(sth.fresh_as_of)?)
+        .bind(&sth.checkpoint.root_hash[..])
         .bind(&signed_json)
         .bind(now)
         .execute(&self.pool)
@@ -117,7 +133,17 @@ impl Storage {
 
     /// Most-recent STH this auditor has accepted for `gateway_url`, or
     /// `None` if this is a fresh gateway.
-    pub async fn latest_sth(&self, gateway_url: &str) -> Result<Option<SignedTreeHead>> {
+    pub async fn latest_checkpoint(&self, gateway_url: &str) -> Result<Option<VerifiedCheckpoint>> {
+        Ok(self
+            .latest_stored_checkpoint(gateway_url)
+            .await?
+            .map(|stored| stored.verified))
+    }
+
+    pub async fn latest_stored_checkpoint(
+        &self,
+        gateway_url: &str,
+    ) -> Result<Option<StoredCheckpoint>> {
         let row = sqlx::query(
             r#"
             SELECT signed_attestation_json
@@ -135,16 +161,19 @@ impl Storage {
             return Ok(None);
         };
 
-        Self::row_to_sth(row).map(Some)
+        let signed_json: String = row.get("signed_attestation_json");
+        serde_json::from_str(&signed_json)
+            .context("deserializing stored C2SP checkpoint")
+            .map(Some)
     }
 
     /// STH at exactly `tree_size`, used to spot a root-hash mismatch when a
     /// gateway re-issues an STH for a tree size we already accepted.
-    pub async fn sth_at(
+    pub async fn checkpoint_at(
         &self,
         gateway_url: &str,
         tree_size: u64,
-    ) -> Result<Option<SignedTreeHead>> {
+    ) -> Result<Option<VerifiedCheckpoint>> {
         let row = sqlx::query(
             r#"
             SELECT signed_attestation_json
@@ -188,7 +217,10 @@ impl Storage {
 
     /// Last `limit` STHs across all gateways, newest first.  Used by
     /// `witness-auditor history` for a quick look at chain progress.
-    pub async fn recent_sths(&self, limit: usize) -> Result<Vec<(String, SignedTreeHead, u64)>> {
+    pub async fn recent_checkpoints(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(String, VerifiedCheckpoint, u64)>> {
         let rows = sqlx::query(
             r#"
             SELECT gateway_url, signed_attestation_json, audited_at
@@ -217,7 +249,7 @@ impl Storage {
             r#"
             SELECT gateway_url, failure_type, tree_size, detected_at, detail
             FROM audit_failures
-            ORDER BY detected_at DESC
+            ORDER BY detected_at DESC, id DESC
             LIMIT ?1
             "#,
         )
@@ -237,9 +269,11 @@ impl Storage {
             .collect())
     }
 
-    fn row_to_sth(row: sqlx::sqlite::SqliteRow) -> Result<SignedTreeHead> {
+    fn row_to_sth(row: sqlx::sqlite::SqliteRow) -> Result<VerifiedCheckpoint> {
         let signed_json: String = row.get("signed_attestation_json");
-        serde_json::from_str(&signed_json).context("deserializing v2 signed tree head")
+        let stored: StoredCheckpoint =
+            serde_json::from_str(&signed_json).context("deserializing stored C2SP checkpoint")?;
+        Ok(stored.verified)
     }
 }
 

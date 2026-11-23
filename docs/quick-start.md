@@ -25,7 +25,8 @@ Run these commands from the repository root:
 ./examples/start.sh
 ```
 
-`setup.sh` generates local witness keys and writes the example configuration.
+`setup.sh` generates local signer keys and a separate log key, then writes the
+example configuration. It refuses to replace an existing network.
 `start.sh` launches witnesses on ports `3001`–`3003` and the gateway on
 `http://localhost:8080`, setting the required
 `WITNESS_JOB_SIGNING_WINDOW_SECS` to 300 seconds unless you override it.

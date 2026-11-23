@@ -20,8 +20,8 @@ export type WitnessWireTypes =
   | AttestationEvent
   | AttestationJobResponse
   | AttestationJobStatus
-  | CheckpointSignRequest
-  | CheckpointState
+  | Checkpoint
+  | CheckpointResponse
   | ConsistencyProof
   | CreateAttestationRequest
   | KeyHistory
@@ -31,6 +31,7 @@ export type WitnessWireTypes =
   | LogCheckpointRef
   | LogConsistencyProof
   | LogInclusionProof
+  | LogInfo
   | MerkleProof
   | NetworkConfig
   | NetworkConfigPublic
@@ -43,16 +44,16 @@ export type WitnessWireTypes =
   | SignResponse
   | SignatureScheme
   | SignedAttestation
-  | SignedTreeHead
-  | SignerCheckpoint
   | TimePolicy
   | TransitionReason
-  | TreeHead
   | U64
   | VerificationWitnessInfo
+  | VerifiedCheckpoint
+  | VerifiedCosignature
   | VerifyRequest
   | VerifyResponse
   | WitnessInfo
+  | WitnessPolicy
   | WitnessSignature;
 /**
  * Durable lifecycle state of an attestation job.
@@ -129,31 +130,19 @@ export interface WitnessSignature {
   signed_at: U64;
   witness_id: string;
 }
-export interface CheckpointSignRequest {
-  consistency_proof: string[];
-  from_tree_size: U64;
-  tree_head: TreeHead;
-}
-export interface TreeHead {
-  key_epoch: U64;
-  network_id: string;
+export interface Checkpoint {
+  origin: string;
   root_hash: string;
-  /**
-   * Gateway-assigned Unix timestamp in seconds.
-   */
-  timestamp: U64;
   tree_size: U64;
 }
 /**
- * The last checkpoint a witness signed; size zero and zero root when empty.
+ * A C2SP checkpoint note, returned by `GET /v1/log/checkpoint[/{size}]`. Verify it with `verify_checkpoint` before trusting any of its contents.
  */
-export interface CheckpointState {
-  network_id: string;
-  root_hash: string;
-  tree_size: U64;
+export interface CheckpointResponse {
+  checkpoint: string;
 }
 /**
- * A bare RFC 9162 consistency proof between two log sizes, with no signed checkpoints attached (`GET /v1/log/consistency-proof`). Verify it with [`checkpoint_extends`] against roots you obtained elsewhere, for example a [`SignerCheckpoint`] and a verified [`SignedTreeHead`].
+ * A bare RFC 9162 consistency proof between two log sizes, with no signed checkpoints attached (`GET /v1/log/consistency-proof`). Verify it with [`checkpoint_extends`] against independently authenticated roots.
  */
 export interface ConsistencyProof {
   first: U64;
@@ -179,13 +168,24 @@ export interface KeyHistory {
 export interface NetworkVerificationConfig {
   id: string;
   key_epoch: U64;
+  log: LogInfo;
   signature_scheme?: SignatureScheme & string;
   threshold: number;
   time_policy?: TimePolicy;
   witnesses: VerificationWitnessInfo[];
 }
 /**
- * Limits the difference between signer-attested and gateway-assigned times.
+ * An immutable C2SP log origin and its Ed25519 key for this key epoch.
+ */
+export interface LogInfo {
+  origin: string;
+  /**
+   * Ed25519 public key (32 bytes, hex encoded).
+   */
+  public_key: string;
+}
+/**
+ * Bounds receipt timestamp skew and future checkpoint cosignature timestamps.
  */
 export interface TimePolicy {
   max_skew_secs?: U64;
@@ -223,22 +223,19 @@ export interface LogCheckpointRef {
 }
 export interface KeySet {
   key_epoch: U64;
+  log_public_key: string;
   threshold: number;
   witnesses: VerificationWitnessInfo[];
 }
 export interface LogConsistencyProof {
   hashes: string[];
-  new_sth: SignedTreeHead;
-  old_sth: SignedTreeHead;
-}
-export interface SignedTreeHead {
-  signatures: WitnessSignature[];
-  tree_head: TreeHead;
+  new_checkpoint: string;
+  old_checkpoint: string;
 }
 export interface LogInclusionProof {
   audit_path: string[];
+  checkpoint: string;
   leaf_index: U64;
-  sth: SignedTreeHead;
   tree_size: U64;
 }
 /**
@@ -269,6 +266,7 @@ export interface MerkleProof {
 export interface NetworkConfig {
   id: string;
   key_epoch: U64;
+  log: LogInfo;
   signature_scheme?: SignatureScheme & string;
   threshold: number;
   time_policy?: TimePolicy;
@@ -298,9 +296,13 @@ export interface ProofBundle {
 }
 export interface ProofBundleVerification {
   /**
-   * Whether inclusion was authenticated by a compromise transition rather than a signed tree head. In that case, do not trust the receipt's signer clock readings as evidence of time.
+   * Whether inclusion was authenticated by a compromise transition rather than a signed checkpoint. In that case, do not trust the receipt's signer clock readings as evidence of time.
    */
   anchored_by_key_transition: boolean;
+  /**
+   * Threshold-th newest signer cosignature time from a verified checkpoint.
+   */
+  checkpoint_fresh_as_of?: U64 | null;
   /**
    * Latest counted signer time for a non-compromised epoch, or the authenticated transition's effective time for an anchored receipt.
    */
@@ -330,19 +332,25 @@ export interface SignRequest {
   attestation: Attestation;
 }
 /**
- * Witness response to a receipt or checkpoint signing request.
+ * Witness response to a receipt signing request.
  */
 export interface SignResponse {
   signature: string;
   signed_at: U64;
   witness_id: string;
 }
-/**
- * The latest checkpoint one signer signed, as published by that signer at `GET /v1/checkpoint`. It is evidence of what that signer saw, independent of what the gateway serves.
- */
-export interface SignerCheckpoint {
-  signature: WitnessSignature;
-  tree_head: TreeHead;
+export interface VerifiedCheckpoint {
+  checkpoint: Checkpoint;
+  cosignatures: VerifiedCosignature[];
+  /**
+   * The threshold-th newest cosignature timestamp from the selected epoch.
+   */
+  fresh_as_of: U64;
+  key_epoch: U64;
+}
+export interface VerifiedCosignature {
+  name: string;
+  timestamp: U64;
 }
 export interface VerifyRequest {
   attestation: SignedAttestation;
@@ -353,4 +361,11 @@ export interface VerifyResponse {
   signed_at_latest?: U64 | null;
   valid: boolean;
   verified_signatures: number;
+}
+export interface WitnessPolicy {
+  threshold: number;
+  /**
+   * C2SP verifier keys for timestamped Ed25519 cosignatures.
+   */
+  witnesses: string[];
 }

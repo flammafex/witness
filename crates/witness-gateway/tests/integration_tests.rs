@@ -1,4 +1,10 @@
-use axum::{http::StatusCode, response::IntoResponse, routing::get, routing::post, Json, Router};
+use axum::{
+    http::{header::CONTENT_TYPE, StatusCode},
+    response::IntoResponse,
+    routing::get,
+    routing::post,
+    Json, Router,
+};
 use futures_util::{SinkExt, StreamExt};
 use ipnet::IpNet;
 use std::sync::{Arc, Mutex};
@@ -7,20 +13,21 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 use witness_core::{
-    checkpoint_extends, encode_public_key, generate_keypair,
-    merkle::{merkle_tree_hash, verify_consistency},
-    receipt_leaf, sign_checkpoint, sign_receipt, verify_signed_tree_head, AttestationBatch,
-    AttestationJobResponse, CheckpointSignRequest, CheckpointState, ConsistencyProof, KeyHistory,
-    LogInclusionProof, NetworkConfig, NetworkConfigPublic, ProofBundle, SignRequest, SignResponse,
-    SignatureScheme, SignedAttestation, SignedTreeHead, TreeHead, VerifyResponse, WitnessInfo,
-    WitnessSignature,
+    checkpoint_extends, cosign, encode_public_key, generate_keypair, log_signature,
+    merkle::{empty_root, merkle_tree_hash, verify_consistency},
+    receipt_leaf, sign_receipt, signed_checkpoint_note,
+    tlog_witness::{AddCheckpointRequest, CONFLICT_CONTENT_TYPE},
+    verify_checkpoint_with_config, AttestationBatch, AttestationJobResponse, Checkpoint,
+    CheckpointResponse, ConsistencyProof, KeyHistory, LogInclusionProof, LogInfo, NetworkConfig,
+    NetworkConfigPublic, Note, ProofBundle, SignRequest, SignResponse, SignatureScheme,
+    SignedAttestation, VerifiedCheckpoint, VerifyResponse, WitnessInfo,
 };
 use witness_gateway::batch_manager::{BatchManager, DEFAULT_CHECKPOINT_REFRESH_SECS};
 use witness_gateway::epoch::epoch_secs;
 use witness_gateway::node_client::NodeClient;
 use witness_gateway::reconciler::{AttestationWorker, Reconciler};
 use witness_gateway::server::{GatewayServer, ReadRateLimits};
-use witness_gateway::storage::Storage;
+use witness_gateway::storage::{Storage, StoredCheckpoint};
 use witness_gateway::AttestationJobPolicy;
 
 #[test]
@@ -35,6 +42,9 @@ fn bls_network_config_is_rejected_by_core() {
 
     assert!(serde_json::from_value::<NetworkConfig>(config).is_err());
 }
+
+const WITNESS_ID: &str = "test-witness-1";
+const ORIGIN: &str = "test.example/log";
 
 fn get_metrics_handle() -> metrics_exporter_prometheus::PrometheusHandle {
     static HANDLE: std::sync::OnceLock<metrics_exporter_prometheus::PrometheusHandle> =
@@ -64,48 +74,60 @@ struct TestApp {
     storage: Arc<Storage>,
     config: Arc<NetworkConfig>,
     checkpoint: Arc<Mutex<MockCheckpoint>>,
+    log_key: ed25519_dalek::SigningKey,
+    witness_key: Arc<ed25519_dalek::SigningKey>,
 }
 
-#[derive(Default)]
+/// A stateful C2SP `tlog-witness` fake served over HTTP.
 struct MockCheckpoint {
-    state: Option<CheckpointState>,
-    requests: Vec<CheckpointSignRequest>,
+    state: (u64, [u8; 32]),
+    requests: Vec<AddCheckpointRequest>,
+}
+
+impl Default for MockCheckpoint {
+    fn default() -> Self {
+        Self {
+            state: (0, empty_root()),
+            requests: Vec::new(),
+        }
+    }
 }
 
 impl MockCheckpoint {
-    fn sign(
-        &mut self,
-        request: CheckpointSignRequest,
-        key: &ed25519_dalek::SigningKey,
-    ) -> axum::response::Response {
+    fn cosign(&mut self, body: &str, key: &ed25519_dalek::SigningKey) -> axum::response::Response {
+        let Ok(request) = AddCheckpointRequest::parse(body) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
         self.requests.push(request.clone());
-        let head = request.tree_head;
-        let state = self.state.get_or_insert_with(|| CheckpointState {
-            network_id: head.network_id.clone(),
-            tree_size: 0,
-            root_hash: [0; 32],
-        });
-        if request.from_tree_size != state.tree_size {
-            return (StatusCode::CONFLICT, Json(state.clone())).into_response();
+        let note = Note::parse(&request.checkpoint).unwrap();
+        let checkpoint = Checkpoint::from_note_text(&note.text).unwrap();
+        let (size, root) = self.state;
+        if request.old_size != size {
+            return (
+                StatusCode::CONFLICT,
+                [(CONTENT_TYPE, CONFLICT_CONTENT_TYPE)],
+                format!("{size}\n"),
+            )
+                .into_response();
         }
-        if !verify_consistency(
-            state.tree_size,
-            head.tree_size,
-            &state.root_hash,
-            &head.root_hash,
-            &request.consistency_proof,
-        ) {
+        let consistent = if size == 0 {
+            request.consistency_proof.is_empty()
+        } else {
+            verify_consistency(
+                size,
+                checkpoint.tree_size,
+                &root,
+                &checkpoint.root_hash,
+                &request.consistency_proof,
+            )
+        };
+        if !consistent {
             return StatusCode::UNPROCESSABLE_ENTITY.into_response();
         }
-        state.tree_size = head.tree_size;
-        state.root_hash = head.root_hash;
-        let signed_at = head.timestamp + 1;
-        Json(SignResponse {
-            witness_id: "test-witness-1".to_string(),
-            signed_at,
-            signature: sign_checkpoint(&head, signed_at, key),
-        })
-        .into_response()
+        self.state = (checkpoint.tree_size, checkpoint.root_hash);
+        cosign(&checkpoint, WITNESS_ID, epoch_secs(), key)
+            .to_line()
+            .into_response()
     }
 }
 
@@ -169,6 +191,8 @@ impl TestApp {
     ) -> Self {
         let (signing_key, verifying_key) = generate_keypair();
         let signing_key = Arc::new(signing_key);
+        let witness_key = signing_key.clone();
+        let (log_key, log_public_key) = generate_keypair();
 
         let witness_cancel = CancellationToken::new();
         let witness_cancel_clone = witness_cancel.clone();
@@ -192,7 +216,7 @@ impl TestApp {
                                 vec![0; 64]
                             };
                             Json(SignResponse {
-                                witness_id: "test-witness-1".to_string(),
+                                witness_id: WITNESS_ID.to_string(),
                                 signed_at,
                                 signature,
                             })
@@ -200,11 +224,11 @@ impl TestApp {
                     }),
                 )
                 .route(
-                    "/v1/checkpoint",
-                    post(move |Json(req): Json<CheckpointSignRequest>| {
+                    "/add-checkpoint",
+                    post(move |body: String| {
                         let checkpoint = checkpoint_for_witness.clone();
                         let key = signing_key.clone();
-                        async move { checkpoint.lock().unwrap().sign(req, &key) }
+                        async move { checkpoint.lock().unwrap().cosign(&body, &key) }
                     }),
                 )
                 .route("/health", get(|| async { "ok" }));
@@ -228,8 +252,12 @@ impl TestApp {
         let network_config = Arc::new(NetworkConfig {
             id: "test-network".to_string(),
             key_epoch: 7,
+            log: LogInfo {
+                origin: ORIGIN.into(),
+                public_key: encode_public_key(&log_public_key),
+            },
             witnesses: vec![WitnessInfo {
-                id: "test-witness-1".to_string(),
+                id: WITNESS_ID.to_string(),
                 pubkey: encode_public_key(&verifying_key),
                 endpoint: format!("http://127.0.0.1:{}", witness_port),
                 auth_token: Some("test-auth-token".to_string()),
@@ -303,6 +331,8 @@ impl TestApp {
             storage,
             config: network_config,
             checkpoint,
+            log_key,
+            witness_key,
         }
     }
 
@@ -311,6 +341,7 @@ impl TestApp {
             self.config.clone(),
             self.storage.clone(),
             Arc::new(NodeClient::new()),
+            self.log_key.clone(),
             Duration::from_secs(60),
         )
     }
@@ -334,47 +365,48 @@ impl TestApp {
         (batch_id, batch.merkle_root)
     }
 
-    // Seed a valid checkpoint at a known age without waiting for wall time.
-    async fn seed_checkpoint(&self, timestamp: u64) -> SignedTreeHead {
+    // Seed a valid checkpoint at a known age without waiting for wall time:
+    // cosign it directly with the mock witness's key and bring the mock's
+    // state to the same tree.
+    async fn seed_checkpoint(&self, fresh_as_of: u64) -> StoredCheckpoint {
         let receipt = self.confirm_receipt(&hex::encode([1; 32])).await;
         let (batch_id, root_hash) = self.close_batch(&[receipt]).await;
-        let tree_head = TreeHead {
-            network_id: self.config.id.clone(),
-            key_epoch: self.config.key_epoch,
+        let checkpoint = Checkpoint {
+            origin: self.config.log.origin.clone(),
             tree_size: 1,
-            timestamp,
             root_hash,
         };
-        let SignResponse {
-            witness_id,
-            signed_at,
-            signature,
-        } = NodeClient::new()
-            .request_checkpoint_signature(
-                &self.config.witnesses[0],
-                &CheckpointSignRequest {
-                    tree_head: tree_head.clone(),
-                    from_tree_size: 0,
-                    consistency_proof: Vec::new(),
-                },
-            )
-            .await
-            .unwrap();
-        let sth = SignedTreeHead {
-            tree_head,
-            signatures: vec![WitnessSignature {
-                witness_id,
-                signed_at,
-                signature,
-            }],
+        let note = signed_checkpoint_note(
+            &checkpoint,
+            log_signature(&checkpoint, &self.log_key),
+            vec![cosign(
+                &checkpoint,
+                WITNESS_ID,
+                fresh_as_of,
+                &self.witness_key,
+            )],
+        );
+        self.checkpoint.lock().unwrap().state = (1, root_hash);
+        let stored = StoredCheckpoint {
+            tree_size: 1,
+            root_hash,
+            key_epoch: self.config.key_epoch,
+            fresh_as_of,
+            note,
         };
-        assert!(self.storage.store_sth(&sth, batch_id).await.unwrap());
-        sth
+        assert!(self
+            .storage
+            .store_checkpoint(&self.config.id, &stored, batch_id)
+            .await
+            .unwrap());
+        stored
     }
 
-    async fn latest_sth(&self) -> SignedTreeHead {
-        self.client
-            .get(format!("{}/v1/log/sth", self.gateway_url))
+    /// Latest checkpoint note from both the JSON and the plain-text routes.
+    async fn latest_checkpoint(&self) -> String {
+        let json: CheckpointResponse = self
+            .client
+            .get(format!("{}/v1/log/checkpoint", self.gateway_url))
             .send()
             .await
             .unwrap()
@@ -382,7 +414,30 @@ impl TestApp {
             .unwrap()
             .json()
             .await
+            .unwrap();
+        let text = self
+            .client
+            .get(format!("{}/checkpoint", self.gateway_url))
+            .send()
+            .await
             .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(text, json.checkpoint);
+        json.checkpoint
+    }
+
+    fn verify(&self, note: &str) -> VerifiedCheckpoint {
+        verify_checkpoint_with_config(
+            note,
+            &self.config.verification_config().unwrap(),
+            epoch_secs(),
+            None,
+        )
+        .unwrap()
     }
 
     async fn confirm_receipt(&self, hash: &str) -> SignedAttestation {
@@ -719,12 +774,9 @@ async fn checkpoint_retries_node_prefix_and_proves_the_receipt_leaf() {
     let first_hash = hex::encode([1; 32]);
     let first = app.confirm_receipt(&first_hash).await;
     let first_leaf = receipt_leaf(&first.attestation);
-    app.checkpoint.lock().unwrap().state = Some(CheckpointState {
-        network_id: app.config.id.clone(),
-        tree_size: 1,
-        root_hash: merkle_tree_hash(&[first_leaf]),
-    });
+    app.checkpoint.lock().unwrap().state = (1, merkle_tree_hash(&[first_leaf]));
     let pin = app.config.verification_config().unwrap();
+    let history = KeyHistory::single(pin.clone()).verify(&pin).unwrap();
 
     let unlogged: ProofBundle = app
         .client
@@ -738,7 +790,7 @@ async fn checkpoint_retries_node_prefix_and_proves_the_receipt_leaf() {
         .await
         .unwrap();
     assert!(unlogged.log_inclusion.is_none());
-    witness_core::verify_proof_bundle_with_config(&unlogged, &pin).unwrap();
+    witness_core::verify_proof_bundle_with_config(&unlogged, &pin, epoch_secs(), None).unwrap();
 
     let second_hash = hex::encode([2; 32]);
     let second = app.confirm_receipt(&second_hash).await;
@@ -753,14 +805,14 @@ async fn checkpoint_retries_node_prefix_and_proves_the_receipt_leaf() {
     {
         let mock = app.checkpoint.lock().unwrap();
         assert_eq!(mock.requests.len(), 2, "409 should retry exactly once");
-        assert_eq!(mock.requests[0].from_tree_size, 0);
+        assert_eq!(mock.requests[0].old_size, 0);
         assert!(mock.requests[0].consistency_proof.is_empty());
-        assert_eq!(mock.requests[1].from_tree_size, 1);
+        assert_eq!(mock.requests[1].old_size, 1);
         assert_eq!(
             mock.requests[1].consistency_proof,
             witness_core::merkle::consistency_path(1, &leaves).unwrap()
         );
-        assert_eq!(mock.requests[0].tree_head, mock.requests[1].tree_head);
+        assert_eq!(mock.requests[0].checkpoint, mock.requests[1].checkpoint);
     }
 
     let batch_id = app
@@ -788,14 +840,20 @@ async fn checkpoint_retries_node_prefix_and_proves_the_receipt_leaf() {
         .unwrap();
     assert_eq!(proof.tree_size, 3);
     assert_eq!(proof.leaf_index, 1);
-    assert_eq!(proof.sth.tree_head.key_epoch, 7);
-    assert_eq!(proof.sth.tree_head.root_hash, root);
-    assert_eq!(
-        proof.sth.signatures[0].signed_at,
-        proof.sth.tree_head.timestamp + 1
-    );
-    witness_core::verify_log_inclusion(&proof, leaves[1], &pin).unwrap();
-    assert!(witness_core::verify_log_inclusion(&proof, second.attestation.hash, &pin).is_err());
+    let now = epoch_secs();
+    let verified =
+        witness_core::verify_log_inclusion(&proof, leaves[1], &history, now, None).unwrap();
+    assert_eq!(verified.key_epoch, 7);
+    assert_eq!(verified.checkpoint.root_hash, root);
+    assert_eq!(verified.checkpoint.origin, ORIGIN);
+    assert!(witness_core::verify_log_inclusion(
+        &proof,
+        second.attestation.hash,
+        &history,
+        now,
+        None
+    )
+    .is_err());
 
     let fourth = app.confirm_receipt(&hex::encode([4; 32])).await;
     manager.run_once().await.unwrap();
@@ -803,9 +861,10 @@ async fn checkpoint_retries_node_prefix_and_proves_the_receipt_leaf() {
         let mock = app.checkpoint.lock().unwrap();
         assert_eq!(mock.requests.len(), 3);
         let request = &mock.requests[2];
-        assert_eq!(request.from_tree_size, 3);
+        assert_eq!(request.old_size, 3);
+        let note = Note::parse(&request.checkpoint).unwrap();
         assert_eq!(
-            request.tree_head.root_hash,
+            Checkpoint::from_note_text(&note.text).unwrap().root_hash,
             merkle_tree_hash(&[
                 leaves[0],
                 leaves[1],
@@ -828,7 +887,7 @@ async fn checkpoint_retries_node_prefix_and_proves_the_receipt_leaf() {
         .json()
         .await
         .unwrap();
-    witness_core::verify_log_consistency(&consistency, &pin).unwrap();
+    witness_core::verify_log_consistency(&consistency, &history, now, None).unwrap();
 
     let bundle: ProofBundle = app
         .client
@@ -842,9 +901,11 @@ async fn checkpoint_retries_node_prefix_and_proves_the_receipt_leaf() {
         .await
         .unwrap();
     assert_eq!(bundle.signed_attestation, second);
-    let verified = witness_core::verify_proof_bundle_with_config(&bundle, &pin).unwrap();
+    let verified =
+        witness_core::verify_proof_bundle_with_config(&bundle, &pin, epoch_secs(), None).unwrap();
     assert_eq!(verified.log_tree_size, Some(4));
     assert_eq!(verified.log_leaf_index, Some(1));
+    assert!(verified.checkpoint_fresh_as_of.is_some());
     assert_eq!(
         verified.existed_no_later_than,
         second.attestation.timestamp + 1
@@ -854,33 +915,39 @@ async fn checkpoint_retries_node_prefix_and_proves_the_receipt_leaf() {
 #[tokio::test]
 async fn idle_tick_refreshes_stale_checkpoint_and_serves_its_replacement() {
     let app = TestApp::new().await;
-    let old_timestamp = epoch_secs() - DEFAULT_CHECKPOINT_REFRESH_SECS - 1;
-    let old = app.seed_checkpoint(old_timestamp).await;
-    assert_eq!(app.latest_sth().await, old);
+    let old = app
+        .seed_checkpoint(epoch_secs() - DEFAULT_CHECKPOINT_REFRESH_SECS - 1)
+        .await;
+    assert_eq!(app.latest_checkpoint().await, old.note);
 
     let manager = app.batch_manager();
     manager.run_once().await.unwrap();
 
-    let refreshed = app.latest_sth().await;
-    assert_eq!(refreshed.tree_size(), old.tree_size());
-    assert_eq!(refreshed.root_hash(), old.root_hash());
-    assert!(refreshed.tree_head.timestamp > old.tree_head.timestamp);
-    verify_signed_tree_head(&refreshed, &app.config.verification_config().unwrap()).unwrap();
+    let refreshed_note = app.latest_checkpoint().await;
+    let refreshed = app.verify(&refreshed_note);
+    assert_eq!(refreshed.checkpoint.tree_size, old.tree_size);
+    assert_eq!(refreshed.checkpoint.root_hash, old.root_hash);
+    assert!(refreshed.fresh_as_of > old.fresh_as_of);
     assert_eq!(
         app.storage
-            .get_sth(&app.config.id, old.tree_size())
+            .get_checkpoint(&app.config.id, old.tree_size)
             .await
-            .unwrap(),
-        Some(refreshed.clone())
+            .unwrap()
+            .unwrap()
+            .note,
+        refreshed_note
     );
 
     manager.run_once().await.unwrap();
     let mock = app.checkpoint.lock().unwrap();
-    assert_eq!(mock.requests.len(), 2, "only seed and refresh should sign");
-    let request = &mock.requests[1];
-    assert_eq!(request.from_tree_size, old.tree_size());
+    assert_eq!(
+        mock.requests.len(),
+        1,
+        "only the refresh should be cosigned"
+    );
+    let request = &mock.requests[0];
+    assert_eq!(request.old_size, old.tree_size);
     assert!(request.consistency_proof.is_empty());
-    assert_eq!(request.tree_head, refreshed.tree_head);
 }
 
 #[tokio::test]
@@ -892,13 +959,18 @@ async fn zero_interval_disables_refresh_but_not_new_checkpoints() {
     let manager = app.batch_manager().with_checkpoint_refresh(Duration::ZERO);
 
     manager.run_once().await.unwrap();
-    assert_eq!(app.latest_sth().await, old);
-    assert_eq!(app.checkpoint.lock().unwrap().requests.len(), 1);
+    assert_eq!(app.latest_checkpoint().await, old.note);
+    assert_eq!(app.checkpoint.lock().unwrap().requests.len(), 0);
 
     app.confirm_receipt(&hex::encode([2; 32])).await;
     manager.run_once().await.unwrap();
-    assert_eq!(app.latest_sth().await.tree_size(), 2);
-    assert_eq!(app.checkpoint.lock().unwrap().requests.len(), 2);
+    assert_eq!(
+        app.verify(&app.latest_checkpoint().await)
+            .checkpoint
+            .tree_size,
+        2
+    );
+    assert_eq!(app.checkpoint.lock().unwrap().requests.len(), 1);
 }
 
 #[tokio::test]
@@ -908,8 +980,8 @@ async fn idle_tick_does_not_refresh_before_the_interval() {
 
     app.batch_manager().run_once().await.unwrap();
 
-    assert_eq!(app.latest_sth().await, fresh);
-    assert_eq!(app.checkpoint.lock().unwrap().requests.len(), 1);
+    assert_eq!(app.latest_checkpoint().await, fresh.note);
+    assert_eq!(app.checkpoint.lock().unwrap().requests.len(), 0);
 }
 
 #[tokio::test]
@@ -925,24 +997,31 @@ async fn bare_consistency_proofs_cover_arbitrary_closed_log_sizes() {
     }
     app.close_batch(&receipts[3..]).await;
 
-    let latest = app.latest_sth().await;
-    assert_eq!(latest.tree_size(), 3);
+    let latest = app.verify(&app.latest_checkpoint().await);
+    assert_eq!(latest.checkpoint.tree_size, 3);
     for size in [1, 2, 4, 5] {
         assert!(app
             .storage
-            .get_sth(&app.config.id, size)
+            .get_checkpoint(&app.config.id, size)
             .await
             .unwrap()
             .is_none());
+        let response = app
+            .client
+            .get(format!("{}/v1/log/checkpoint/{size}", app.gateway_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 404);
     }
     let leaves: Vec<_> = receipts
         .iter()
         .map(|r| receipt_leaf(&r.attestation))
         .collect();
-    let head = |size: usize| TreeHead {
+    let head = |size: usize| Checkpoint {
+        origin: ORIGIN.into(),
         tree_size: size as u64,
         root_hash: merkle_tree_hash(&leaves[..size]),
-        ..latest.tree_head.clone()
     };
     for (first, second) in [(1, 2), (2, 3), (3, 5), (4, 5), (2, 2), (5, 5)] {
         let proof: ConsistencyProof = app
@@ -995,23 +1074,28 @@ async fn bare_consistency_proofs_cover_arbitrary_closed_log_sizes() {
 async fn checkpoint_fork_refusal_does_not_count_toward_quorum() {
     let app = TestApp::new().await;
     app.confirm_receipt(&hex::encode([1; 32])).await;
-    app.checkpoint.lock().unwrap().state = Some(CheckpointState {
-        network_id: app.config.id.clone(),
-        tree_size: 1,
-        root_hash: [0; 32],
-    });
+    app.checkpoint.lock().unwrap().state = (1, [0; 32]);
     assert!(app.batch_manager().run_once().await.is_err());
     assert!(app
         .storage
-        .get_latest_sth(&app.config.id)
+        .get_latest_checkpoint(&app.config.id)
         .await
         .unwrap()
         .is_none());
+    assert_eq!(
+        app.client
+            .get(format!("{}/checkpoint", app.gateway_url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
     let mock = app.checkpoint.lock().unwrap();
     assert_eq!(mock.requests.len(), 2, "do not retry a 422 refusal");
-    assert_eq!(mock.requests[1].from_tree_size, 1);
+    assert_eq!(mock.requests[1].old_size, 1);
     assert!(mock.requests[1].consistency_proof.is_empty());
-    assert_eq!(mock.state.as_ref().unwrap().root_hash, [0; 32]);
+    assert_eq!(mock.state.1, [0; 32]);
 }
 
 #[tokio::test]
@@ -1094,6 +1178,10 @@ async fn startup_refuses_a_valid_key_history_ahead_of_network_epoch() {
     let config = Arc::new(NetworkConfig {
         id: "startup-network".into(),
         key_epoch: 8,
+        log: LogInfo {
+            origin: ORIGIN.into(),
+            public_key: encode_public_key(&generate_keypair().1),
+        },
         witnesses: vec![WitnessInfo {
             id: "w1".into(),
             pubkey: encode_public_key(&verify_key),
@@ -1128,6 +1216,7 @@ async fn startup_refuses_a_valid_key_history_ahead_of_network_epoch() {
             key_epoch: 9,
             witnesses: pin.witnesses.clone(),
             threshold: 1,
+            log_public_key: pin.log.public_key.clone(),
         },
         effective_at: 100,
         reason: TransitionReason::Routine,

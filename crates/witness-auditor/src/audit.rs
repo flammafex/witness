@@ -1,70 +1,87 @@
+use crate::{
+    client::GatewayClient,
+    storage::{unix_now, FailureType, Storage},
+};
 use anyhow::Result;
 use reqwest::Url;
-use serde_json::{json, Value};
-use std::cmp::Ordering;
 use std::str::FromStr;
-use tracing::{info, warn};
 use witness_core::{
-    checkpoint_extends, checkpoints_conflict, verify_log_consistency_with, verify_signed_tree_head,
-    verify_signer_checkpoint, NetworkVerificationConfig, SignedTreeHead, SignerCheckpoint,
-    TransitionReason, TreeHead, VerifiedKeyHistory, WitnessError,
+    checkpoint_extends, checkpoints_conflict, cosigner_vkey, decode_public_key, note::Vkey,
+    verify_checkpoint, verify_log_consistency, verify_witness_checkpoint,
+    NetworkVerificationConfig, VerifiedCheckpoint, VerifiedKeyHistory, WitnessPolicy,
 };
-
-use crate::client::GatewayClient;
-use crate::storage::{unix_now, FailureType, Storage};
 
 pub const DEFAULT_MAX_CHECKPOINT_AGE_SECS: u64 = 3600;
 
-/// An independently configured signer ID and public HTTP(S) base URL.
 #[derive(Debug, Clone)]
 pub struct SignerEndpoint {
     id: String,
     base_url: Url,
 }
 
+fn endpoint(value: &str) -> Result<(String, Url)> {
+    let (id, url) = value
+        .split_once('=')
+        .ok_or_else(|| anyhow::anyhow!("expected ID=URL"))?;
+    anyhow::ensure!(!id.is_empty(), "empty identity");
+    let url = Url::parse(url)?;
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "expected HTTP(S) base URL without credentials, query or fragment"
+    );
+    Ok((id.into(), url))
+}
+
 impl FromStr for SignerEndpoint {
     type Err = anyhow::Error;
-
     fn from_str(value: &str) -> Result<Self> {
-        let (id, url) = value
-            .split_once('=')
-            .ok_or_else(|| anyhow::anyhow!("expected ID=URL"))?;
-        anyhow::ensure!(!id.is_empty(), "signer ID must not be empty");
-        let base_url = Url::parse(url)?;
-        anyhow::ensure!(
-            matches!(base_url.scheme(), "http" | "https")
-                && base_url.has_host()
-                && base_url.username().is_empty()
-                && base_url.password().is_none()
-                && base_url.query().is_none()
-                && base_url.fragment().is_none(),
-            "signer URL must be a public HTTP(S) base URL without credentials, query or fragment"
-        );
+        let (id, base_url) = endpoint(value)?;
+        Ok(Self { id, base_url })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MonitorWitness {
+    vkey: Vkey,
+    base_url: Url,
+}
+
+impl FromStr for MonitorWitness {
+    type Err = anyhow::Error;
+    fn from_str(value: &str) -> Result<Self> {
+        // Vkeys contain base64 padding; URLs can also contain '=' in paths.
+        let separator = value
+            .find("=http")
+            .ok_or_else(|| anyhow::anyhow!("expected VKEY=URL"))?;
+        let (key, rest) = value.split_at(separator);
+        let url = &rest[1..];
+        let (_, base_url) = endpoint(&format!("witness={url}"))?;
         Ok(Self {
-            id: id.into(),
+            vkey: Vkey::parse(key)?,
             base_url,
         })
     }
 }
 
-/// One audit tick result.
 pub enum TickResult {
-    /// Nothing new — the latest STH matches what we already have.
     NoChange,
-    /// A new (or changed) STH was found and verified.
-    NewSth(SignedTreeHead),
-    /// The tick failed; a failure has been recorded.
+    NewCheckpoint(VerifiedCheckpoint),
     Failed,
 }
 
-/// Core auditor logic: poll a gateway, verify STH signatures and consistency
-/// proofs, and persist the chain.
 pub struct Auditor {
     gateway_url: String,
     client: GatewayClient,
     storage: Storage,
     pinned_config: NetworkVerificationConfig,
     signers: Vec<SignerEndpoint>,
+    monitors: Vec<MonitorWitness>,
+    policy: Option<WitnessPolicy>,
     max_checkpoint_age_secs: u64,
 }
 
@@ -74,465 +91,256 @@ impl Auditor {
         storage: Storage,
         pinned_config: NetworkVerificationConfig,
     ) -> Self {
-        let client = GatewayClient::new(gateway_url);
         Self {
-            gateway_url: gateway_url.to_string(),
-            client,
+            gateway_url: gateway_url.into(),
+            client: GatewayClient::new(gateway_url),
             storage,
             pinned_config,
-            signers: Vec::new(),
+            signers: vec![],
+            monitors: vec![],
+            policy: None,
             max_checkpoint_age_secs: DEFAULT_MAX_CHECKPOINT_AGE_SECS,
         }
     }
-
     pub fn with_signers(mut self, signers: Vec<SignerEndpoint>) -> Self {
         self.signers = signers;
         self
     }
-
-    /// Set the checkpoint freshness limit in seconds; zero disables the check.
+    pub fn with_monitor_witnesses(mut self, monitors: Vec<MonitorWitness>) -> Self {
+        self.monitors = monitors;
+        self
+    }
+    pub fn with_witness_policy(mut self, policy: Option<WitnessPolicy>) -> Self {
+        self.policy = policy;
+        self
+    }
     pub fn with_max_checkpoint_age(mut self, seconds: u64) -> Self {
         self.max_checkpoint_age_secs = seconds;
         self
     }
-
-    /// Perform a single audit cycle.
+    async fn fail(
+        &self,
+        kind: FailureType,
+        size: Option<u64>,
+        detail: String,
+    ) -> Result<TickResult> {
+        self.storage
+            .record_failure(&self.gateway_url, kind, size, &detail)
+            .await?;
+        Ok(TickResult::Failed)
+    }
     pub async fn tick(&self) -> Result<TickResult> {
-        let latest = match self.client.get_latest_sth().await {
-            Ok(sth) => sth,
-            Err(e) => {
-                let detail = format!("Failed to fetch latest STH: {}", e);
-                warn!("{}", detail);
-                self.storage
-                    .record_failure(&self.gateway_url, FailureType::Fetch, None, &detail)
-                    .await?;
-                return Ok(TickResult::Failed);
-            }
+        let note = match self.client.get_latest_checkpoint().await {
+            Ok(note) => note,
+            Err(e) => return self.fail(FailureType::Fetch, None, format!("{e:#}")).await,
         };
-
-        let raw_history = match self.client.key_history().await {
+        let raw = match self.client.key_history().await {
+            Ok(history) => history,
+            Err(e) => return self.fail(FailureType::Fetch, None, format!("{e:#}")).await,
+        };
+        let history = match raw.verify(&self.pinned_config) {
             Ok(history) => history,
             Err(e) => {
                 return self
-                    .fail(&latest, FailureType::Fetch, format!("{e:#}"))
+                    .fail(FailureType::CheckpointSignature, None, e.to_string())
                     .await
             }
         };
-        let history = match raw_history.verify(&self.pinned_config) {
-            Ok(history) => history,
+        let now = unix_now();
+        let latest = match verify_checkpoint(&note, &history, now, self.policy.as_ref()) {
+            Ok(latest) => latest,
             Err(e) => {
                 return self
-                    .fail(
-                        &latest,
-                        FailureType::SthSignature,
-                        format!("Key history verification failed: {e}"),
-                    )
-                    .await;
+                    .fail(FailureType::CheckpointSignature, None, e.to_string())
+                    .await
             }
         };
-        if let Err(e) = checkpoint_config(&history, latest.tree_head.key_epoch)
-            .and_then(|cfg| verify_signed_tree_head(&latest, cfg))
+        let size = Some(latest.checkpoint.tree_size);
+        if self.max_checkpoint_age_secs != 0
+            && now.saturating_sub(latest.fresh_as_of) > self.max_checkpoint_age_secs
         {
-            let detail = format!("STH signature verification failed: {}", e);
-            warn!("{}", detail);
-            self.storage
-                .record_failure(
-                    &self.gateway_url,
-                    FailureType::SthSignature,
-                    Some(latest.tree_head.tree_size),
-                    &detail,
-                )
-                .await?;
+            return self.fail(FailureType::StaleCheckpoint, size, note).await;
+        }
+        if !self.check_monitors(&latest, &note, &history, now).await? {
             return Ok(TickResult::Failed);
         }
-
-        let now = unix_now();
-        let age = now.saturating_sub(latest.tree_head.timestamp);
-        let stale = self.is_stale(age);
-        if stale {
-            self.record_checkpoint_anomaly(
-                &latest,
-                FailureType::StaleCheckpoint,
-                format!(
-                    "Gateway checkpoint is {age}s old (maximum {}s)",
-                    self.max_checkpoint_age_secs
-                ),
-                json!({
-                    "gateway_sth": latest, "checkpoint_age_secs": age,
-                    "max_checkpoint_age_secs": self.max_checkpoint_age_secs
-                }),
-            )
+        if let Some(stored) = self
+            .storage
+            .latest_stored_checkpoint(&self.gateway_url)
+            .await?
+        {
+            let prev = stored.verified;
+            if latest.checkpoint.tree_size < prev.checkpoint.tree_size {
+                return self.fail(FailureType::TreeSizeRegression, size,
+                    serde_json::json!({"previous_checkpoint":stored.note,"gateway_checkpoint":note}).to_string()).await;
+            }
+            if checkpoints_conflict(&prev.checkpoint, &latest.checkpoint) {
+                return self.fail(FailureType::RootMismatch, size,
+                    serde_json::json!({"previous_checkpoint":stored.note,"gateway_checkpoint":note}).to_string()).await;
+            }
+            if latest.checkpoint.tree_size == prev.checkpoint.tree_size {
+                if latest.fresh_as_of <= prev.fresh_as_of {
+                    return Ok(TickResult::NoChange);
+                }
+            } else {
+                let proof = match self
+                    .client
+                    .get_consistency_proof(prev.checkpoint.tree_size, latest.checkpoint.tree_size)
+                    .await
+                {
+                    Ok(proof) => proof,
+                    Err(e) => return self.fail(FailureType::Fetch, size, format!("{e:#}")).await,
+                };
+                match verify_log_consistency(&proof, &history, now, self.policy.as_ref()) {
+                    Ok((old, new))
+                        if old.checkpoint == prev.checkpoint
+                            && new.checkpoint == latest.checkpoint => {}
+                    result => {
+                        return self
+                            .fail(
+                                FailureType::Consistency,
+                                size,
+                                serde_json::json!({"error":format!("{result:?}"),
+                                    "previous_checkpoint":stored.note,"gateway_checkpoint":note,
+                                    "proof":proof})
+                                .to_string(),
+                            )
+                            .await
+                    }
+                }
+            }
+        }
+        self.storage
+            .record_checkpoint(&self.gateway_url, &latest, &note)
             .await?;
-        }
-
-        let signers_consistent = self.check_signers(&latest, &history, now).await?;
-        if stale || !signers_consistent {
-            return Ok(TickResult::Failed);
-        }
-
-        if let Some(prev) = self.storage.latest_sth(&self.gateway_url).await? {
-            self.audit_with_previous(&prev, &latest, &history).await
-        } else {
-            self.accept_first_sth(&latest).await
-        }
+        Ok(TickResult::NewCheckpoint(latest))
     }
 
-    fn is_stale(&self, age: u64) -> bool {
-        self.max_checkpoint_age_secs != 0 && age > self.max_checkpoint_age_secs
-    }
-
-    /// A missing signer or gateway proof is not evidence of a split view.
-    /// Compare every authenticated signer, even when an earlier check failed.
-    async fn check_signers(
+    async fn check_monitors(
         &self,
-        latest: &SignedTreeHead,
+        latest: &VerifiedCheckpoint,
+        gateway_note: &str,
         history: &VerifiedKeyHistory,
         now: u64,
     ) -> Result<bool> {
-        let mut consistent = true;
-        let mut checkpoints: Vec<SignerCheckpoint> = Vec::new();
-
+        let mut targets: Vec<(String, Url, Option<Vkey>)> = self
+            .monitors
+            .iter()
+            .map(|m| {
+                (
+                    m.vkey.name.clone(),
+                    m.base_url.clone(),
+                    Some(m.vkey.clone()),
+                )
+            })
+            .collect();
         for signer in &self.signers {
-            let checkpoint = match self
+            anyhow::ensure!(
+                history
+                    .configs_newest_first()
+                    .any(|config| !history.is_compromised(config.key_epoch)
+                        && config.witnesses.iter().any(|w| w.id == signer.id)),
+                "unknown signer {}",
+                signer.id
+            );
+            targets.push((signer.id.clone(), signer.base_url.clone(), None));
+        }
+        let mut consistent = true;
+        let mut observed: Vec<(witness_core::Checkpoint, String)> = vec![];
+        for (name, url, external_key) in targets {
+            let note = match self
                 .client
-                .signer_checkpoint(signer.base_url.as_str())
+                .witness_checkpoint(url.as_str(), &latest.checkpoint.origin)
                 .await
             {
-                Ok(Some(checkpoint)) => checkpoint,
-                Ok(None) => {
-                    warn!(signer_id = %signer.id, "Signer has no published checkpoint");
-                    continue;
-                }
-                Err(error) if error.is_decode() => {
-                    self.record_checkpoint_anomaly(
-                        latest,
-                        FailureType::SplitView,
-                        format!(
-                            "Signer {} returned a malformed checkpoint: {error}",
-                            signer.id
-                        ),
-                        json!({"signer_id": signer.id, "gateway_sth": latest,
-                            "signer_checkpoint": null, "proof": null}),
-                    )
-                    .await?;
-                    consistent = false;
-                    continue;
-                }
-                Err(error) => {
-                    warn!(signer_id = %signer.id, %error, "Could not fetch signer checkpoint");
+                Ok(Some(note)) => note,
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::warn!(%name, %e, "Could not fetch witness checkpoint");
                     continue;
                 }
             };
-            let evidence = || {
-                json!({
-                    "signer_id": signer.id, "gateway_sth": latest,
-                    "signer_checkpoint": checkpoint, "proof": null
-                })
-            };
-            let auth = (|| -> Result<()> {
-                let config = checkpoint_config(history, checkpoint.tree_head.key_epoch)?;
-                anyhow::ensure!(
-                    checkpoint.signature.witness_id == signer.id,
-                    "expected witness ID {}, got {}",
-                    signer.id,
-                    checkpoint.signature.witness_id
-                );
-                Ok(verify_signer_checkpoint(&checkpoint, config)?)
-            })();
-            if let Err(error) = auth {
-                self.record_checkpoint_anomaly(
-                    latest,
+            let authenticated = history
+                .configs_newest_first()
+                .filter(|c| !history.is_compromised(c.key_epoch))
+                .find_map(|config| {
+                    // Configured signer keys are bound to this exact epoch's
+                    // log key, never combined with another epoch's signer key.
+                    let key = match &external_key {
+                        Some(key) => key.clone(),
+                        None => {
+                            let witness = config.witnesses.iter().find(|w| w.id == name)?;
+                            cosigner_vkey(&witness.id, &decode_public_key(&witness.pubkey).ok()?)
+                        }
+                    };
+                    verify_witness_checkpoint(&note, config, &key)
+                        .ok()
+                        .filter(|(_, timestamp)| {
+                            *timestamp <= now.saturating_add(config.time_policy.max_skew_secs)
+                        })
+                });
+            let Some((head, _)) = authenticated else {
+                self.fail(
                     FailureType::SplitView,
-                    format!(
-                        "Signer {} checkpoint verification failed: {error}",
-                        signer.id
-                    ),
-                    evidence(),
+                    Some(latest.checkpoint.tree_size),
+                    serde_json::json!({"message":format!("Witness {name} failed authentication"),
+                        "gateway_checkpoint":gateway_note,"witness_checkpoint":note})
+                    .to_string(),
                 )
                 .await?;
                 consistent = false;
                 continue;
-            }
-
-            let age = now.saturating_sub(checkpoint.tree_head.timestamp);
-            if self.is_stale(age) {
-                warn!(
-                    signer_id = %signer.id, age_secs = age,
-                    max_age_secs = self.max_checkpoint_age_secs, "Signer checkpoint is stale"
-                );
-            }
-
-            let gateway_head = &latest.tree_head;
-            let signer_head = &checkpoint.tree_head;
-            match signer_head.tree_size.cmp(&gateway_head.tree_size) {
-                Ordering::Equal => {
-                    if checkpoints_conflict(signer_head, gateway_head) {
-                        self.record_checkpoint_anomaly(
-                            latest,
-                            FailureType::SplitView,
-                            format!(
-                                "Signer {} and gateway disagree at size {}",
-                                signer.id,
-                                latest.tree_size()
-                            ),
-                            evidence(),
+            };
+            let peer_notes: Vec<&str> = observed
+                .iter()
+                .filter(|(other, _)| checkpoints_conflict(&head, other))
+                .map(|(_, note)| note.as_str())
+                .collect();
+            let mut conflict =
+                checkpoints_conflict(&head, &latest.checkpoint) || !peer_notes.is_empty();
+            let mut proof_evidence = None;
+            if head.tree_size != latest.checkpoint.tree_size {
+                let (old, new) = if head.tree_size < latest.checkpoint.tree_size {
+                    (&head, &latest.checkpoint)
+                } else {
+                    (&latest.checkpoint, &head)
+                };
+                match self
+                    .client
+                    .consistency_proof(old.tree_size, new.tree_size)
+                    .await
+                {
+                    Ok(proof) => {
+                        conflict |= proof.first != old.tree_size
+                            || proof.second != new.tree_size
+                            || !checkpoint_extends(old, new, &proof.hashes);
+                        proof_evidence = Some(proof);
+                    }
+                    Err(e) => {
+                        self.fail(
+                            FailureType::UnverifiableSignerCheckpoint,
+                            Some(head.tree_size),
+                            serde_json::json!({"error":format!("{e:#}"),
+                                "gateway_checkpoint":gateway_note,"witness_checkpoint":note})
+                            .to_string(),
                         )
                         .await?;
-                        consistent = false;
-                    }
-                }
-                order => {
-                    let (older, newer) = if order == Ordering::Less {
-                        (signer_head, gateway_head)
-                    } else {
-                        (gateway_head, signer_head)
-                    };
-                    let (first, second) = (older.tree_size, newer.tree_size);
-                    match self.client.consistency_proof(first, second).await {
-                        Ok(proof) => {
-                            if (proof.first, proof.second) != (first, second)
-                                || !checkpoint_extends(older, newer, &proof.hashes)
-                            {
-                                let mut evidence = evidence();
-                                evidence["proof"] = serde_json::to_value(proof)?;
-                                self.record_checkpoint_anomaly(
-                                    latest,
-                                    FailureType::SplitView,
-                                    format!("Signer {} and gateway failed consistency at sizes {first}→{second}", signer.id),
-                                    evidence,
-                                )
-                                .await?;
-                                consistent = false;
-                            }
-                        }
-                        Err(error) => {
-                            self.record_checkpoint_anomaly(
-                                latest,
-                                FailureType::UnverifiableSignerCheckpoint,
-                                format!("Could not fetch proof {first}→{second} for signer {}: {error:#}", signer.id),
-                                evidence(),
-                            )
-                            .await?;
-                        }
                     }
                 }
             }
-            checkpoints.push(checkpoint);
-        }
-
-        for (index, checkpoint) in checkpoints.iter().enumerate() {
-            for other in &checkpoints[..index] {
-                if checkpoints_conflict(&checkpoint.tree_head, &other.tree_head) {
-                    self.record_checkpoint_anomaly(
-                        latest,
-                        FailureType::SplitView,
-                        format!(
-                            "Signers {} and {} disagree at size {}",
-                            checkpoint.signature.witness_id,
-                            other.signature.witness_id,
-                            checkpoint.tree_head.tree_size
-                        ),
-                        json!({"signer_checkpoint": checkpoint,
-                            "other_signer_checkpoint": other, "proof": null}),
-                    )
-                    .await?;
-                    consistent = false;
-                }
+            if conflict {
+                self.fail(
+                    FailureType::SplitView,
+                    Some(head.tree_size),
+                    serde_json::json!({"message":format!("Witness {name} conflicts with observed chain"),
+                        "gateway_checkpoint":gateway_note,"witness_checkpoint":note,
+                        "conflicting_witness_checkpoints":peer_notes,"proof":proof_evidence}).to_string(),
+                )
+                .await?;
+                consistent = false;
             }
+            observed.push((head, note));
         }
         Ok(consistent)
     }
-
-    async fn record_checkpoint_anomaly(
-        &self,
-        latest: &SignedTreeHead,
-        kind: FailureType,
-        message: String,
-        evidence: Value,
-    ) -> Result<()> {
-        warn!(anomaly = kind.as_str(), "{message}");
-        let detail = json!({"message": message, "evidence": evidence}).to_string();
-        self.storage
-            .record_failure(&self.gateway_url, kind, Some(latest.tree_size()), &detail)
-            .await
-    }
-
-    async fn fail(
-        &self,
-        latest: &SignedTreeHead,
-        kind: FailureType,
-        detail: String,
-    ) -> Result<TickResult> {
-        warn!("{}", detail);
-        self.storage
-            .record_failure(&self.gateway_url, kind, Some(latest.tree_size()), &detail)
-            .await?;
-        Ok(TickResult::Failed)
-    }
-
-    async fn audit_with_previous(
-        &self,
-        prev: &SignedTreeHead,
-        latest: &SignedTreeHead,
-        history: &VerifiedKeyHistory,
-    ) -> Result<TickResult> {
-        // 1. Tree size regression check
-        if latest.tree_head.tree_size < prev.tree_head.tree_size {
-            let detail = format!(
-                "Tree size regression: {} → {}",
-                prev.tree_head.tree_size, latest.tree_head.tree_size
-            );
-            warn!("{}", detail);
-            self.storage
-                .record_failure(
-                    &self.gateway_url,
-                    FailureType::TreeSizeRegression,
-                    Some(latest.tree_head.tree_size),
-                    &detail,
-                )
-                .await?;
-            return Ok(TickResult::Failed);
-        }
-
-        // 2. Same size — root hash must not change
-        if latest.tree_head.tree_size == prev.tree_head.tree_size {
-            if latest.tree_head.root_hash != prev.tree_head.root_hash {
-                let detail = format!(
-                    "Root mismatch at tree size {}: expected {} got {}",
-                    latest.tree_head.tree_size,
-                    hex::encode(prev.tree_head.root_hash),
-                    hex::encode(latest.tree_head.root_hash)
-                );
-                warn!("{}", detail);
-                self.storage
-                    .record_failure(
-                        &self.gateway_url,
-                        FailureType::RootMismatch,
-                        Some(latest.tree_head.tree_size),
-                        &detail,
-                    )
-                    .await?;
-                return Ok(TickResult::Failed);
-            }
-            // The gateway can re-sign an unchanged tree to refresh its timestamp.
-            if latest.tree_head.timestamp > prev.tree_head.timestamp {
-                self.storage.record_sth(&self.gateway_url, latest).await?;
-                return Ok(TickResult::NewSth(latest.clone()));
-            }
-            return Ok(TickResult::NoChange);
-        }
-
-        // 3. Fetch and verify consistency proof
-        let proof = match self
-            .client
-            .get_consistency_proof(prev.tree_head.tree_size, latest.tree_head.tree_size)
-            .await
-        {
-            Ok(p) => p,
-            Err(e) => {
-                let detail = format!(
-                    "Failed to fetch consistency proof {}→{}: {}",
-                    prev.tree_head.tree_size, latest.tree_head.tree_size, e
-                );
-                warn!("{}", detail);
-                self.storage
-                    .record_failure(
-                        &self.gateway_url,
-                        FailureType::Fetch,
-                        Some(latest.tree_head.tree_size),
-                        &detail,
-                    )
-                    .await?;
-                return Ok(TickResult::Failed);
-            }
-        };
-
-        if !same_log_position(&proof.old_sth.tree_head, &prev.tree_head)
-            || !same_log_position(&proof.new_sth.tree_head, &latest.tree_head)
-        {
-            let detail = format!(
-                "Consistency proof heads do not match observed chain: expected {}→{}, got {}→{}",
-                prev.tree_head.tree_size,
-                latest.tree_head.tree_size,
-                proof.old_sth.tree_head.tree_size,
-                proof.new_sth.tree_head.tree_size
-            );
-            warn!("{}", detail);
-            self.storage
-                .record_failure(
-                    &self.gateway_url,
-                    FailureType::Consistency,
-                    Some(latest.tree_head.tree_size),
-                    &detail,
-                )
-                .await?;
-            return Ok(TickResult::Failed);
-        }
-
-        let verified = (|| {
-            checkpoint_config(history, prev.tree_head.key_epoch)?;
-            let old = checkpoint_config(history, proof.old_sth.tree_head.key_epoch)?;
-            let new = checkpoint_config(history, proof.new_sth.tree_head.key_epoch)?;
-            verify_log_consistency_with(&proof, old, new)
-        })();
-        if let Err(e) = verified {
-            let detail = format!(
-                "Consistency proof {}→{} failed: {}",
-                prev.tree_head.tree_size, latest.tree_head.tree_size, e
-            );
-            warn!("{}", detail);
-            self.storage
-                .record_failure(
-                    &self.gateway_url,
-                    FailureType::Consistency,
-                    Some(latest.tree_head.tree_size),
-                    &detail,
-                )
-                .await?;
-            return Ok(TickResult::Failed);
-        }
-
-        info!(
-            "Verified consistency {} → {} for {}",
-            prev.tree_head.tree_size, latest.tree_head.tree_size, self.gateway_url
-        );
-
-        // 5. Persist
-        self.storage.record_sth(&self.gateway_url, latest).await?;
-        info!(
-            "Recorded STH at tree size {} for {}",
-            latest.tree_head.tree_size, self.gateway_url
-        );
-
-        Ok(TickResult::NewSth(latest.clone()))
-    }
-
-    async fn accept_first_sth(&self, latest: &SignedTreeHead) -> Result<TickResult> {
-        self.storage.record_sth(&self.gateway_url, latest).await?;
-        info!(
-            "Recorded first STH at tree size {} for {}",
-            latest.tree_head.tree_size, self.gateway_url
-        );
-
-        Ok(TickResult::NewSth(latest.clone()))
-    }
-}
-
-fn same_log_position(a: &TreeHead, b: &TreeHead) -> bool {
-    a.network_id == b.network_id && a.tree_size == b.tree_size && a.root_hash == b.root_hash
-}
-
-fn checkpoint_config(
-    history: &VerifiedKeyHistory,
-    epoch: u64,
-) -> witness_core::Result<&NetworkVerificationConfig> {
-    if history
-        .retirement(epoch)
-        .is_some_and(|r| r.reason == TransitionReason::Compromise)
-    {
-        return Err(WitnessError::EpochCompromised { epoch });
-    }
-    history
-        .config_for_epoch(epoch)
-        .ok_or(WitnessError::UnknownKeyEpoch(epoch))
 }

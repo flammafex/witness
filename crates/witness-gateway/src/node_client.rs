@@ -1,9 +1,24 @@
 use anyhow::{Context, Result};
 use reqwest::{Client, StatusCode};
 use std::time::Duration;
-use witness_core::{Attestation, CheckpointSignRequest, SignRequest, SignResponse, WitnessInfo};
+use witness_core::{Attestation, SignRequest, SignResponse, WitnessInfo};
 
 use crate::traits::CheckpointError;
+
+/// Cosignature responses are a few hundred bytes; cap what a witness can make
+/// the gateway buffer.
+const MAX_WITNESS_RESPONSE_BYTES: usize = 64 * 1024;
+
+async fn read_limited(mut response: reqwest::Response, max: usize) -> Result<String> {
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if data.len() + chunk.len() > max {
+            anyhow::bail!("response exceeds {max} bytes");
+        }
+        data.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8(data)?)
+}
 
 pub struct NodeClient {
     client: Client,
@@ -60,36 +75,39 @@ impl NodeClient {
         Ok(sign_response)
     }
 
-    pub async fn request_checkpoint_signature(
+    /// C2SP `tlog-witness` `add-checkpoint`. Bodies are read with a size cap;
+    /// the client's timeout bounds the whole exchange.
+    pub async fn add_checkpoint(
         &self,
-        witness: &WitnessInfo,
-        request: &CheckpointSignRequest,
-    ) -> Result<SignResponse, CheckpointError> {
-        let auth_token = witness
-            .auth_token
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("Missing auth token for witness: {}", witness.id))?;
-        let url = format!("{}/v1/checkpoint", witness.endpoint);
+        submission_prefix: &str,
+        body: &str,
+    ) -> Result<String, CheckpointError> {
+        let url = format!("{}/add-checkpoint", submission_prefix.trim_end_matches('/'));
         let response = self
             .client
-            .post(url)
-            .bearer_auth(auth_token)
-            .json(request)
+            .post(&url)
+            .header(reqwest::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(body.to_owned())
             .send()
             .await
-            .with_context(|| format!("Failed to connect to witness: {}", witness.id))?;
+            .with_context(|| format!("Failed to connect to witness at {url}"))?;
 
-        match response.status() {
+        let status = response.status();
+        let text = read_limited(response, MAX_WITNESS_RESPONSE_BYTES)
+            .await
+            .with_context(|| format!("Failed to read witness response from {url}"))?;
+        match status {
+            StatusCode::OK => Ok(text),
             StatusCode::CONFLICT => {
-                let state = response.json().await.context("Invalid checkpoint state")?;
-                Err(CheckpointError::StateMismatch(state))
+                let size = witness_core::tlog_witness::parse_conflict_size(&text)
+                    .map_err(|e| anyhow::anyhow!("Invalid 409 body from {url}: {e}"))?;
+                Err(CheckpointError::Conflict(size))
             }
-            StatusCode::UNPROCESSABLE_ENTITY => Err(CheckpointError::Refused),
-            status if status.is_success() => Ok(response
-                .json()
-                .await
-                .context("Invalid checkpoint signature response")?),
-            status => Err(anyhow::anyhow!("Witness {} returned {}", witness.id, status).into()),
+            StatusCode::BAD_REQUEST
+            | StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND
+            | StatusCode::UNPROCESSABLE_ENTITY => Err(CheckpointError::Refused(status.as_u16())),
+            status => Err(anyhow::anyhow!("Witness at {url} returned {status}").into()),
         }
     }
 

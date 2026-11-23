@@ -1,31 +1,80 @@
+//! Durable `tlog-witness` state: the latest checkpoint this signer cosigned.
+
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use witness_core::{CheckpointState, SignerCheckpoint};
+use witness_core::{merkle::empty_root, Checkpoint, Note};
 
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-#[derive(Serialize, Deserialize)]
-pub(crate) struct CheckpointSnapshot {
-    #[serde(flatten)]
-    pub(crate) state: CheckpointState,
-    #[serde(default)]
-    pub(crate) last_signed: Option<SignerCheckpoint>,
+/// What this witness last cosigned for its log. `note` is the published
+/// checkpoint (log signature plus this signer's cosignature); it is absent
+/// only for the empty tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct WitnessState {
+    pub(crate) origin: String,
+    pub(crate) tree_size: u64,
+    #[serde(with = "witness_core::serde_hex::array32")]
+    pub(crate) root_hash: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) note: Option<String>,
+}
+
+impl WitnessState {
+    fn empty(origin: &str) -> Self {
+        Self {
+            origin: origin.to_owned(),
+            tree_size: 0,
+            root_hash: empty_root(),
+            note: None,
+        }
+    }
+
+    /// Check internal consistency. The stored note is not re-verified against
+    /// current keys: a log or signer key may rotate under the same origin, and
+    /// the note remains a legitimate historical statement.
+    fn validate(&self, origin: &str) -> Result<()> {
+        anyhow::ensure!(
+            self.origin == origin,
+            "Checkpoint state origin does not match configured log origin"
+        );
+        match &self.note {
+            None => anyhow::ensure!(
+                self.tree_size == 0 && self.root_hash == empty_root(),
+                "Checkpoint state without a note must be the empty tree"
+            ),
+            Some(note) => {
+                let parsed = Note::parse(note).context("Stored checkpoint note is malformed")?;
+                let checkpoint = Checkpoint::from_note_text(&parsed.text)
+                    .context("Stored checkpoint note is malformed")?;
+                anyhow::ensure!(
+                    checkpoint
+                        == Checkpoint {
+                            origin: self.origin.clone(),
+                            tree_size: self.tree_size,
+                            root_hash: self.root_hash,
+                        },
+                    "Stored checkpoint note does not match checkpoint state"
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(crate) struct CheckpointStore {
     path: PathBuf,
-    snapshot: CheckpointSnapshot,
+    state: WitnessState,
     write_uncertain: bool,
 }
 
 impl CheckpointStore {
-    pub(crate) fn load(path: PathBuf, network_id: &str) -> Result<Self> {
-        let snapshot: CheckpointSnapshot = match fs::symlink_metadata(&path) {
+    pub(crate) fn load(path: PathBuf, origin: &str) -> Result<Self> {
+        let state: WitnessState = match fs::symlink_metadata(&path) {
             Ok(metadata) => {
                 anyhow::ensure!(
                     metadata.is_file(),
@@ -39,55 +88,25 @@ impl CheckpointStore {
                     format!("Invalid checkpoint state JSON in {}", path.display())
                 })?
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => CheckpointSnapshot {
-                state: CheckpointState {
-                    network_id: network_id.to_owned(),
-                    tree_size: 0,
-                    root_hash: [0; 32],
-                },
-                last_signed: None,
-            },
+            Err(e) if e.kind() == ErrorKind::NotFound => WitnessState::empty(origin),
             Err(e) => return Err(e).context("Failed to inspect checkpoint state file"),
         };
-        let state = &snapshot.state;
-        anyhow::ensure!(
-            state.network_id == network_id,
-            "Checkpoint state network does not match configured network"
-        );
-        anyhow::ensure!(
-            state.tree_size != 0 || state.root_hash == [0; 32],
-            "Empty checkpoint state must have a zero root"
-        );
-        if let Some(checkpoint) = &snapshot.last_signed {
-            let head = &checkpoint.tree_head;
-            anyhow::ensure!(
-                head.network_id == state.network_id
-                    && head.tree_size == state.tree_size
-                    && head.root_hash == state.root_hash,
-                "Last signed checkpoint does not match checkpoint state"
-            );
-        }
+        state.validate(origin)?;
         Ok(Self {
             path,
-            snapshot,
+            state,
             write_uncertain: false,
         })
     }
 
-    pub(crate) fn snapshot(&self) -> Option<&CheckpointSnapshot> {
-        (!self.write_uncertain).then_some(&self.snapshot)
+    /// The durable state, or `None` if a failed write left it uncertain.
+    pub(crate) fn state(&self) -> Option<&WitnessState> {
+        (!self.write_uncertain).then_some(&self.state)
     }
 
-    pub(crate) fn commit(&mut self, checkpoint: &SignerCheckpoint) -> Result<()> {
-        let head = &checkpoint.tree_head;
-        let snapshot = CheckpointSnapshot {
-            state: CheckpointState {
-                network_id: head.network_id.clone(),
-                tree_size: head.tree_size,
-                root_hash: head.root_hash,
-            },
-            last_signed: Some(checkpoint.clone()),
-        };
+    /// Atomically replace the state on disk: temp file, fsync, rename, fsync
+    /// directory. The in-memory state only changes once the write is durable.
+    pub(crate) fn commit(&mut self, state: WitnessState) -> Result<()> {
         let parent = self
             .path
             .parent()
@@ -95,7 +114,7 @@ impl CheckpointStore {
             .unwrap_or_else(|| Path::new("."));
         let dir = File::open(parent).context("Failed to open checkpoint state directory")?;
         let (mut file, mut temp) = TempFile::create(parent)?;
-        serde_json::to_writer(&mut file, &snapshot).context("Failed to write checkpoint state")?;
+        serde_json::to_writer(&mut file, &state).context("Failed to write checkpoint state")?;
         file.sync_all().context("Failed to sync checkpoint state")?;
         drop(file);
         temp.rename(&self.path)
@@ -106,7 +125,7 @@ impl CheckpointStore {
         self.write_uncertain = true;
         dir.sync_all()
             .context("Failed to sync checkpoint state directory")?;
-        self.snapshot = snapshot;
+        self.state = state;
         self.write_uncertain = false;
         Ok(())
     }

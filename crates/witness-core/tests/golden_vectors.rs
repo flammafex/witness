@@ -16,10 +16,10 @@ use std::path::PathBuf;
 use serde_json::Value;
 use witness_core::merkle::{merkle_tree_hash, verify_consistency, verify_inclusion};
 use witness_core::{
-    checkpoint_message, key_set_digest, key_transition_message, receipt_leaf, receipt_message,
-    Attestation, AttestationJobStatus, KeyHistory, KeyTransition, NetworkVerificationConfig,
-    SignatureScheme, SignedAttestation, SignedTreeHead, TreeHead, VerificationWitnessInfo,
-    WitnessSignature,
+    cosignature_message, key_set_digest, key_transition_message, receipt_leaf, receipt_message,
+    verify_checkpoint_with_config, verify_cosignature, verify_log_signature, Attestation,
+    AttestationJobStatus, Checkpoint, KeyHistory, KeyTransition, NetworkVerificationConfig, Note,
+    NoteSignature, SignatureScheme, SignedAttestation, Vkey, WitnessSignature,
 };
 
 fn vectors_dir() -> PathBuf {
@@ -31,7 +31,7 @@ fn load(name: &str) -> Value {
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path:?}: {e}"));
     let value: Value =
         serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse {path:?}: {e}"));
-    assert_eq!(value["version"], 4, "version of {name}");
+    assert_eq!(value["version"], 5, "version of {name}");
     value
 }
 
@@ -79,6 +79,7 @@ fn ed25519_vectors() {
     let config = NetworkVerificationConfig {
         id: "ed25519-net".to_string(),
         key_epoch: v["key_epoch"].as_u64().unwrap(),
+        log: serde_json::from_value(v["log"].clone()).unwrap(),
         witnesses,
         threshold,
         signature_scheme: SignatureScheme::Ed25519,
@@ -162,43 +163,61 @@ fn merkle_vectors() {
 }
 
 #[test]
-fn sth_vectors() {
-    let v = load("sth.json");
+fn note_vectors() {
+    let v = load("note.json");
+    let text = v["note"].as_str().unwrap();
+    let note = Note::parse(text).unwrap();
+    let checkpoint: Checkpoint = serde_json::from_value(v["checkpoint"].clone()).unwrap();
+    assert_eq!(note.format(), text);
+    assert_eq!(note.text, v["note_text"].as_str().unwrap());
+    assert_eq!(checkpoint.to_note_text(), note.text);
+    assert_eq!(Checkpoint::from_note_text(&note.text).unwrap(), checkpoint);
 
-    for d in v["messages"].as_array().unwrap() {
-        let th: TreeHead = serde_json::from_value(d["tree_head"].clone()).unwrap();
+    let read_signature = |entry: &Value| {
+        let line = entry["signature_line"].as_str().unwrap();
+        let signature = NoteSignature::parse_line(line).unwrap();
+        assert_eq!(signature.to_line(), line);
+        assert_eq!(signature.name, entry["name"].as_str().unwrap());
         assert_eq!(
-            hex::encode(th.to_bytes()),
-            d["to_bytes_hex"].as_str().unwrap(),
-            "tree head bytes {}",
-            d["name"]
+            u64::from(signature.key_id),
+            entry["key_id"].as_u64().unwrap()
         );
-        let signed_at = d["signed_at"].as_u64().unwrap();
         assert_eq!(
-            hex::encode(checkpoint_message(&th, signed_at)),
-            d["checkpoint_message_hex"].as_str().unwrap(),
-            "checkpoint message {}",
-            d["name"]
+            hex::encode(&signature.signature),
+            entry["signature_hex"].as_str().unwrap()
+        );
+        let encoded = entry["vkey"].as_str().unwrap();
+        let vkey = Vkey::parse(encoded).unwrap();
+        assert_eq!(vkey.to_string(), encoded);
+        assert_eq!(vkey.name, signature.name);
+        assert_eq!(vkey.key_id, signature.key_id);
+        assert_eq!(
+            hex::encode(&vkey.public_key),
+            entry["public_key_hex"].as_str().unwrap()
+        );
+        (signature, vkey.verifying_key().unwrap())
+    };
+    let (log_signature, log_key) = read_signature(&v["log_signature"]);
+    assert_eq!(note.signatures[0], log_signature);
+    verify_log_signature(&checkpoint, &log_signature, &log_key).unwrap();
+
+    let cosignatures = v["cosignatures"].as_array().unwrap();
+    assert_eq!(note.signatures.len(), 1 + cosignatures.len());
+    for (line, entry) in note.signatures[1..].iter().zip(cosignatures) {
+        let (signature, key) = read_signature(entry);
+        assert_eq!(line, &signature);
+        let timestamp = verify_cosignature(&checkpoint, &signature, &key).unwrap();
+        assert_eq!(timestamp, entry["timestamp"].as_u64().unwrap());
+        assert_eq!(
+            cosignature_message(&checkpoint, timestamp),
+            entry["message"].as_str().unwrap().as_bytes()
         );
     }
-
-    let sec = &v["ed25519"];
-    let threshold = sec["threshold"].as_u64().unwrap() as usize;
-    let witnesses: Vec<VerificationWitnessInfo> =
-        serde_json::from_value(sec["witnesses"].clone()).unwrap();
-    let sth: SignedTreeHead = serde_json::from_value(sec["sth"].clone()).unwrap();
-    let config = NetworkVerificationConfig {
-        id: sth.tree_head.network_id.clone(),
-        key_epoch: sth.tree_head.key_epoch,
-        witnesses,
-        threshold,
-        signature_scheme: Default::default(),
-        time_policy: Default::default(),
-    };
-    assert_eq!(
-        witness_core::verify_signed_tree_head(&sth, &config).unwrap(),
-        threshold
-    );
+    let config: NetworkVerificationConfig = serde_json::from_value(v["config"].clone()).unwrap();
+    let verified =
+        verify_checkpoint_with_config(text, &config, v["now"].as_u64().unwrap(), None).unwrap();
+    assert_eq!(verified.checkpoint, checkpoint);
+    assert_eq!(verified.fresh_as_of, v["fresh_as_of"].as_u64().unwrap());
 }
 
 #[test]

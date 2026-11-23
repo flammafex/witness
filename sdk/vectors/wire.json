@@ -72,5 +72,5 @@
     }
   ],
   "multisig_json": "[{\"signature\":\"01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101\",\"signed_at\":1700000003,\"witness_id\":\"w1\"},{\"signature\":\"abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab\",\"signed_at\":1700000005,\"witness_id\":\"w2\"}]",
-  "version": 4
+  "version": 5
 }

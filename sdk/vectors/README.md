@@ -17,13 +17,13 @@ crypto parameters in [Protocol v2](../../docs/architecture/protocol-v2.md).
 | `to_bytes.json` | Canonical receipt bytes, signing message and receipt leaf — empty, multibyte (CJK/emoji), length-prefix-boundary `network_id`s |
 | `ed25519.json` | Receipt verification — accepted and rejected cases, including tampering, invalid signers, insufficient signatures and excessive clock skew |
 | `merkle.json` | RFC 9162 roots/inclusion/consistency for tree sizes 0..=17 — rejected (tampered root, wrong index, wrong tree size, truncated path) |
-| `sth.json` | Canonical checkpoint bytes, domain-separated message and threshold-signed STH |
+| `note.json` | C2SP checkpoint note, log signature, cosignature messages, vkeys/key IDs and quorum freshness |
 | `key_transition.json` | Key-set digest and canonical routine/compromise transition messages and signatures |
 | `wire.json` | Flat v2 signatures with signer time, hex adapters, enums, rejected legacy/malformed payloads |
 
 Every file carries a `version` field. Bump it (and regenerate) whenever the
-vector format or the pinned protocol parameters change. Version 4 covers
-Protocol v2.
+vector format or the pinned protocol parameters change. Version 5 covers
+Protocol v2 receipts and C2SP checkpoints (no legacy JSON STH compatibility).
 
 ## Regenerating
 

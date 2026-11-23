@@ -19,13 +19,13 @@ use std::path::PathBuf;
 
 use witness_core::{
     Attestation, AttestationBatch, AttestationEvent, AttestationJobResponse, AttestationJobStatus,
-    CheckpointSignRequest, CheckpointState, ConsistencyProof, CreateAttestationRequest, KeyHistory,
-    KeySet, KeyTransition, KeyTransitionBody, LogCheckpointRef, LogConsistencyProof,
-    LogInclusionProof, MerkleProof, NetworkConfig, NetworkConfigPublic, NetworkVerificationConfig,
+    Checkpoint, CheckpointResponse, ConsistencyProof, CreateAttestationRequest, KeyHistory, KeySet,
+    KeyTransition, KeyTransitionBody, LogCheckpointRef, LogConsistencyProof, LogInclusionProof,
+    LogInfo, MerkleProof, NetworkConfig, NetworkConfigPublic, NetworkVerificationConfig,
     ProofBundle, ProofBundleVerification, ReceiptVerification, Retirement, SignRequest,
-    SignResponse, SignatureScheme, SignedAttestation, SignedTreeHead, SignerCheckpoint, TimePolicy,
-    TransitionReason, TreeHead, VerificationWitnessInfo, VerifyRequest, VerifyResponse,
-    WitnessInfo, WitnessSignature,
+    SignResponse, SignatureScheme, SignedAttestation, TimePolicy, TransitionReason,
+    VerificationWitnessInfo, VerifiedCheckpoint, VerifiedCosignature, VerifyRequest,
+    VerifyResponse, WitnessInfo, WitnessPolicy, WitnessSignature,
 };
 
 /// Register a wire type as a named definition in the combined schema.
@@ -99,6 +99,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     add::<NetworkConfig>(&mut root, "NetworkConfig");
     add::<NetworkConfigPublic>(&mut root, "NetworkConfigPublic");
     add::<NetworkVerificationConfig>(&mut root, "NetworkVerificationConfig");
+    add::<LogInfo>(&mut root, "LogInfo");
     add::<VerificationWitnessInfo>(&mut root, "VerificationWitnessInfo");
     add::<TimePolicy>(&mut root, "TimePolicy");
     add::<AttestationJobResponse>(&mut root, "AttestationJobResponse");
@@ -109,17 +110,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     add::<AttestationEvent>(&mut root, "AttestationEvent");
     add::<SignRequest>(&mut root, "SignRequest");
     add::<SignResponse>(&mut root, "SignResponse");
-    add::<CheckpointSignRequest>(&mut root, "CheckpointSignRequest");
-    add::<CheckpointState>(&mut root, "CheckpointState");
     add::<SignatureScheme>(&mut root, "SignatureScheme");
     add::<ReceiptVerification>(&mut root, "ReceiptVerification");
 
     // Merkle / log.
     add::<MerkleProof>(&mut root, "MerkleProof");
-    add::<SignedTreeHead>(&mut root, "SignedTreeHead");
-    add::<SignerCheckpoint>(&mut root, "SignerCheckpoint");
+    add::<Checkpoint>(&mut root, "Checkpoint");
+    add::<CheckpointResponse>(&mut root, "CheckpointResponse");
+    add::<VerifiedCheckpoint>(&mut root, "VerifiedCheckpoint");
+    add::<VerifiedCosignature>(&mut root, "VerifiedCosignature");
+    add::<WitnessPolicy>(&mut root, "WitnessPolicy");
     add::<ConsistencyProof>(&mut root, "ConsistencyProof");
-    add::<TreeHead>(&mut root, "TreeHead");
     add::<LogConsistencyProof>(&mut root, "LogConsistencyProof");
     add::<LogInclusionProof>(&mut root, "LogInclusionProof");
     add::<AttestationBatch>(&mut root, "AttestationBatch");

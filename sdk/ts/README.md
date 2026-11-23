@@ -83,7 +83,7 @@ not client endpoint choice.
 | Write | `createAttestation(hash)` — idempotent on duplicate hash |
 | Read | `getAttestation(hash)`, `waitForConfirmation(hash, poll?)`, `bundle(hash)`, `health()` |
 | Config | `publicConfig()` (informational), `network()` (explicit gateway trust), `keyHistory()` (unverified) |
-| Log | `sth()`, `sthAtSize(size)`, `consistency(first, second)`, `logProof(hash, size)` |
+| Log | `checkpoint()`, `checkpointAtSize(size)`, `consistency(first, second)`, `logProof(hash, size)` |
 | Push | `subscribeEvents(opts?)` |
 | Remote (non-authoritative) | `verifyRemote(signed)` — the gateway's opinion |
 
@@ -109,7 +109,7 @@ Rust `u64` wire fields are generated as `U64 = number | bigint`. Safe integer
 tokens remain ordinary `number`s; exact values above `Number.MAX_SAFE_INTEGER`
 through `u64::MAX` decode as `bigint`. The codec emits bigints as unquoted
 decimal JSON numbers, rejects unsafe JavaScript numbers, and exact query APIs
-such as `sthAtSize`, `consistency`, and `logProof` accept either representation.
+such as `checkpointAtSize`, `consistency`, and `logProof` accept either representation.
 Hashes in request paths and echoed wire fields are canonical lowercase hex.
 
 ## WitnessVerifier — local verification (WASM, single trust root)
@@ -122,11 +122,11 @@ delegates every cryptographic check to the WASM-compiled
 |---|---|---|
 | `verifyForHash(signed, expectedHash)` | expected digest, then attestation signature threshold | `ReceiptVerification` |
 | `verifyAttestation(signed)` | attestation signature threshold only; does not bind to an expected digest | `ReceiptVerification` |
-| `verifyBundle(bundle, history?)` | receipt and any log inclusion evidence | `ProofBundleVerification` |
+| `verifyBundle(bundle, now, policy?)` | receipt and any log inclusion evidence | `ProofBundleVerification` |
 | `verifyKeyHistory(history)` | key history against the verifier's pin | verified epochs, retirements, and current config |
-| `verifySth(sth)` | signed tree head | number of valid signatures |
-| `verifyConsistency(proof)` | RFC 9162 consistency between two STHs | `void` |
-| `verifyLogInclusion(proof, attestation)` | STH authentication and RFC 9162 inclusion of the exact attestation (or signed receipt's attestation) | `void` |
+| `verifyCheckpoint(note, now, policy?)` | C2SP signed checkpoint note | `VerifiedCheckpoint` |
+| `verifyConsistency(proof, now, policy?)` | authenticated checkpoint consistency | `void` |
+| `verifyLogInclusion(proof, attestation, now, policy?)` | checkpoint authentication and RFC 9162 inclusion of the exact attestation (or signed receipt's attestation) | `VerifiedCheckpoint` |
 
 The standalone `verifyForHash(signed, expectedHash, config)` uses an explicit
 config and requires `await loadWitnessCore()` (or a `WitnessVerifier` already
@@ -139,8 +139,14 @@ before signature verification.
 it does not verify receipt signatures. The low-level `verifyInclusionPathOnly`
 does not authenticate the supplied root or verify an STH.
 
-For a bundle, use `verifier.verifyBundle(bundle)` or the standalone
-`verifyProofBundle(bundle, history, pin)`. An invalid proof is an error, not a
+For a bundle, use `verifier.verifyBundle(bundle, now, policy)` or the standalone
+`verifyProofBundle(bundle, history, pin, now, policy)`. Supply `now` as Unix seconds.
+An explicit witness policy requires authenticated checkpoint evidence and fails
+closed if it is missing or only compromise-transition anchoring is available.
+`verifyLogInclusion` and `verifyConsistency` also require `now` and accept an
+optional `{witnesses: ["<C2SP vkey>", ...], threshold: k}` policy.
+Legacy JSON STHs and `/v1/log/sth` routes are not supported.
+An invalid proof is an error, not a
 partial success. `existed_no_later_than` is the latest counted signer clock
 (assuming at least one is honest, subject to that signer's clock error), or
 the authenticated transition's effective time when `anchored_by_key_transition`

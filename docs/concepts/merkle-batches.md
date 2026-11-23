@@ -5,7 +5,7 @@ single log for its network. Each leaf input is `receipt_leaf`, a digest of the
 full receipt record: hash, gateway timestamp, network ID, sequence, and key
 epoch. The log uses the Merkle tree rules in RFC 9162.
 
-A checkpoint (also called a signed tree head, or STH) gives the tree size,
+A [checkpoint](../architecture/checkpoints.md) gives the tree size,
 Merkle root, network ID, key epoch, and gateway timestamp. A majority of
 signers must sign it. Each signer checks that the new tree extends the one it
 last signed and saves the new state before signing an extension.

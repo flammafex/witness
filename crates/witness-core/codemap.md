@@ -10,12 +10,14 @@ bundles. It performs no network I/O and holds no private keys.
   Verification validates the config, rejects duplicate and unknown signers,
   and counts only strict, in-skew signatures toward the majority threshold.
 - **Log:** `receipt_leaf` commits to the complete receipt record. The RFC 9162
-  tree uses those leaf inputs. Checkpoints are signed in a separate domain;
-  clients can verify receipt inclusion and auditors can verify consistency
-  across checkpoints, including across key epochs.
+  tree uses those leaf inputs. `note.rs` parses C2SP notes and vkeys;
+  `checkpoint.rs` verifies the log signature, signer quorum, and any optional
+  witness policy ([checkpoint spec](../../docs/architecture/checkpoints.md)).
+  `log.rs` verifies inclusion and consistency paths against those checkpoints,
+  including across key epochs.
 - **Key history:** Both departing and arriving key sets sign each transition.
-  The signed body commits to the departing config's digest, letting an exact
-  pin at any epoch authenticate the connected history.
+  The signed body commits to the departing config's digest and the incoming
+  log key, letting an exact pin at any epoch authenticate the connected history.
 - **Compromise:** A receipt from a compromise-retired epoch needs inclusion
   at the exact checkpoint committed by the transition. Its trusted existence
   bound comes from the transition's effective time, not the compromised

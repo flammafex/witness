@@ -3,9 +3,7 @@
 use anyhow::{Context, Result};
 use reqwest::{Client, StatusCode};
 use std::time::Duration;
-use witness_core::{
-    ConsistencyProof, KeyHistory, LogConsistencyProof, SignedTreeHead, SignerCheckpoint,
-};
+use witness_core::{ConsistencyProof, KeyHistory, LogConsistencyProof};
 
 pub struct GatewayClient {
     client: Client,
@@ -38,9 +36,9 @@ impl GatewayClient {
         }
     }
 
-    /// Fetch the latest signed tree head.
-    pub async fn get_latest_sth(&self) -> Result<SignedTreeHead> {
-        let url = format!("{}/v1/log/sth", self.gateway_url);
+    /// Fetch the latest C2SP signed checkpoint note as text.
+    pub async fn get_latest_checkpoint(&self) -> Result<String> {
+        let url = format!("{}/checkpoint", self.gateway_url);
         let response = self
             .client
             .get(&url)
@@ -55,9 +53,9 @@ impl GatewayClient {
         }
 
         response
-            .json()
+            .text()
             .await
-            .context("Failed to parse STH response")
+            .context("Failed to read checkpoint note")
     }
 
     /// Fetch a consistency proof between two tree sizes.
@@ -103,21 +101,23 @@ impl GatewayClient {
     }
 
     /// Fetch a directly published checkpoint. No checkpoint yet is normal.
-    pub async fn signer_checkpoint(
+    pub async fn witness_checkpoint(
         &self,
         signer_base_url: &str,
-    ) -> reqwest::Result<Option<SignerCheckpoint>> {
+        origin: &str,
+    ) -> reqwest::Result<Option<String>> {
         let response = self
             .client
             .get(format!(
-                "{}/v1/checkpoint",
-                signer_base_url.trim_end_matches('/')
+                "{}/{}/checkpoint",
+                signer_base_url.trim_end_matches('/'),
+                witness_core::tlog_witness::origin_hash(origin)
             ))
             .send()
             .await?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        response.error_for_status()?.json().await.map(Some)
+        response.error_for_status()?.text().await.map(Some)
     }
 }

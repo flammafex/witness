@@ -67,7 +67,7 @@ require a network pin.
 ### Compare signers (split-view detection)
 
 Give the auditor each signer's public URL so it can fetch the checkpoint each
-signer last signed (`GET /v1/checkpoint` on the signer) and check it against
+signer last signed (`GET /<origin hash>/checkpoint` on the signer) and check it against
 the gateway's history:
 
 ```bash
@@ -86,10 +86,18 @@ non-zero. An unreachable signer is reported as a warning. Run the auditor from
 somewhere that reaches the signers **directly**, not through the gateway.
 Otherwise a dishonest gateway can control what the auditor sees.
 
+Use `--monitor-witness 'VKEY=https://witness.example/monitor'` to compare an
+independent witness in the same way. Use `--witness-policy FILE` if the
+gateway's checkpoint must include signatures from specific witnesses. The
+policy file has the same format as the [client policy](../api/cli.md).
+Keep all repetitions of a monitoring flag together after `check` or `watch`.
+
 ### Freshness
 
-The gateway re-signs the current tree every `WITNESS_CHECKPOINT_REFRESH_SECS`
-(default 600). The auditor records a `stale_checkpoint` anomaly when the latest
+The gateway asks signers to sign the current tree again every
+`WITNESS_CHECKPOINT_REFRESH_SECS` (default 600). The auditor measures age from
+`fresh_as_of`, the oldest clock reading among the minimum number of latest
+valid signer readings. It records a `stale_checkpoint` anomaly when the latest
 checkpoint is older than `--max-checkpoint-age` (default 3600; `0` disables).
 Keep the age comfortably above the refresh interval plus the batch period.
 
@@ -143,7 +151,7 @@ been exposed:
 1. Restrict the affected service and preserve relevant logs and configuration
    safely.
 2. Determine which network, signer, or route was affected.
-3. Check attestations, signed tree heads, consistency proofs, and independent
+3. Check receipts, signed checkpoints, consistency proofs, and independent
    verification for anomalous behavior.
 4. Restore only from a known-good database/configuration backup when required.
 5. Update the reviewed configuration and restart services deliberately.

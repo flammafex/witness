@@ -53,7 +53,8 @@ hyper = { version = "0.14", features = ["client"] }
 tokio-util = "0.7"
 dashmap = "5"
 rand.workspace = true
+ed25519-dalek.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
-ed25519-dalek.workspace = true
 tokio-tungstenite.workspace = true

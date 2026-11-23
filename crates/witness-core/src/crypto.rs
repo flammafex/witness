@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
-use crate::message::{checkpoint_message, key_transition_message, receipt_message};
+use crate::message::{key_transition_message, receipt_message};
 use crate::{
-    Attestation, KeyTransitionBody, NetworkVerificationConfig, Result, SignedAttestation, TreeHead,
+    Attestation, KeyTransitionBody, NetworkVerificationConfig, Result, SignedAttestation,
     WitnessError, WitnessSignature,
 };
 
@@ -21,12 +21,6 @@ pub fn generate_keypair() -> (SigningKey, VerifyingKey) {
 
 pub fn sign_receipt(attestation: &Attestation, signed_at: u64, key: &SigningKey) -> Vec<u8> {
     key.sign(&receipt_message(attestation, signed_at))
-        .to_bytes()
-        .to_vec()
-}
-
-pub fn sign_checkpoint(tree_head: &TreeHead, signed_at: u64, key: &SigningKey) -> Vec<u8> {
-    key.sign(&checkpoint_message(tree_head, signed_at))
         .to_bytes()
         .to_vec()
 }
@@ -54,25 +48,16 @@ pub fn verify_receipt_signature(
     )
 }
 
-pub fn verify_checkpoint_signature(
-    tree_head: &TreeHead,
-    signature: &WitnessSignature,
-    key: &VerifyingKey,
-) -> Result<()> {
-    verify_message(
-        &checkpoint_message(tree_head, signature.signed_at),
-        signature,
-        key,
-    )
-}
-
 pub(crate) fn verify_message(
     message: &[u8],
     signature: &WitnessSignature,
     key: &VerifyingKey,
 ) -> Result<()> {
-    let sig =
-        Signature::from_slice(&signature.signature).map_err(|_| WitnessError::InvalidSignature)?;
+    verify_ed25519(message, &signature.signature, key)
+}
+
+pub(crate) fn verify_ed25519(message: &[u8], signature: &[u8], key: &VerifyingKey) -> Result<()> {
+    let sig = Signature::from_slice(signature).map_err(|_| WitnessError::InvalidSignature)?;
     key.verify_strict(message, &sig)
         .map_err(|_| WitnessError::InvalidSignature)
 }
@@ -191,7 +176,11 @@ pub fn decode_public_key(hex_str: &str) -> Result<VerifyingKey> {
     hex::decode_to_slice(hex_str, &mut bytes)
         .map_err(|e| WitnessError::InvalidPublicKey(e.to_string()))?;
 
-    let key = VerifyingKey::from_bytes(&bytes)
+    decode_public_key_bytes(&bytes)
+}
+
+pub(crate) fn decode_public_key_bytes(bytes: &[u8; 32]) -> Result<VerifyingKey> {
+    let key = VerifyingKey::from_bytes(bytes)
         .map_err(|e| WitnessError::InvalidPublicKey(e.to_string()))?;
     if key.is_weak() {
         return Err(WitnessError::InvalidPublicKey(

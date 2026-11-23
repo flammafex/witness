@@ -95,6 +95,7 @@ touch "$PROJECT_ROOT/examples/gateway.db"
 WITNESS_BATCH_PERIOD_SECS="${WITNESS_BATCH_PERIOD_SECS:-10}" \
 "$PROJECT_ROOT/target/release/witness-gateway" \
     --config "$PROJECT_ROOT/examples/network.json" \
+    --log-key "$PROJECT_ROOT/examples/witness-log-private/log.key" \
     --port 8080 \
     --database "$PROJECT_ROOT/examples/gateway.db" \
     > "examples/gateway.log" 2>&1 &

@@ -10,11 +10,23 @@ use std::{str::FromStr, time::Duration};
 use witness_core::types::{AttestationJobResponse, AttestationJobStatus};
 use witness_core::{
     merkle::merkle_tree_hash, receipt_leaf, Attestation, AttestationBatch, SignedAttestation,
-    SignedTreeHead, TreeHead, WitnessSignature,
+    WitnessSignature,
 };
 
 use crate::epoch::epoch_secs;
 use crate::job_policy::AttestationJobPolicy;
+
+/// A published checkpoint: the exact signed note plus the fields the gateway
+/// indexes it by. The note is verified before it is stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredCheckpoint {
+    pub tree_size: u64,
+    pub root_hash: [u8; 32],
+    pub key_epoch: u64,
+    /// Threshold-th newest signer cosignature time.
+    pub fresh_as_of: u64,
+    pub note: String,
+}
 
 pub struct Storage {
     pool: SqlitePool,
@@ -1048,41 +1060,44 @@ impl Storage {
         Ok(Some((batch_id, merkle_index as usize, merkle_root)))
     }
 
-    // ========== RFC 9162 Signed Tree Heads ==========
+    // ========== C2SP checkpoints ==========
 
-    /// Persist a [`SignedTreeHead`] alongside the batch it was issued for.
-    /// `tree_size` is the global log size after `batch_id` was appended;
-    /// return whether a head was inserted or refreshed. A refresh must have
-    /// the same root and a strictly newer timestamp.
-    pub async fn store_sth(&self, sth: &SignedTreeHead, batch_id: i64) -> Result<bool> {
-        let signatures_json = serde_json::to_string(&sth.signatures)?;
-        let head = &sth.tree_head;
-        let tree_size = i64::try_from(head.tree_size)?;
+    /// Persist a verified checkpoint note alongside the batch it covers and
+    /// return whether a row was inserted or refreshed. A refresh must have the
+    /// same root and a strictly newer `fresh_as_of`. A different root at a
+    /// stored size is refused.
+    pub async fn store_checkpoint(
+        &self,
+        network_id: &str,
+        checkpoint: &StoredCheckpoint,
+        batch_id: i64,
+    ) -> Result<bool> {
+        let tree_size = i64::try_from(checkpoint.tree_size)?;
 
         let result = sqlx::query(
             r#"
-            INSERT INTO signed_tree_heads (
-                tree_size, network_id, timestamp, root_hash,
-                batch_id, signatures_json, created_at, key_epoch
+            INSERT INTO checkpoints (
+                network_id, tree_size, root_hash, key_epoch,
+                fresh_as_of, note, batch_id, created_at
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
             ON CONFLICT(network_id, tree_size) DO UPDATE SET
-                timestamp = excluded.timestamp,
+                key_epoch = excluded.key_epoch,
+                fresh_as_of = excluded.fresh_as_of,
+                note = excluded.note,
                 batch_id = excluded.batch_id,
-                signatures_json = excluded.signatures_json,
-                created_at = excluded.created_at,
-                key_epoch = excluded.key_epoch
-            WHERE excluded.timestamp > signed_tree_heads.timestamp
-                AND excluded.root_hash = signed_tree_heads.root_hash
+                created_at = excluded.created_at
+            WHERE excluded.fresh_as_of > checkpoints.fresh_as_of
+                AND excluded.root_hash = checkpoints.root_hash
             "#,
         )
+        .bind(network_id)
         .bind(tree_size)
-        .bind(&head.network_id)
-        .bind(i64::try_from(head.timestamp)?)
-        .bind(&head.root_hash[..])
+        .bind(&checkpoint.root_hash[..])
+        .bind(checkpoint.key_epoch as i64)
+        .bind(i64::try_from(checkpoint.fresh_as_of)?)
+        .bind(&checkpoint.note)
         .bind(batch_id)
-        .bind(&signatures_json)
         .bind(epoch_secs() as i64)
-        .bind(head.key_epoch as i64)
         .execute(&self.pool)
         .await?;
 
@@ -1093,18 +1108,18 @@ impl Storage {
         // The UPSERT already ruled out a conflicting write. The stored root
         // is immutable, so inspect it to distinguish a conflict from a retry.
         let stored_root: Vec<u8> = sqlx::query_scalar(
-            "SELECT root_hash FROM signed_tree_heads WHERE network_id = ?1 AND tree_size = ?2",
+            "SELECT root_hash FROM checkpoints WHERE network_id = ?1 AND tree_size = ?2",
         )
-        .bind(&head.network_id)
+        .bind(network_id)
         .bind(tree_size)
         .fetch_one(&self.pool)
         .await?;
-        if stored_root != head.root_hash {
+        if stored_root != checkpoint.root_hash {
             tracing::error!(
-                network_id = %head.network_id,
+                network_id,
                 tree_size,
                 stored_root = %hex::encode(stored_root),
-                proposed_root = %hex::encode(head.root_hash),
+                proposed_root = %hex::encode(checkpoint.root_hash),
                 "Refusing to store a conflicting checkpoint"
             );
             anyhow::bail!("Conflicting checkpoint at tree size {tree_size}");
@@ -1112,12 +1127,15 @@ impl Storage {
         Ok(false)
     }
 
-    /// Most-recent STH for `network_id`, or `None` if none has been issued.
-    pub async fn get_latest_sth(&self, network_id: &str) -> Result<Option<SignedTreeHead>> {
+    /// The largest stored checkpoint for `network_id`, if any.
+    pub async fn get_latest_checkpoint(
+        &self,
+        network_id: &str,
+    ) -> Result<Option<StoredCheckpoint>> {
         let row = sqlx::query(
             r#"
-            SELECT tree_size, timestamp, root_hash, signatures_json, key_epoch
-            FROM signed_tree_heads
+            SELECT tree_size, root_hash, key_epoch, fresh_as_of, note
+            FROM checkpoints
             WHERE network_id = ?1
             ORDER BY tree_size DESC
             LIMIT 1
@@ -1126,62 +1144,40 @@ impl Storage {
         .bind(network_id)
         .fetch_optional(&self.pool)
         .await?;
-
-        let Some(row) = row else {
-            return Ok(None);
-        };
-
-        Self::row_to_sth(network_id, row)
+        row.map(Self::row_to_checkpoint).transpose()
     }
 
-    /// Look up the STH for a specific `tree_size` (at most one per log size).
-    pub async fn get_sth(
+    /// The stored checkpoint at exactly `tree_size`, if one was published.
+    pub async fn get_checkpoint(
         &self,
         network_id: &str,
         tree_size: u64,
-    ) -> Result<Option<SignedTreeHead>> {
+    ) -> Result<Option<StoredCheckpoint>> {
         let row = sqlx::query(
             r#"
-            SELECT tree_size, timestamp, root_hash, signatures_json, key_epoch
-            FROM signed_tree_heads
+            SELECT tree_size, root_hash, key_epoch, fresh_as_of, note
+            FROM checkpoints
             WHERE network_id = ?1 AND tree_size = ?2
             "#,
         )
         .bind(network_id)
-        .bind(tree_size as i64)
+        .bind(i64::try_from(tree_size)?)
         .fetch_optional(&self.pool)
         .await?;
-
-        let Some(row) = row else {
-            return Ok(None);
-        };
-
-        Self::row_to_sth(network_id, row)
+        row.map(Self::row_to_checkpoint).transpose()
     }
 
-    fn row_to_sth(
-        network_id: &str,
-        row: sqlx::sqlite::SqliteRow,
-    ) -> Result<Option<SignedTreeHead>> {
-        let tree_size: i64 = row.get("tree_size");
-        let timestamp: i64 = row.get("timestamp");
+    fn row_to_checkpoint(row: sqlx::sqlite::SqliteRow) -> Result<StoredCheckpoint> {
         let root_vec: Vec<u8> = row.get("root_hash");
-        let root_hash: [u8; 32] = root_vec
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("Invalid root_hash length"))?;
-
-        let signatures_json: String = row.get("signatures_json");
-
-        Ok(Some(SignedTreeHead {
-            tree_head: TreeHead {
-                network_id: network_id.to_string(),
-                key_epoch: row.get::<i64, _>("key_epoch") as u64,
-                tree_size: tree_size as u64,
-                timestamp: timestamp as u64,
-                root_hash,
-            },
-            signatures: serde_json::from_str(&signatures_json)?,
-        }))
+        Ok(StoredCheckpoint {
+            tree_size: u64::try_from(row.get::<i64, _>("tree_size"))?,
+            root_hash: root_vec
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("Invalid root_hash length"))?,
+            key_epoch: row.get::<i64, _>("key_epoch") as u64,
+            fresh_as_of: u64::try_from(row.get::<i64, _>("fresh_as_of"))?,
+            note: row.get("note"),
+        })
     }
 
     /// Count closed log leaves using the counts validated by `store_batch`.
@@ -1955,7 +1951,7 @@ mod tests {
                 .fetch_all(&storage.pool)
                 .await
                 .unwrap();
-        assert_eq!(migrations, [1, 2]);
+        assert_eq!(migrations, [1, 2, 3]);
 
         for table in [
             "attestations",
@@ -1963,7 +1959,7 @@ mod tests {
             "batches",
             "batch_attestations",
             "sequences",
-            "signed_tree_heads",
+            "checkpoints",
         ] {
             let exists: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -2001,8 +1997,7 @@ mod tests {
             ("index", "idx_attestations_network_sequence"),
             ("index", "idx_attestation_jobs_due"),
             ("index", "idx_batch_attestations_hash"),
-            ("index", "idx_sth_batch_id"),
-            ("index", "idx_sth_network_latest"),
+            ("index", "idx_checkpoints_batch_id"),
             ("trigger", "attestations_status_insert"),
             ("trigger", "attestations_status_update"),
         ] {
@@ -2017,7 +2012,12 @@ mod tests {
             assert_eq!(exists, 1, "missing current {object_type} {name}");
         }
 
-        for table in ["cross_anchors", "external_anchor_proofs", "log_state"] {
+        for table in [
+            "cross_anchors",
+            "external_anchor_proofs",
+            "log_state",
+            "signed_tree_heads",
+        ] {
             let exists: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
             )
@@ -2033,7 +2033,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn protocol_v2_migration_applies_after_baseline_with_rows() {
+    async fn migrations_apply_after_baseline_with_rows_and_drop_old_tree_heads() {
         use sqlx::migrate::Migrate;
 
         let storage = Storage::new("sqlite::memory:").await.unwrap();
@@ -2054,16 +2054,18 @@ mod tests {
             .unwrap();
         }
         storage.migrate().await.unwrap();
-        let columns: Vec<String> =
-            sqlx::query_scalar("SELECT name FROM pragma_table_info('signed_tree_heads')")
-                .fetch_all(&storage.pool)
-                .await
-                .unwrap();
-        assert!(columns.iter().any(|name| name == "signatures_json"));
-        assert!(!columns.iter().any(|name| name == "signed_attestation_json"));
-        let sth = storage.get_latest_sth("network").await.unwrap().unwrap();
-        assert_eq!(sth.tree_head.key_epoch, 0);
-        assert!(sth.signatures.is_empty());
+        // Batches (the log leaves) survive; old JSON tree heads are dropped
+        // and the gateway re-checkpoints the log in C2SP format.
+        let batches: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM batches")
+            .fetch_one(&storage.pool)
+            .await
+            .unwrap();
+        assert_eq!(batches, 1);
+        assert!(storage
+            .get_latest_checkpoint("network")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
@@ -2286,7 +2288,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn store_sth_replaces_only_with_a_newer_checkpoint_for_the_same_root() {
+    async fn store_checkpoint_replaces_only_with_a_newer_checkpoint_for_the_same_root() {
         let storage = setup_test_db().await;
         let hash = [1; 32];
         let receipt = create_test_attestation(hash, 1);
@@ -2307,37 +2309,54 @@ mod tests {
             .await
             .unwrap();
 
-        let first = SignedTreeHead {
-            tree_head: TreeHead {
-                network_id: receipt.attestation.network_id,
-                key_epoch: 1,
-                tree_size: 1,
-                timestamp: 2,
-                root_hash: root,
-            },
-            signatures: receipt.signatures,
+        let network_id = receipt.attestation.network_id.as_str();
+        let first = StoredCheckpoint {
+            tree_size: 1,
+            root_hash: root,
+            key_epoch: 1,
+            fresh_as_of: 2,
+            note: "first note".into(),
         };
-        let mut refreshed = first.clone();
-        refreshed.tree_head.timestamp = 3;
-        refreshed.tree_head.key_epoch = 2;
-        refreshed.signatures[0].signed_at = 3;
-        assert!(storage.store_sth(&first, batch_id).await.unwrap());
-        assert!(storage.store_sth(&refreshed, batch_id).await.unwrap());
-        assert!(!storage.store_sth(&refreshed, batch_id).await.unwrap());
-        assert!(!storage.store_sth(&first, batch_id).await.unwrap());
+        let refreshed = StoredCheckpoint {
+            key_epoch: 2,
+            fresh_as_of: 3,
+            note: "refreshed note".into(),
+            ..first.clone()
+        };
+        assert!(storage
+            .store_checkpoint(network_id, &first, batch_id)
+            .await
+            .unwrap());
+        assert!(storage
+            .store_checkpoint(network_id, &refreshed, batch_id)
+            .await
+            .unwrap());
+        assert!(!storage
+            .store_checkpoint(network_id, &refreshed, batch_id)
+            .await
+            .unwrap());
+        assert!(!storage
+            .store_checkpoint(network_id, &first, batch_id)
+            .await
+            .unwrap());
 
         let mut conflicting = refreshed.clone();
-        conflicting.tree_head.timestamp += 1;
-        conflicting.tree_head.root_hash[0] ^= 1;
-        let error = storage.store_sth(&conflicting, batch_id).await.unwrap_err();
+        conflicting.fresh_as_of += 1;
+        conflicting.root_hash[0] ^= 1;
+        let error = storage
+            .store_checkpoint(network_id, &conflicting, batch_id)
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("Conflicting checkpoint"));
 
-        let stored = storage
-            .get_latest_sth(&refreshed.tree_head.network_id)
-            .await
-            .unwrap();
-        assert_eq!(stored, Some(refreshed));
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM signed_tree_heads")
+        let stored = storage.get_latest_checkpoint(network_id).await.unwrap();
+        assert_eq!(stored, Some(refreshed.clone()));
+        assert_eq!(
+            storage.get_checkpoint(network_id, 1).await.unwrap(),
+            Some(refreshed)
+        );
+        assert_eq!(storage.get_checkpoint(network_id, 2).await.unwrap(), None);
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM checkpoints")
             .fetch_one(&storage.pool)
             .await
             .unwrap();

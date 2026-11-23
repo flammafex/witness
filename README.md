@@ -15,6 +15,9 @@ signed the gateway needs some signers to sign both: at least `2m - N` of them
 for a threshold of `m` of `N` (just one for 2 of 3; more with a higher
 threshold). Each signer publishes the last checkpoint it signed, so an auditor
 that compares them detects such a split after the fact.
+Checkpoints use the [C2SP format](docs/architecture/checkpoints.md). You can
+ask independent witnesses to sign them and require those signatures when you
+verify.
 
 **What a valid receipt proves:** a majority of the signing keys you trust
 signed this exact hash, gateway timestamp, network ID, sequence number, and key
@@ -62,6 +65,7 @@ was logged (check that with `--require-log-inclusion`). See
 - [Testing Guide](TESTING.md): local, unit, integration, and manual test workflows.
 - [Contributing](CONTRIBUTING.md): development checks and security-sensitive change guidance.
 - [Changelog](CHANGELOG.md): release notes and compatibility changes.
+- [Migration to v0.11](docs/migration-0.11.md): C2SP checkpoints and log keys.
 - [Migration to v0.10](docs/migration-0.10.md): protocol v2 (signer-attested time, checkpoint signing, key epochs).
 - [Protocol v2](docs/architecture/protocol-v2.md): exact signed messages and verification rules.
 
@@ -84,7 +88,7 @@ Start with the [documentation home](docs/index.md) or the [quick start](docs/qui
 
 ```bash
 # Start the network (gateway + 3 signers)
-docker compose up --build
+docker compose -f docker-compose.yaml -f docker-compose.build.yaml up --build
 
 # Reserve an attestation job for the SHA-256 hash of "hello"
 curl -X POST http://localhost:8080/v1/attestations \
@@ -166,7 +170,8 @@ witness config
 | `GET` | `/v1/attestations/:hash` | Read a stable job snapshot |
 | `POST` | `/v1/verify` | Verify a signed attestation |
 | `GET` | `/v1/bundle/:hash` | Receipt plus inclusion proof under the latest signed checkpoint (once logged) |
-| `GET` | `/v1/log/sth` | Latest signed checkpoint |
+| `GET` | `/checkpoint` | Latest checkpoint as a plain-text signed note |
+| `GET` | `/v1/log/checkpoint` | Latest signed checkpoint, wrapped in JSON |
 | `GET` | `/v1/log/proof?hash=&tree_size=` | Inclusion proof for a receipt |
 | `GET` | `/v1/log/consistency?first=&second=` | Consistency proof between two checkpoints |
 | `GET` | `/v1/key-history` | Signed key transitions (verify against your pinned key file) |

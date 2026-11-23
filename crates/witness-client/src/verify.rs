@@ -2,8 +2,8 @@
 
 use witness_core::{
     LogConsistencyProof, LogInclusionProof, NetworkVerificationConfig, ProofBundle,
-    ProofBundleVerification, ReceiptVerification, SignedAttestation, SignedTreeHead,
-    VerifiedKeyHistory,
+    ProofBundleVerification, ReceiptVerification, SignedAttestation, VerifiedCheckpoint,
+    VerifiedKeyHistory, WitnessPolicy,
 };
 
 use crate::error::{Error, Result};
@@ -49,31 +49,30 @@ pub fn verify_with_history(
 pub fn verify_proof_bundle(
     bundle: &ProofBundle,
     history: &VerifiedKeyHistory,
+    now: u64,
+    policy: Option<&WitnessPolicy>,
 ) -> Result<ProofBundleVerification> {
-    witness_core::verify_proof_bundle(bundle, history).map_err(Error::Verification)
+    witness_core::verify_proof_bundle(bundle, history, now, policy).map_err(Error::Verification)
 }
 
-/// Verify a checkpoint with the trusted config for its epoch.
-pub fn verify_sth(sth: &SignedTreeHead, config: &NetworkVerificationConfig) -> Result<usize> {
-    witness_core::verify_signed_tree_head(sth, config).map_err(Error::Verification)
+/// Authenticate a C2SP checkpoint and optional independent witness policy.
+pub fn verify_checkpoint(
+    note: &str,
+    history: &VerifiedKeyHistory,
+    now: u64,
+    policy: Option<&WitnessPolicy>,
+) -> Result<VerifiedCheckpoint> {
+    witness_core::verify_checkpoint(note, history, now, policy).map_err(Error::Verification)
 }
 
-/// Verify consistency between checkpoints of the same epoch.
+/// Authenticate both checkpoints and their consistency path.
 pub fn verify_consistency(
     proof: &LogConsistencyProof,
-    config: &NetworkVerificationConfig,
-) -> Result<()> {
-    verify_consistency_with(proof, config, config)
-}
-
-/// Verify consistency, authenticating each checkpoint with its own trusted config.
-pub fn verify_consistency_with(
-    proof: &LogConsistencyProof,
-    old_config: &NetworkVerificationConfig,
-    new_config: &NetworkVerificationConfig,
-) -> Result<()> {
-    witness_core::verify_log_consistency_with(proof, old_config, new_config)
-        .map_err(Error::Verification)
+    history: &VerifiedKeyHistory,
+    now: u64,
+    policy: Option<&WitnessPolicy>,
+) -> Result<(VerifiedCheckpoint, VerifiedCheckpoint)> {
+    witness_core::verify_log_consistency(proof, history, now, policy).map_err(Error::Verification)
 }
 
 /// Verify inclusion of a receipt leaf under an authenticated checkpoint.
@@ -82,7 +81,10 @@ pub fn verify_consistency_with(
 pub fn verify_log_inclusion(
     proof: &LogInclusionProof,
     leaf: [u8; 32],
-    config: &NetworkVerificationConfig,
-) -> Result<usize> {
-    witness_core::verify_log_inclusion(proof, leaf, config).map_err(Error::Verification)
+    history: &VerifiedKeyHistory,
+    now: u64,
+    policy: Option<&WitnessPolicy>,
+) -> Result<VerifiedCheckpoint> {
+    witness_core::verify_log_inclusion(proof, leaf, history, now, policy)
+        .map_err(Error::Verification)
 }

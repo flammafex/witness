@@ -12,7 +12,7 @@ Use SQLite's backup facility so WAL state is handled consistently:
 sqlite3 /var/lib/witness/gateway.db ".backup '/backups/gateway-YYYYMMDD-HHMMSS.db'"
 ```
 
-Back up the binary version, gateway database, network config, and signed key
+Back up the binary version, gateway database, network config, log key, and signed key
 history as a set. Back up each signer's config and latest checkpoint state
 separately; never copy state between signers. Protect backups containing
 keys or bearer tokens, and test restoration.
@@ -33,5 +33,5 @@ review the last known checkpoint before resuming service.
 A database backup protects against some process, host, and disk failures. It
 does not make gateway records tamper-evident, prove historical gateway
 honesty, or replace client verification of signatures and proofs. Preserve
-independent signed attestations, signed tree heads, consistency proofs, and
+independent signed receipts, signed checkpoints, consistency proofs, and
 auditor state when those are part of the deployment's evidence model.

@@ -19,6 +19,8 @@ The gateway's relevant flags are:
 | --- | --- | --- |
 | `--config` | `network.json` | Network configuration |
 | `--key-history` (`WITNESS_KEY_HISTORY`) | none | Signed key history file, needed after the first key change |
+| `--log-key` (`WITNESS_LOG_KEY_FILE`) | none | Private log key file. Required unless batching is disabled |
+| `--external-witnesses` (`WITNESS_EXTERNAL_WITNESSES`) | none | JSON file listing optional independent C2SP witnesses |
 | `--host` | `127.0.0.1` | Listen interface |
 | `--port` | `8080` | HTTP listen port |
 | `--database` | `gateway.db` | SQLite path |
@@ -37,6 +39,7 @@ Example with persistent local storage:
 WITNESS_JOB_SIGNING_WINDOW_SECS=300 \
 target/release/witness-gateway \
   --config /etc/witness/network.json \
+  --log-key /etc/witness/log.key \
   --host 127.0.0.1 \
   --port 8080 \
   --database /var/lib/witness/gateway.db
@@ -55,7 +58,7 @@ upstream, use `WITNESS_TRUSTED_PROXIES=127.0.0.1/32`.
 ## Network and witness configuration
 
 `network.json` defines the network ID, `key_epoch`, signature scheme,
-majority threshold, `time_policy.max_skew_secs`, and signer keys and
+majority threshold, `time_policy.max_skew_secs`, log origin and key, and signer keys and
 endpoints. Every signer entry must have a nonempty `auth_token`. If you
 configure a key history file, the gateway checks that it ends at the key set
 and epoch in `network.json`.
@@ -69,8 +72,31 @@ signer's own host and copy only its public key and bearer token into
 `network.json`. Do not mount signer key files into the gateway.
 
 Use trusted paths to the signers. Allow the gateway to reach `/v1/sign`,
-`/v1/checkpoint`, and `/v1/checkpoint/state`; do not expose these three routes
-to untrusted sources.
+and `/add-checkpoint`; do not expose those routes to untrusted sources.
+Receipt signing uses a bearer token. Checkpoint signing checks the log's
+signature instead.
+
+## Log key and independent witnesses
+
+Choose a stable `log.origin` such as `example.org/witness/my-network`. Do not
+reuse it for a new, empty log. Use `witness-node --generate-key` on the gateway
+host to generate a separate Ed25519 keypair. Put just the 64 hex characters of
+the private seed in the `--log-key` file and restrict it to the gateway user
+(mode `0600`). Put the corresponding public key in `log.public_key`. Give
+signers only the origin and public key.
+
+To add an independent witness, give its operator the log verifier key printed
+by `witness keys vkeys --network-config FILE`. Add its name, C2SP Ed25519
+cosignature verifier key, and base URL to your `--external-witnesses` file:
+
+```json
+[{"name":"witness.example/w1","vkey":"<witness verifier key>","url":"https://witness.example/submit"}]
+```
+
+The gateway appends `/add-checkpoint` to the URL. It attaches valid external
+signatures it receives, but publication does not require them. A client that
+needs those signatures must set its own
+[witness policy](../api/cli.md). The latest note is public at `/checkpoint`.
 
 ## Public routes and admission
 

@@ -66,6 +66,7 @@ touch "$PROJECT_ROOT/examples/gateway1/gateway.db"
 
 cargo run --release -p witness-gateway -- \
     --config "$PROJECT_ROOT/examples/gateway1/network.json" \
+    --log-key "$PROJECT_ROOT/examples/gateway1/witness-log-private/log.key" \
     --port 5001 \
     --database "$PROJECT_ROOT/examples/gateway1/gateway.db" \
     > "examples/gateway1/gateway.log" 2>&1 &
@@ -79,6 +80,7 @@ touch "$PROJECT_ROOT/examples/gateway2/gateway.db"
 
 cargo run --release -p witness-gateway -- \
     --config "$PROJECT_ROOT/examples/gateway2/network.json" \
+    --log-key "$PROJECT_ROOT/examples/gateway2/witness-log-private/log.key" \
     --port 5002 \
     --database "$PROJECT_ROOT/examples/gateway2/gateway.db" \
     > "examples/gateway2/gateway.log" 2>&1 &

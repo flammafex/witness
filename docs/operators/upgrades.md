@@ -4,6 +4,9 @@ Witness is pre-1.0. Pin a reviewed commit or release, read its changes, and
 upgrade deliberately. The gateway's SQL migrations are compiled into the
 binary and run automatically at startup; they are forward-only.
 
+**Moving to v0.11:** start a new network and log. See the
+[migration guide](../migration-0.11.md) before changing an existing deployment.
+
 **Moving to v0.10:** protocol v2 does not verify v1 receipts or checkpoints.
 Follow the [migration guide](../migration-0.10.md): start a new network with
 a fresh gateway database and signer state files, and preserve old evidence
@@ -13,7 +16,7 @@ with its compatible verifier and public keys.
 
 1. Review the new binary, configuration changes, and release notes.
 2. Create and test a compatible SQLite backup and save the matching
-   configuration, signed key history, and signer checkpoint state.
+   configuration, log key, signed key history, and signer checkpoint state.
 3. Build the gateway from the reviewed source:
 
    ```bash

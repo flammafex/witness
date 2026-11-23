@@ -13,11 +13,11 @@ use utoipa::OpenApi;
 
 use witness_core::types::{AttestationJobResponse, AttestationJobStatus, CreateAttestationRequest};
 use witness_core::{
-    Attestation, ConsistencyProof, KeyHistory, KeySet, KeyTransition, KeyTransitionBody,
-    LogCheckpointRef, LogConsistencyProof, LogInclusionProof, NetworkConfigPublic,
-    NetworkVerificationConfig, ProofBundle, SignatureScheme, SignedAttestation, SignedTreeHead,
-    TimePolicy, TransitionReason, TreeHead, VerificationWitnessInfo, VerifyRequest, VerifyResponse,
-    WitnessSignature,
+    Attestation, CheckpointResponse, ConsistencyProof, KeyHistory, KeySet, KeyTransition,
+    KeyTransitionBody, LogCheckpointRef, LogConsistencyProof, LogInclusionProof, LogInfo,
+    NetworkConfigPublic, NetworkVerificationConfig, ProofBundle, SignatureScheme,
+    SignedAttestation, TimePolicy, TransitionReason, VerificationWitnessInfo, VerifyRequest,
+    VerifyResponse, WitnessSignature,
 };
 
 use super::routes::HealthResponse;
@@ -27,9 +27,10 @@ use super::routes::HealthResponse;
 #[openapi(
     info(
         title = "Witness Gateway API",
-        description = "Client-facing HTTP API for the Witness m-of-N co-signing gateway.\n\n\
-            All hashes and signatures are lowercase hex strings (no `0x` prefix). \
-            Receipt and checkpoint signatures each bind an individual signer's `signed_at` time. \
+        description = "Client-facing HTTP API for the Witness timestamp receipt service.\n\n\
+            Hashes and receipt signatures in JSON are lowercase hex strings (no `0x` prefix). \
+            Receipt signatures each bind an individual signer's `signed_at` time; log \
+            checkpoints are C2SP signed notes (see docs/architecture/checkpoints.md). \
             See docs/architecture/protocol-v2.md for normative encoding rules.\n\n\
             Operator-facing routes (`/metrics`, `/admin/*`) are \
             intentionally not documented here. The WebSocket event stream is documented in \
@@ -45,8 +46,9 @@ use super::routes::HealthResponse;
         super::routes::get_attestation_handler,
         super::routes::verify_handler,
         super::routes::get_proof_bundle_handler,
-        super::routes::get_latest_sth_handler,
-        super::routes::get_sth_at_size_handler,
+        super::routes::get_checkpoint_text_handler,
+        super::routes::get_latest_checkpoint_handler,
+        super::routes::get_checkpoint_at_size_handler,
         super::routes::get_consistency_handler,
         super::routes::get_consistency_proof_handler,
         super::routes::get_log_proof_handler,
@@ -75,8 +77,8 @@ use super::routes::HealthResponse;
             VerifyRequest,
             VerifyResponse,
             ProofBundle,
-            SignedTreeHead,
-            TreeHead,
+            CheckpointResponse,
+            LogInfo,
             LogConsistencyProof,
             ConsistencyProof,
             LogInclusionProof,
@@ -88,7 +90,7 @@ use super::routes::HealthResponse;
         (name = "attestations", description = "Attestation lifecycle"),
         (name = "verify", description = "Gateway verification opinion"),
         (name = "proofs", description = "Merkle / proof bundle retrieval"),
-        (name = "log", description = "RFC 9162 transparency log"),
+        (name = "log", description = "C2SP checkpoints and RFC 9162 proofs"),
         (name = "events", description = "WebSocket event stream (see docs/asyncapi.yaml)")
     )
 )]

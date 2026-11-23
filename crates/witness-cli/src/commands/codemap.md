@@ -39,26 +39,26 @@ Per-subcommand implementations for the `witness` CLI. Each module formats user i
 - **Verify**: authenticates key history from `--key-history` or `/v1/key-history`
   against `--network-config` and displays verified epochs and current epoch.
 - **Digest**: prints the hex `key_set_digest` of `--network-config`.
+- **Vkeys**: prints the log vkey and signer cosignature vkeys from validated `--network-config`, without network access.
 
-### `log sth` — `log.rs`
+### `log checkpoint` — `log.rs`
 
-- **Args**: `--output`, `--verify`.
-- **Route**: `GET /v1/log/sth` via `WitnessClient::sth()`; with `--verify`, use
-  the pinned config or authenticated history to verify the checkpoint's epoch.
-- **Behavior**: displays the gateway's latest `SignedTreeHead` (tree size, timestamp, network, root hash).
+- **Args**: `--output`, `--verify`, `--max-checkpoint-age`, `--witness-policy`.
+- **Route**: `GET /v1/log/checkpoint` via `WitnessClient::checkpoint()`; with `--verify`, authenticate the C2SP note against pinned key history and optional witness policy.
+- **Behavior**: displays the checkpoint note. Verified age comes from `fresh_as_of`, not the newest cosignature. The old `sth` command is rejected.
 
 ### `log consistency` — `log.rs`
 
-- **Args**: `--first <tree_size>`, `--second <tree_size>` (must match published STHs), `--output`, `--verify`.
+- **Args**: `--first <tree_size>`, `--second <tree_size>` (must match published checkpoints), `--output`, `--verify`, `--witness-policy`.
 - **Route**: `GET /v1/log/consistency?first={}&second={}` via `WitnessClient::consistency`;
-  with `--verify`, use `verify_log_consistency_with` and each checkpoint's epoch config.
+  with `--verify`, authenticate both notes and optional policy via `verify_consistency`.
 - **Behavior**: fetches and displays the RFC 9162 consistency proof linking the two tree sizes (old/new roots + proof hashes).
 
 ### `verify-proof` — `verify_proof.rs`
 
 - **Args**: `--bundle <file>` or `--hash`; `--network-config` or `--trust-gateway`;
-  optional `--key-history`, `--require-log-inclusion`, and `--output`.
-- **Routes**: `/v1/bundle/{hash}` for a fetched bundle; `/v1/log/sth` and
+  optional `--key-history`, `--require-log-inclusion`, `--max-checkpoint-age`, `--witness-policy`, and `--output`.
+- **Routes**: `/v1/bundle/{hash}` for a fetched bundle; `/v1/log/checkpoint` and
   `/v1/log/proof` for required evidence missing from the bundle.
 - **Behavior**: binds fetched bundles to the expected hash and verifies the
   receipt and any inclusion evidence locally. For compromised receipts the

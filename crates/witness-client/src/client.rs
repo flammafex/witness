@@ -7,8 +7,7 @@ use serde::de::{DeserializeOwned, Error as _};
 use witness_core::types::{AttestationJobResponse, AttestationJobStatus, CreateAttestationRequest};
 use witness_core::{
     ConsistencyProof, KeyHistory, LogConsistencyProof, LogInclusionProof, NetworkConfigPublic,
-    NetworkVerificationConfig, ProofBundle, SignedAttestation, SignedTreeHead, SignerCheckpoint,
-    VerifyRequest, VerifyResponse,
+    NetworkVerificationConfig, ProofBundle, SignedAttestation, VerifyRequest, VerifyResponse,
 };
 
 use crate::error::{Error, Result};
@@ -376,27 +375,46 @@ impl WitnessClient {
     // Transparency log
     // ========================================================================
 
-    /// Latest signed tree head for the gateway's home network.
-    pub async fn sth(&self) -> Result<SignedTreeHead> {
-        let req = self.client.get(self.url("/v1/log/sth"));
-        self.send_json(req, true).await
+    /// Latest C2SP checkpoint note.
+    pub async fn checkpoint(&self) -> Result<String> {
+        #[derive(serde::Deserialize)]
+        struct Response {
+            checkpoint: String,
+        }
+        let req = self.client.get(self.url("/v1/log/checkpoint"));
+        let response: Response = self.send_json(req, true).await?;
+        Ok(response.checkpoint)
     }
 
-    /// Look up a historical STH at a specific tree size.
-    pub async fn sth_at_size(&self, tree_size: u64) -> Result<SignedTreeHead> {
-        let path = format!("/v1/log/sth/{}", tree_size);
+    /// Look up a historical checkpoint note, rejecting a different tree size.
+    pub async fn checkpoint_at_size(&self, tree_size: u64) -> Result<String> {
+        #[derive(serde::Deserialize)]
+        struct Response {
+            checkpoint: String,
+        }
+        let path = format!("/v1/log/checkpoint/{}", tree_size);
         let req = self.client.get(self.url(&path));
-        self.send_json(req, true).await
+        let response: Response = self.send_json(req, true).await?;
+        let note =
+            witness_core::note::Note::parse(&response.checkpoint).map_err(Error::Verification)?;
+        let checkpoint =
+            witness_core::Checkpoint::from_note_text(&note.text).map_err(Error::Verification)?;
+        if checkpoint.tree_size != tree_size {
+            return Err(Error::ResponseMismatch {
+                reason: "checkpoint is not for the requested tree size".into(),
+            });
+        }
+        Ok(response.checkpoint)
     }
 
-    /// Consistency proof linking two prior STHs (`first ≥ 1`, `first ≤ second`).
+    /// Consistency proof linking two published checkpoints.
     pub async fn consistency(&self, first: u64, second: u64) -> Result<LogConsistencyProof> {
         let path = format!("/v1/log/consistency?first={}&second={}", first, second);
         let req = self.client.get(self.url(&path));
         self.send_json(req, true).await
     }
 
-    /// Fetch a bare RFC 9162 consistency proof, without requiring STHs at
+    /// Fetch a bare RFC 9162 consistency proof, without requiring checkpoints at
     /// either size. Verify the hashes against independently obtained heads.
     pub async fn consistency_proof(&self, first: u64, second: u64) -> Result<ConsistencyProof> {
         let req = self
@@ -417,9 +435,27 @@ impl WitnessClient {
     /// Fetch a signer's latest checkpoint directly from its public base URL.
     /// A signer with no checkpoint returns [`Error::NotFound`]. This does not
     /// authenticate the checkpoint; verify the signature against trusted keys.
-    pub async fn signer_checkpoint(&self, signer_base_url: &str) -> Result<SignerCheckpoint> {
-        let url = format!("{}/v1/checkpoint", signer_base_url.trim_end_matches('/'));
-        self.send_json(self.client.get(url), true).await
+    pub async fn signer_checkpoint(&self, signer_base_url: &str, origin: &str) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let url = format!(
+            "{}/{}/checkpoint",
+            signer_base_url.trim_end_matches('/'),
+            hex::encode(Sha256::digest(origin.as_bytes()))
+        );
+        let response = self.client.get(url).send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await?;
+            return Err(if status.as_u16() == 404 {
+                Error::NotFound(body)
+            } else {
+                Error::Http {
+                    status: status.as_u16(),
+                    body,
+                }
+            });
+        }
+        Ok(response.text().await?)
     }
 
     /// RFC 9162 inclusion proof for the receipt leaf at `tree_size`.

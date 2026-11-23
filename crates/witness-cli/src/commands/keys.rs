@@ -5,6 +5,11 @@ use super::verification_config::{load_network_config, HistorySource};
 
 #[derive(Subcommand)]
 pub enum KeysCommands {
+    /// Print the log and signer C2SP verifier keys
+    Vkeys {
+        #[arg(long)]
+        network_config: String,
+    },
     /// Verify the key history against an independent pin
     Verify {
         #[arg(long)]
@@ -22,6 +27,26 @@ pub enum KeysCommands {
 
 pub async fn run(gateway: &str, command: KeysCommands) -> Result<()> {
     match command {
+        KeysCommands::Vkeys { network_config } => {
+            let config = load_network_config(&network_config)?;
+            config.validate()?;
+            println!(
+                "{}",
+                witness_core::log_vkey(
+                    &config.log.origin,
+                    &witness_core::decode_public_key(&config.log.public_key)?
+                )
+            );
+            for signer in &config.witnesses {
+                println!(
+                    "{}",
+                    witness_core::cosigner_vkey(
+                        &signer.id,
+                        &witness_core::decode_public_key(&signer.pubkey)?
+                    )
+                );
+            }
+        }
         KeysCommands::Verify {
             network_config,
             history,

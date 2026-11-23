@@ -1,0 +1,79 @@
+{
+  "checkpoint": {
+    "origin": "example.org/witness/网络",
+    "root_hash": "a5e070bf48b86aa2def5cc621d5b0a0abe9b3ef968ae1fca076c0e62bc0507c8",
+    "tree_size": 5
+  },
+  "config": {
+    "id": "checkpoint-net",
+    "key_epoch": 4,
+    "log": {
+      "origin": "example.org/witness/网络",
+      "public_key": "5c9c6df261c9cb840475776aaefcd944b405328fab28f9b3a95ef40490d3de84"
+    },
+    "signature_scheme": "ed25519",
+    "threshold": 2,
+    "time_policy": {
+      "max_skew_secs": 300
+    },
+    "witnesses": [
+      {
+        "id": "example.org/witness/w1",
+        "pubkey": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"
+      },
+      {
+        "id": "example.org/witness/w2",
+        "pubkey": "204040e364c10f2bec9c1fe500a1cd4c247c89d650a01ed7e82caba867877c21"
+      },
+      {
+        "id": "example.org/witness/w3",
+        "pubkey": "66cd608b928b88e50e0efeaa33faf1c43cefe07294b0b87e9fe0aba6a3cf7633"
+      }
+    ]
+  },
+  "cosignatures": [
+    {
+      "key_id": 3435626774,
+      "message": "cosignature/v1\ntime 1700000010\nexample.org/witness/网络\n5\npeBwv0i4aqLe9cxiHVsKCr6bPvlorh/KB2wOYrwFB8g=\n",
+      "name": "example.org/witness/w1",
+      "public_key_hex": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+      "signature_hex": "000000006553f10aec3d5d4db4a7f36209bd847cb8b9f20b6176b4275d9510b3b1597c24d15724ecee6679c9056388f6b9862c91cae9bcd89c5b7f1e042789e79f50e112b2dc920e",
+      "signature_line": "— example.org/witness/w1 zMeBFgAAAABlU/EK7D1dTbSn82IJvYR8uLnyC2F2tCddlRCzsVl8JNFXJOzuZnnJBWOI9rmGLJHK6bzYnFt/HgQnieefUOESstySDg==\n",
+      "timestamp": 1700000010,
+      "vkey": "example.org/witness/w1+ccc78116+BNBKsjJ0K7SrOhNovUYV5ObQIkq3GgFrr4UgozLJd4c3"
+    },
+    {
+      "key_id": 1988842220,
+      "message": "cosignature/v1\ntime 1700000007\nexample.org/witness/网络\n5\npeBwv0i4aqLe9cxiHVsKCr6bPvlorh/KB2wOYrwFB8g=\n",
+      "name": "example.org/witness/w2",
+      "public_key_hex": "204040e364c10f2bec9c1fe500a1cd4c247c89d650a01ed7e82caba867877c21",
+      "signature_hex": "000000006553f1071c533039cf36ce78434f22fe3cef8d884015407f7f7715bd891f449b50b9af8075058ca83f008fef711515f6875725c55d88e5e4769049c454fb4817ba80d705",
+      "signature_line": "— example.org/witness/w2 dotS7AAAAABlU/EHHFMwOc82znhDTyL+PO+NiEAVQH9/dxW9iR9Em1C5r4B1BYyoPwCP73EVFfaHVyXFXYjl5HaQScRU+0gXuoDXBQ==\n",
+      "timestamp": 1700000007,
+      "vkey": "example.org/witness/w2+768b52ec+BCBAQONkwQ8r7Jwf5QChzUwkfInWUKAe1+gsq6hnh3wh"
+    },
+    {
+      "key_id": 1501914012,
+      "message": "cosignature/v1\ntime 1700000004\nexample.org/witness/网络\n5\npeBwv0i4aqLe9cxiHVsKCr6bPvlorh/KB2wOYrwFB8g=\n",
+      "name": "example.org/witness/w3",
+      "public_key_hex": "66cd608b928b88e50e0efeaa33faf1c43cefe07294b0b87e9fe0aba6a3cf7633",
+      "signature_hex": "000000006553f104c91f76c26e2e6352789536153e4de05508e7c06b42635908dd1544947c67cd81878be2800b03ef5f4603e15d7eb6c1653a3f6ab56ce068ed2e2584bcc564740c",
+      "signature_line": "— example.org/witness/w3 WYVjnAAAAABlU/EEyR92wm4uY1J4lTYVPk3gVQjnwGtCY1kI3RVElHxnzYGHi+KACwPvX0YD4V1+tsFlOj9qtWzgaO0uJYS8xWR0DA==\n",
+      "timestamp": 1700000004,
+      "vkey": "example.org/witness/w3+5985639c+BGbNYIuSi4jlDg7+qjP68cQ87+BylLC4fp/gq6ajz3Yz"
+    }
+  ],
+  "fresh_as_of": 1700000007,
+  "log_signature": {
+    "key_id": 2950380859,
+    "name": "example.org/witness/网络",
+    "public_key_hex": "5c9c6df261c9cb840475776aaefcd944b405328fab28f9b3a95ef40490d3de84",
+    "signature_hex": "6fbf9c15641fa76d662866f36450e407d9bd022e0d95445af45f9fb4d519b5a42732307176ebac7cdaab2f9d23d92a72841ab2219d653c132633c3b91d52ac0a",
+    "signature_line": "— example.org/witness/网络 r9s9O2+/nBVkH6dtZihm82RQ5AfZvQIuDZVEWvRfn7TVGbWkJzIwcXbrrHzaqy+dI9kqcoQasiGdZTwTJjPDuR1SrAo=\n",
+    "vkey": "example.org/witness/网络+afdb3d3b+AVycbfJhycuEBHV3aq782US0BTKPqyj5s6le9ASQ096E"
+  },
+  "note": "example.org/witness/网络\n5\npeBwv0i4aqLe9cxiHVsKCr6bPvlorh/KB2wOYrwFB8g=\n\n— example.org/witness/网络 r9s9O2+/nBVkH6dtZihm82RQ5AfZvQIuDZVEWvRfn7TVGbWkJzIwcXbrrHzaqy+dI9kqcoQasiGdZTwTJjPDuR1SrAo=\n— example.org/witness/w1 zMeBFgAAAABlU/EK7D1dTbSn82IJvYR8uLnyC2F2tCddlRCzsVl8JNFXJOzuZnnJBWOI9rmGLJHK6bzYnFt/HgQnieefUOESstySDg==\n— example.org/witness/w2 dotS7AAAAABlU/EHHFMwOc82znhDTyL+PO+NiEAVQH9/dxW9iR9Em1C5r4B1BYyoPwCP73EVFfaHVyXFXYjl5HaQScRU+0gXuoDXBQ==\n— example.org/witness/w3 WYVjnAAAAABlU/EEyR92wm4uY1J4lTYVPk3gVQjnwGtCY1kI3RVElHxnzYGHi+KACwPvX0YD4V1+tsFlOj9qtWzgaO0uJYS8xWR0DA==\n",
+  "note_text": "example.org/witness/网络\n5\npeBwv0i4aqLe9cxiHVsKCr6bPvlorh/KB2wOYrwFB8g=\n",
+  "now": 1700000010,
+  "version": 5
+}

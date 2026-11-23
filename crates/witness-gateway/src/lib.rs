@@ -5,6 +5,7 @@ pub mod epoch;
 pub mod error;
 pub mod http_client;
 pub mod job_policy;
+pub mod log_key;
 pub use job_policy::AttestationJobPolicy;
 pub mod metrics;
 pub mod node_client;

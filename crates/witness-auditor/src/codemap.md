@@ -6,9 +6,9 @@ Five modules implementing the auditor: the CLI entry point (`main.rs`), module r
 
 ### `main.rs`
 
-- **Responsibility**: binary entry point; clap CLI (`--gateway`, `--database`, `--network-config`); pinned-config validation; storage bootstrap; command dispatch.
+- **Responsibility**: CLI, pin and optional policy loading, storage setup, and command dispatch. `--signer` and `--monitor-witness` add direct monitoring endpoints.
 - **Key items**: `Cli { gateway, database, network_config }`, `Commands::{Check, Watch{interval}, Status, History{limit}}`; `load_required_pinned_config()`; `tracing_subscriber::fmt::init()`.
-- **Flow**: for `Check`/`Watch`, parse and validate `--network-config` before opening storage or constructing an auditor; open `Storage::new(db)` + `storage.migrate()` → dispatch. `Check` runs one `Auditor::tick()` and prints/exits per `TickResult` (exit 1 on `Failed`); `Watch` reuses one pinned-config `Auditor` across `tick()` calls with `tokio::time::sleep(interval)`; `Status`/`History` query `Storage` for the latest STH/failures/STH history without a pin.
+- **Flow**: for `check`/`watch`, load the pin before opening storage. `check` runs one `Auditor::tick()` and exits 1 on `Failed`; `watch` repeats the check. `status` and `history` read saved checkpoints and failures without a pin.
 - **Consumers**: the `witness-auditor` binary.
 
 ### `lib.rs`
@@ -19,21 +19,21 @@ Five modules implementing the auditor: the CLI entry point (`main.rs`), module r
 ### `audit.rs`
 
 - **Responsibility**: core auditor logic — one poll-and-verify cycle against a gateway and an operator-pinned trust anchor.
-- **Key types**: `TickResult::{NoChange, NewSth(SignedTreeHead), Failed}`; `Auditor { gateway_url, client: GatewayClient, storage: Storage, pinned_config: NetworkVerificationConfig }`.
-- **Key functions**: `Auditor::tick` authenticates fetched key history against the pin and checks the latest checkpoint's epoch and signatures; `audit_with_previous` checks regression, root mismatch, and proof head binding, then calls `verify_log_consistency_with` using both epoch configs.
-- **Behavior**: every failure path records a `FailureType` (Fetch / SthSignature / Consistency / TreeSizeRegression / RootMismatch) with a detail string before returning `Failed`.
+- **Key types**: `TickResult::{NoChange, NewCheckpoint(VerifiedCheckpoint), Failed}`.
+- **Key functions**: `Auditor::tick` authenticates history, then checks signatures, policy, freshness, and continuity with the latest accepted checkpoint. Direct comparisons check signed notes from signers and independent witnesses.
+- **Evidence**: recorded conflicts retain the signed notes, not just their roots.
 - **Consumers**: `main.rs` (`check`, `watch`).
 
 ### `client.rs`
 
 - **Responsibility**: minimal `reqwest` HTTP client for the gateway's log endpoints (30 s timeout).
 - **Key types**: `GatewayClient { client, gateway_url }` (normalizes trailing `/`).
-- **Key functions / routes**: `get_latest_sth()` → `GET /v1/log/sth`; `get_consistency_proof(first, second)` → `GET /v1/log/consistency?first=&second=`; `key_history()` → `GET /v1/key-history`. The pin is never fetched from the gateway.
+- **Key routes**: gateway `GET /checkpoint`, `/v1/log/consistency`, `/v1/log/consistency-proof`, and `/v1/key-history`; witnesses `GET /<origin hash>/checkpoint`. The pin is never fetched from the gateway.
 - **Consumers**: `audit.rs`.
 
 ### `storage.rs`
 
 - **Responsibility**: persistent auditor state — the anti-rollback memory. WAL SQLite via `sqlx`.
-- **Key types**: `Storage { pool: SqlitePool }`; `FailureType` enum (`as_str` variants: `fetch`, `sth_signature`, `consistency`, `tree_size_regression`, `root_mismatch`); `RecordedFailure` struct.
-- **Key functions**: `new` (WAL + `create_if_missing`), `migrate`, `record_sth` (INSERT OR IGNORE, stores the full v2 STH in `signed_attestation_json`), `latest_sth`, `sth_at`, `record_failure` (append-only), `recent_sths`/`recent_failures`.
+- **Key types**: `Storage`, `FailureType`, `RecordedFailure`.
+- **Key functions**: `record_checkpoint` stores the signed note and verified data in the existing JSON column; `latest_checkpoint` and `recent_checkpoints` read accepted checkpoints. `record_failure` appends a record.
 - **Consumers**: `audit.rs`; `main.rs` (`status`, `history`).

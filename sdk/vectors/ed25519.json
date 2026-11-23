@@ -181,11 +181,15 @@
     }
   ],
   "key_epoch": 3,
+  "log": {
+    "origin": "example.org/witness/ed25519-net",
+    "public_key": "b533d8ad9fcfbdde0b481c1b334ddc3c53412fd614564e7e5afd020368d382c3"
+  },
   "threshold": 2,
   "time_policy": {
     "max_skew_secs": 300
   },
-  "version": 4,
+  "version": 5,
   "witnesses": [
     {
       "id": "w1",

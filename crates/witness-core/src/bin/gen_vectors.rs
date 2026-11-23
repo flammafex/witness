@@ -20,14 +20,15 @@ use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
 use witness_core::merkle::{consistency_path, inclusion_path, merkle_tree_hash};
 use witness_core::{
-    checkpoint_message, encode_public_key, key_set_digest, key_transition_message, receipt_leaf,
-    receipt_message, sign_checkpoint, sign_key_transition, sign_receipt, Attestation, KeySet,
-    KeyTransition, KeyTransitionBody, LogCheckpointRef, NetworkVerificationConfig, SignedTreeHead,
-    TransitionReason, TreeHead, VerificationWitnessInfo, WitnessSignature,
+    cosign, cosignature_message, cosigner_vkey, encode_public_key, key_set_digest,
+    key_transition_message, log_signature, log_vkey, receipt_leaf, receipt_message,
+    sign_key_transition, sign_receipt, signed_checkpoint_note, Attestation, Checkpoint, KeySet,
+    KeyTransition, KeyTransitionBody, LogCheckpointRef, LogInfo, NetworkVerificationConfig,
+    NoteSignature, TransitionReason, VerificationWitnessInfo, Vkey, WitnessSignature,
 };
 
 /// Bump whenever the vector format or the protocol parameters change.
-const VERSION: u64 = 4;
+const VERSION: u64 = 5;
 
 fn main() {
     let out_dir = std::env::args()
@@ -40,7 +41,7 @@ fn main() {
     write(&out_dir, "to_bytes.json", to_bytes_vectors());
     write(&out_dir, "ed25519.json", ed25519_vectors());
     write(&out_dir, "merkle.json", merkle_vectors());
-    write(&out_dir, "sth.json", sth_vectors());
+    write(&out_dir, "note.json", note_vectors());
     write(&out_dir, "key_transition.json", key_transition_vectors());
     write(&out_dir, "wire.json", wire_vectors());
 
@@ -263,6 +264,10 @@ fn ed25519_vectors() -> Value {
     json!({
         "version": VERSION,
         "key_epoch": attestation.key_epoch,
+        "log": {
+            "origin": "example.org/witness/ed25519-net",
+            "public_key": encode_public_key(&SigningKey::from_bytes(&[0xa0; 32]).verifying_key()),
+        },
         "time_policy": {"max_skew_secs": 300},
         "threshold": threshold,
         "witnesses": witnesses,
@@ -359,102 +364,80 @@ fn merkle_vectors() -> Value {
     json!({ "version": VERSION, "trees": trees, "rejected": rejected })
 }
 
-/// Checkpoint canonical bytes, signing messages, and threshold-signed STHs.
-fn sth_vectors() -> Value {
-    let heads = vec![
-        (
-            "empty_network",
-            TreeHead {
-                network_id: String::new(),
-                key_epoch: 1,
-                tree_size: 0,
-                timestamp: 1_700_000_000,
-                root_hash: [0x01; 32],
-            },
-        ),
-        (
-            "typical",
-            TreeHead {
-                network_id: "sth-net".to_string(),
-                key_epoch: 2,
-                tree_size: 42,
-                timestamp: 1_700_000_001,
-                root_hash: [0x02; 32],
-            },
-        ),
-        (
-            "multibyte",
-            TreeHead {
-                network_id: "网络".to_string(),
-                key_epoch: 256,
-                tree_size: 7,
-                timestamp: 1_700_000_002,
-                root_hash: [0x03; 32],
-            },
-        ),
-    ];
-    let message_vectors: Vec<Value> = heads
-        .into_iter()
-        .map(|(name, th)| {
-            let signed_at = th.timestamp - 9;
-            json!({
-                "name": name,
-                "tree_head": th,
-                "to_bytes_hex": hex::encode(th.to_bytes()),
-                "signed_at": signed_at,
-                "checkpoint_message_hex": hex::encode(checkpoint_message(&th, signed_at)),
-            })
-        })
-        .collect();
-
-    // Ed25519 threshold-signed STH.
-    let ed_keys: Vec<(String, SigningKey)> = (1..=3)
+/// A C2SP checkpoint note and all bytes needed by an independent verifier.
+fn note_vectors() -> Value {
+    let checkpoint = Checkpoint {
+        origin: "example.org/witness/网络".into(),
+        tree_size: 5,
+        root_hash: merkle_tree_hash(&[[0xaa; 32], [0xbb; 32], [0xcc; 32], [0xdd; 32], [0xee; 32]]),
+    };
+    let now = 1_700_000_010;
+    let origin_key = SigningKey::from_bytes(&[0x10; 32]);
+    let log_sig = log_signature(&checkpoint, &origin_key);
+    let log = log_vkey(&checkpoint.origin, &origin_key.verifying_key());
+    let signers: Vec<_> = (1..=3u8)
         .map(|i| {
             (
-                format!("w{i}"),
-                SigningKey::from_bytes(&[0x10 + i as u8; 32]),
+                format!("example.org/witness/w{i}"),
+                SigningKey::from_bytes(&[0x10 + i; 32]),
             )
         })
         .collect();
-    let ed_witnesses: Vec<Value> = ed_keys
+    let witnesses = signers
         .iter()
-        .map(|(id, sk)| {
-            json!({
-                "id": id,
-                "pubkey": hex::encode(sk.verifying_key().as_bytes()),
-            })
+        .map(|(id, sk)| VerificationWitnessInfo {
+            id: id.clone(),
+            pubkey: encode_public_key(&sk.verifying_key()),
         })
         .collect();
-    let ed_head = TreeHead {
-        network_id: "sth-ed25519".to_string(),
+    let config = NetworkVerificationConfig {
+        id: "checkpoint-net".into(),
         key_epoch: 4,
-        tree_size: 5,
-        timestamp: 1_700_000_010,
-        root_hash: merkle_tree_hash(&[[0xAA; 32], [0xBB; 32], [0xCC; 32], [0xDD; 32], [0xEE; 32]]),
+        log: LogInfo {
+            origin: checkpoint.origin.clone(),
+            public_key: hex::encode(&log.public_key),
+        },
+        witnesses,
+        threshold: 2,
+        signature_scheme: Default::default(),
+        time_policy: Default::default(),
     };
-    let signed_at = ed_head.timestamp + 1;
-    let signatures = ed_keys[..2]
+    let signature_vector = |sig: &NoteSignature, key: &Vkey| {
+        json!({
+            "name": sig.name,
+            "public_key_hex": hex::encode(&key.public_key),
+            "key_id": sig.key_id,
+            "vkey": key.to_string(),
+            "signature_hex": hex::encode(&sig.signature),
+            "signature_line": sig.to_line(),
+        })
+    };
+    let mut cosigs = Vec::new();
+    let cosignatures: Vec<_> = signers
         .iter()
-        .map(|(id, sk)| WitnessSignature {
-            witness_id: id.clone(),
-            signed_at,
-            signature: sign_checkpoint(&ed_head, signed_at, sk),
+        .enumerate()
+        .map(|(i, (name, key))| {
+            let timestamp = now - i as u64 * 3;
+            let sig = cosign(&checkpoint, name, timestamp, key);
+            let mut vector = signature_vector(&sig, &cosigner_vkey(name, &key.verifying_key()));
+            vector["timestamp"] = json!(timestamp);
+            vector["message"] =
+                json!(String::from_utf8(cosignature_message(&checkpoint, timestamp)).unwrap());
+            cosigs.push(sig);
+            vector
         })
         .collect();
-    let ed_sth = SignedTreeHead {
-        tree_head: ed_head,
-        signatures,
-    };
 
     json!({
         "version": VERSION,
-        "messages": message_vectors,
-        "ed25519": {
-            "threshold": 2,
-            "witnesses": ed_witnesses,
-            "sth": ed_sth,
-            "expect": "accept",
-        },
+        "checkpoint": checkpoint,
+        "note_text": checkpoint.to_note_text(),
+        "note": signed_checkpoint_note(&checkpoint, log_sig.clone(), cosigs),
+        "config": config,
+        "log_signature": signature_vector(&log_sig, &log),
+        "cosignatures": cosignatures,
+        "now": now,
+        "fresh_as_of": now - 3,
     })
 }
 
@@ -465,6 +448,10 @@ fn key_transition_vectors() -> Value {
     let genesis = NetworkVerificationConfig {
         id: "rotation-网络".into(),
         key_epoch: 255,
+        log: LogInfo {
+            origin: "example.org/witness/rotation-网络".into(),
+            public_key: encode_public_key(&SigningKey::from_bytes(&[0x83; 32]).verifying_key()),
+        },
         witnesses: vec![VerificationWitnessInfo {
             id: "old".into(),
             pubkey: encode_public_key(&old.verifying_key()),
@@ -476,6 +463,7 @@ fn key_transition_vectors() -> Value {
     let digest = key_set_digest(&genesis).unwrap();
     let to = KeySet {
         key_epoch: 256,
+        log_public_key: encode_public_key(&SigningKey::from_bytes(&[0x84; 32]).verifying_key()),
         witnesses: vec![VerificationWitnessInfo {
             id: "new-🚀".into(),
             pubkey: encode_public_key(&new.verifying_key()),

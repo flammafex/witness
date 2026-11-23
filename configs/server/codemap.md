@@ -32,6 +32,7 @@ TLS: port 80 redirects to HTTPS; port 443 uses TLS 1.2/1.3 with a restrained ECD
 | Route | Match | Access | Notes |
 |---|---|---|---|
 | `/health` | exact | **public** | |
+| `/checkpoint`, `/v1/log/checkpoint[/{size}]` | exact/regex | **public GET** | C2SP checkpoints |
 | `/metrics` | exact | `{{ADMIN_IP}}` only | |
 | `/admin` | prefix | `{{ADMIN_IP}}`, `{{INTERNAL_CIDR}}` | admin panel |
 | `/v1/config` | exact | **public** | client discovery of witnesses/threshold |
@@ -48,7 +49,8 @@ TLS: port 80 redirects to HTTPS; port 443 uses TLS 1.2/1.3 with a restrained ECD
 | `/witness-{a1,b3,c2}/health` | **public** | signer clock health |
 | `/witness-{a1,b3,c2}/v1/info` | **public** | public key discovery |
 | `/witness-{a1,b3,c2}/v1/sign` | `127.0.0.1`, `{{PEER_GATEWAY_1}}`, `{{PEER_GATEWAY_2}}` only | threshold-signing call — **gateway peers only** |
-| `/witness-{a1,b3,c2}/v1/checkpoint` and `/witness-{a1,b3,c2}/v1/checkpoint/state` | same trusted gateways | checkpoint signing and stored state |
+| `/witness-{a1,b3,c2}/add-checkpoint` | same trusted gateways, POST only | C2SP log signature auth (no bearer) |
+| `/witness-{a1,b3,c2}/{origin-sha256}/checkpoint` | **public GET** | lowercase 64-hex origin hash |
 
 Gateway routes forward `Host`, `X-Real-IP`, and a replacement `X-Forwarded-For`
 value based on nginx's resolved peer; they do not append an untrusted client
@@ -58,8 +60,9 @@ XFF chain. The gateway separately requires nginx's CIDR in
 ### Security posture
 
 - Every `location` that is not explicitly public ends in `deny all;` — default-deny per route.
-- Signer signing and checkpoint state routes are restricted to localhost and
-  configured gateway IPs, in addition to the signer's bearer-token checks.
+- Signer receipt signing and checkpoint submission are restricted to localhost
+  and configured gateway IPs. Receipt signing checks bearer tokens;
+  checkpoint submission checks the log signature.
 - Public verification reads are distinct from attestation submission and
   polling, which fall under the trusted-client `/v1/` rule in this template.
 

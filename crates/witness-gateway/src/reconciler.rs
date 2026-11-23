@@ -364,8 +364,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use tokio::sync::Mutex;
     use witness_core::{
-        encode_public_key, generate_keypair, sign_receipt, CheckpointSignRequest, SignResponse,
-        SignatureScheme, WitnessInfo,
+        encode_public_key, generate_keypair, sign_receipt, LogInfo, SignResponse, SignatureScheme,
+        WitnessInfo,
     };
 
     struct ManualClock(AtomicU64);
@@ -474,11 +474,11 @@ mod tests {
             }
         }
 
-        async fn request_checkpoint_signature(
+        async fn add_checkpoint(
             &self,
-            _witness: &WitnessInfo,
-            _request: &CheckpointSignRequest,
-        ) -> Result<SignResponse, CheckpointError> {
+            _submission_prefix: &str,
+            _body: &str,
+        ) -> Result<String, CheckpointError> {
             Err(anyhow::anyhow!("unexpected checkpoint request").into())
         }
     }
@@ -518,6 +518,10 @@ mod tests {
         let config = Arc::new(NetworkConfig {
             id: "network".to_string(),
             key_epoch: 1,
+            log: LogInfo {
+                origin: "example.org/log".into(),
+                public_key: encode_public_key(&generate_keypair().1),
+            },
             witnesses,
             threshold,
             signature_scheme: SignatureScheme::Ed25519,

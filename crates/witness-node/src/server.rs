@@ -1,7 +1,7 @@
 use axum::{
-    extract::{connect_info::ConnectInfo, State},
-    http::{HeaderMap, StatusCode},
-    response::IntoResponse,
+    extract::{connect_info::ConnectInfo, DefaultBodyLimit, Path, State},
+    http::{header::CONTENT_TYPE, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -13,13 +13,18 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use witness_core::{
-    CheckpointSignRequest, CheckpointState, SignRequest, SignResponse, SignerCheckpoint,
-    WitnessSignature,
+    merkle::{empty_root, verify_consistency},
+    tlog_witness::{origin_hash, AddCheckpointRequest, CONFLICT_CONTENT_TYPE},
+    Checkpoint, Note, NoteSignature, SignRequest, SignResponse, SIG_TYPE_ED25519,
 };
 
-use crate::checkpoint::CheckpointStore;
+use crate::checkpoint::{CheckpointStore, WitnessState};
 use crate::clock::Clock;
 use crate::config::WitnessNodeConfig;
+
+/// Upper bound for an `add-checkpoint` body: 63 proof lines, a three-line
+/// checkpoint, and up to 64 signature lines fit comfortably.
+const MAX_ADD_CHECKPOINT_BODY: usize = 64 * 1024;
 
 #[derive(Clone)]
 pub struct WitnessServer {
@@ -27,6 +32,7 @@ pub struct WitnessServer {
     clock: Arc<Clock>,
     checkpoint: Arc<Mutex<CheckpointStore>>,
     sign_rate_limiter: Arc<DefaultKeyedRateLimiter<IpAddr>>,
+    add_checkpoint_rate_limiter: Arc<DefaultKeyedRateLimiter<IpAddr>>,
     checkpoint_read_rate_limiter: Arc<DefaultKeyedRateLimiter<IpAddr>>,
 }
 
@@ -38,13 +44,14 @@ impl WitnessServer {
 
     fn with_clock(config: WitnessNodeConfig, clock: Clock) -> anyhow::Result<Self> {
         let checkpoint =
-            CheckpointStore::load(config.checkpoint_state_path.clone(), &config.network_id)?;
+            CheckpointStore::load(config.checkpoint_state_path.clone(), &config.log_origin)?;
         let quota = Quota::per_minute(NonZeroU32::new(60).unwrap());
         Ok(Self {
             config: Arc::new(config),
             clock: Arc::new(clock),
             checkpoint: Arc::new(Mutex::new(checkpoint)),
             sign_rate_limiter: Arc::new(RateLimiter::dashmap(quota)),
+            add_checkpoint_rate_limiter: Arc::new(RateLimiter::dashmap(quota)),
             checkpoint_read_rate_limiter: Arc::new(RateLimiter::dashmap(quota)),
         })
     }
@@ -53,20 +60,25 @@ impl WitnessServer {
         Router::new()
             .route("/health", get(health_handler))
             .route("/v1/sign", post(sign_handler))
-            .route(
-                "/v1/checkpoint",
-                get(latest_checkpoint_handler).post(checkpoint_handler),
-            )
-            .route("/v1/checkpoint/state", get(checkpoint_state_handler))
             .route("/v1/info", get(info_handler))
+            .route(
+                "/add-checkpoint",
+                post(add_checkpoint_handler).layer(DefaultBodyLimit::max(MAX_ADD_CHECKPOINT_BODY)),
+            )
+            .route("/:origin_hash/checkpoint", get(monitor_checkpoint_handler))
             .with_state(self)
     }
 
     pub async fn run(self, host: &str, port: u16) -> anyhow::Result<()> {
         tracing::info!("Starting witness node: {}", self.config.id);
         tracing::info!("Public key: {}", self.config.public_key());
+        tracing::info!("Witnessing log: {}", self.config.log_origin);
 
-        let limiter = self.checkpoint_read_rate_limiter.clone();
+        let limiters = [
+            self.sign_rate_limiter.clone(),
+            self.add_checkpoint_rate_limiter.clone(),
+            self.checkpoint_read_rate_limiter.clone(),
+        ];
         let app = self.router();
 
         let addr = format!("{}:{}", host, port);
@@ -83,8 +95,10 @@ impl WitnessServer {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
-                limiter.retain_recent();
-                limiter.shrink_to_fit();
+                for limiter in &limiters {
+                    limiter.retain_recent();
+                    limiter.shrink_to_fit();
+                }
             }
         };
         tokio::select! {
@@ -114,35 +128,6 @@ impl WitnessServer {
         Ok(())
     }
 
-    fn authorize_signing(&self, headers: &HeaderMap, ip: IpAddr) -> Result<(), AppError> {
-        // Authenticate first so unauthenticated callers can't exhaust rate limits.
-        self.authenticate(headers)?;
-        if self.sign_rate_limiter.check_key(&ip).is_err() {
-            tracing::warn!("Sign rate limit exceeded for IP: {}", ip);
-            return Err(AppError::RateLimited);
-        }
-        Ok(())
-    }
-
-    fn signing_time(&self, network_id: &str, epoch: u64, timestamp: u64) -> Result<u64, AppError> {
-        if network_id != self.config.network_id {
-            return Err(AppError::InvalidNetwork);
-        }
-        if epoch != self.config.key_epoch {
-            return Err(AppError::InvalidEpoch);
-        }
-        let now = self.clock.signing_time().ok_or(AppError::UnhealthyClock)?;
-        if timestamp.abs_diff(now) > self.config.max_clock_skew {
-            tracing::warn!(
-                "Timestamp too far from current time: {} vs {}",
-                timestamp,
-                now
-            );
-            return Err(AppError::InvalidTimestamp);
-        }
-        Ok(now)
-    }
-
     fn signing_key(&self) -> Result<SigningKey, AppError> {
         self.config.ed25519_signing_key().map_err(|e| {
             tracing::error!("Failed to get Ed25519 signing key: {}", e);
@@ -150,66 +135,120 @@ impl WitnessServer {
         })
     }
 
-    fn sign_checkpoint(
-        &self,
-        store: &mut CheckpointStore,
-        request: CheckpointSignRequest,
-    ) -> Result<SignResponse, AppError> {
-        let head = request.tree_head;
-        let signed_at = self.signing_time(&head.network_id, head.key_epoch, head.timestamp)?;
-        let stored = &store.snapshot().ok_or(AppError::InternalError)?.state;
-        if request.from_tree_size != stored.tree_size {
-            return Err(AppError::CheckpointConflict(stored.clone()));
+    /// Validate the parts of an `add-checkpoint` request that don't depend on
+    /// witness state: framing, origin, and the log signature.
+    fn check_submission(&self, body: &str) -> Result<Submission, AppError> {
+        let request = AddCheckpointRequest::parse(body)
+            .map_err(|_| AppError::BadRequest("Malformed add-checkpoint request"))?;
+        let note = Note::parse(&request.checkpoint)
+            .map_err(|_| AppError::BadRequest("Malformed checkpoint note"))?;
+        let checkpoint = Checkpoint::from_note_text(&note.text)
+            .map_err(|_| AppError::BadRequest("Malformed checkpoint"))?;
+        if checkpoint.origin != self.config.log_origin {
+            return Err(AppError::UnknownOrigin);
         }
-        if head.tree_size < stored.tree_size {
-            return Err(AppError::CheckpointRollback);
+        let log_key = self
+            .config
+            .log_verifying_key()
+            .map_err(|_| AppError::InternalError)?;
+        let log_key_id =
+            witness_core::key_id(&checkpoint.origin, SIG_TYPE_ED25519, log_key.as_bytes());
+        // Signatures from unknown keys are ignored. A line naming the trusted
+        // key that fails to verify makes the note malformed.
+        let log_signature = note
+            .signatures
+            .into_iter()
+            .find(|line| line.name == checkpoint.origin && line.key_id == log_key_id)
+            .ok_or(AppError::Forbidden)?;
+        witness_core::verify_log_signature(&checkpoint, &log_signature, &log_key)
+            .map_err(|_| AppError::Forbidden)?;
+        if request.old_size > checkpoint.tree_size {
+            return Err(AppError::BadRequest("Old size exceeds checkpoint size"));
         }
-        if head.tree_size == stored.tree_size && head.root_hash != stored.root_hash {
-            return Err(AppError::CheckpointFork);
-        }
-        let advances = head.tree_size > stored.tree_size;
-        if advances
-            && stored.tree_size != 0
-            && !witness_core::merkle::verify_consistency(
-                stored.tree_size,
-                head.tree_size,
-                &stored.root_hash,
-                &head.root_hash,
-                &request.consistency_proof,
-            )
-        {
-            return Err(AppError::InvalidConsistencyProof);
-        }
-        let key = self.signing_key()?;
-        let checkpoint = SignerCheckpoint {
-            signature: WitnessSignature {
-                witness_id: self.config.id.clone(),
-                signed_at,
-                signature: witness_core::sign_checkpoint(&head, signed_at, &key),
-            },
-            tree_head: head,
-        };
-        store.commit(&checkpoint).map_err(|e| {
-            tracing::error!("Failed to persist checkpoint state: {e:#}");
-            AppError::InternalError
-        })?;
-        // A slow write or clock step may make the response untimely. The
-        // durable checkpoint was legitimately signed using the healthy earlier
-        // sample, so it remains available as evidence even if POST returns 503.
-        let head = &checkpoint.tree_head;
-        self.signing_time(&head.network_id, head.key_epoch, head.timestamp)
-            .map_err(|_| AppError::CheckpointClockChanged)?;
-        let WitnessSignature {
-            witness_id,
-            signed_at,
-            signature,
-        } = checkpoint.signature;
-        Ok(SignResponse {
-            witness_id,
-            signed_at,
-            signature,
+        Ok(Submission {
+            old_size: request.old_size,
+            consistency_proof: request.consistency_proof,
+            checkpoint,
+            log_signature,
         })
     }
+
+    /// Check consistency with the stored checkpoint, cosign, and persist
+    /// before replying. Runs under the state lock.
+    fn cosign(
+        &self,
+        store: &mut CheckpointStore,
+        submission: Submission,
+    ) -> Result<NoteSignature, AppError> {
+        let now = self.clock.signing_time().ok_or(AppError::UnhealthyClock)?;
+        let stored = store.state().ok_or(AppError::InternalError)?;
+        let Submission {
+            old_size,
+            consistency_proof,
+            checkpoint,
+            log_signature,
+        } = submission;
+        if old_size != stored.tree_size {
+            return Err(AppError::Conflict(stored.tree_size));
+        }
+        if checkpoint.tree_size == 0 && checkpoint.root_hash != empty_root() {
+            return Err(AppError::Unprocessable(
+                "Empty tree must have the empty root",
+            ));
+        }
+        if old_size == 0 {
+            if !consistency_proof.is_empty() {
+                return Err(AppError::Unprocessable(
+                    "Consistency proof from the empty tree must be empty",
+                ));
+            }
+        } else if old_size == checkpoint.tree_size && checkpoint.root_hash != stored.root_hash {
+            return Err(AppError::Unprocessable(
+                "Root hash does not match same-size checkpoint",
+            ));
+        } else if !verify_consistency(
+            old_size,
+            checkpoint.tree_size,
+            &stored.root_hash,
+            &checkpoint.root_hash,
+            &consistency_proof,
+        ) {
+            return Err(AppError::Unprocessable("Invalid consistency proof"));
+        }
+
+        let key = self.signing_key()?;
+        let cosignature = witness_core::cosign(&checkpoint, &self.config.id, now, &key);
+        let note = witness_core::signed_checkpoint_note(
+            &checkpoint,
+            log_signature,
+            vec![cosignature.clone()],
+        );
+        store
+            .commit(WitnessState {
+                origin: checkpoint.origin,
+                tree_size: checkpoint.tree_size,
+                root_hash: checkpoint.root_hash,
+                note: Some(note),
+            })
+            .map_err(|e| {
+                tracing::error!("Failed to persist checkpoint state: {e:#}");
+                AppError::InternalError
+            })?;
+        // A clock step during a slow write makes the response untimely. The
+        // saved checkpoint was legitimately cosigned with the earlier healthy
+        // sample, so it stays published even when the reply is a 503.
+        self.clock
+            .signing_time()
+            .ok_or(AppError::CheckpointClockChanged)?;
+        Ok(cosignature)
+    }
+}
+
+struct Submission {
+    old_size: u64,
+    consistency_proof: Vec<[u8; 32]>,
+    checkpoint: Checkpoint,
+    log_signature: NoteSignature,
 }
 
 async fn health_handler(State(server): State<WitnessServer>) -> impl IntoResponse {
@@ -229,6 +268,8 @@ async fn info_handler(State(server): State<WitnessServer>) -> impl IntoResponse 
         "id": server.config.id,
         "public_key": server.config.public_key(),
         "network_id": server.config.network_id,
+        "log_origin": server.config.log_origin,
+        "cosigner_vkey": server.config.cosigner_vkey().ok(),
     }))
 }
 
@@ -238,15 +279,33 @@ async fn sign_handler(
     headers: HeaderMap,
     Json(request): Json<SignRequest>,
 ) -> Result<Json<SignResponse>, AppError> {
-    server.authorize_signing(&headers, addr.ip())?;
+    // Authenticate first so unauthenticated callers can't exhaust rate limits.
+    server.authenticate(&headers)?;
+    if server.sign_rate_limiter.check_key(&addr.ip()).is_err() {
+        tracing::warn!("Sign rate limit exceeded for IP: {}", addr.ip());
+        return Err(AppError::RateLimited);
+    }
     let attestation = request.attestation;
     tracing::debug!("Received sign request: {}", attestation);
+    if attestation.network_id != server.config.network_id {
+        return Err(AppError::InvalidNetwork);
+    }
+    if attestation.key_epoch != server.config.key_epoch {
+        return Err(AppError::InvalidEpoch);
+    }
     let key = server.signing_key()?;
-    let signed_at = server.signing_time(
-        &attestation.network_id,
-        attestation.key_epoch,
-        attestation.timestamp,
-    )?;
+    let signed_at = server
+        .clock
+        .signing_time()
+        .ok_or(AppError::UnhealthyClock)?;
+    if attestation.timestamp.abs_diff(signed_at) > server.config.max_clock_skew {
+        tracing::warn!(
+            "Timestamp too far from current time: {} vs {}",
+            attestation.timestamp,
+            signed_at
+        );
+        return Err(AppError::InvalidTimestamp);
+    }
     let signature = witness_core::sign_receipt(&attestation, signed_at, &key);
 
     tracing::info!(
@@ -263,51 +322,64 @@ async fn sign_handler(
     }))
 }
 
-async fn checkpoint_handler(
+/// C2SP `tlog-witness` `add-checkpoint`. Authenticated only by the log
+/// signature on the checkpoint, as the specification requires.
+async fn add_checkpoint_handler(
     State(server): State<WitnessServer>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Json(request): Json<CheckpointSignRequest>,
-) -> Result<Json<SignResponse>, AppError> {
-    server.authorize_signing(&headers, addr.ip())?;
+    body: String,
+) -> Result<Response, AppError> {
+    if server
+        .add_checkpoint_rate_limiter
+        .check_key(&addr.ip())
+        .is_err()
+    {
+        return Err(AppError::RateLimited);
+    }
+    let submission = server.check_submission(&body)?;
     let mut store = server.checkpoint.clone().lock_owned().await;
-    // The blocking job owns the lock through validation, signing, and the
+    // The blocking job owns the lock through checking, cosigning, and the
     // durable update, even if the caller disconnects mid-request.
-    tokio::task::spawn_blocking(move || server.sign_checkpoint(&mut store, request))
+    let cosignature = tokio::task::spawn_blocking(move || server.cosign(&mut store, submission))
         .await
         .map_err(|e| {
-            tracing::error!("Checkpoint signing task failed: {}", e);
+            tracing::error!("Checkpoint cosigning task failed: {}", e);
             AppError::InternalError
-        })?
-        .map(Json)
+        })??;
+    Ok((
+        StatusCode::OK,
+        [(CONTENT_TYPE, "text/plain; charset=utf-8")],
+        cosignature.to_line(),
+    )
+        .into_response())
 }
 
-async fn latest_checkpoint_handler(
+/// C2SP `tlog-witness` monitoring endpoint: the latest cosigned checkpoint.
+async fn monitor_checkpoint_handler(
     State(server): State<WitnessServer>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
-) -> Result<Json<SignerCheckpoint>, AppError> {
+    Path(requested): Path<String>,
+) -> Result<Response, AppError> {
     server
         .checkpoint_read_rate_limiter
         .check_key(&addr.ip())
         .map_err(|_| AppError::RateLimited)?;
+    if requested != origin_hash(&server.config.log_origin) {
+        return Err(AppError::UnknownOrigin);
+    }
     let store = server.checkpoint.lock().await;
-    let snapshot = store.snapshot().ok_or(AppError::InternalError)?;
-    Ok(Json(
-        snapshot
-            .last_signed
-            .clone()
-            .ok_or(AppError::NoCheckpointSigned)?,
-    ))
-}
-
-async fn checkpoint_state_handler(
-    State(server): State<WitnessServer>,
-    headers: HeaderMap,
-) -> Result<Json<CheckpointState>, AppError> {
-    server.authenticate(&headers)?;
-    let store = server.checkpoint.lock().await;
-    let snapshot = store.snapshot().ok_or(AppError::InternalError)?;
-    Ok(Json(snapshot.state.clone()))
+    let note = store
+        .state()
+        .ok_or(AppError::InternalError)?
+        .note
+        .clone()
+        .ok_or(AppError::NoCheckpointSigned)?;
+    Ok((
+        StatusCode::OK,
+        [(CONTENT_TYPE, "text/plain; charset=utf-8")],
+        note,
+    )
+        .into_response())
 }
 
 #[derive(Debug)]
@@ -319,16 +391,17 @@ enum AppError {
     UnhealthyClock,
     CheckpointClockChanged,
     NoCheckpointSigned,
-    CheckpointConflict(CheckpointState),
-    CheckpointRollback,
-    CheckpointFork,
-    InvalidConsistencyProof,
+    BadRequest(&'static str),
+    UnknownOrigin,
+    Forbidden,
+    Conflict(u64),
+    Unprocessable(&'static str),
     InternalError,
     RateLimited,
 }
 
 impl IntoResponse for AppError {
-    fn into_response(self) -> axum::response::Response {
+    fn into_response(self) -> Response {
         let (status, message) = match self {
             AppError::Unauthorized => (StatusCode::UNAUTHORIZED, "Unauthorized"),
             AppError::InvalidTimestamp => (StatusCode::BAD_REQUEST, "Invalid timestamp"),
@@ -337,20 +410,21 @@ impl IntoResponse for AppError {
             AppError::UnhealthyClock => (StatusCode::SERVICE_UNAVAILABLE, "Clock is unhealthy"),
             AppError::CheckpointClockChanged => (
                 StatusCode::SERVICE_UNAVAILABLE,
-                "Clock or timestamp check failed after saving checkpoint",
+                "Clock check failed after saving checkpoint",
             ),
-            AppError::NoCheckpointSigned => (StatusCode::NOT_FOUND, "No checkpoint signed yet"),
-            AppError::CheckpointConflict(state) => {
-                return (StatusCode::CONFLICT, Json(state)).into_response();
+            AppError::NoCheckpointSigned => (StatusCode::NOT_FOUND, "No checkpoint cosigned yet"),
+            AppError::BadRequest(reason) => (StatusCode::BAD_REQUEST, reason),
+            AppError::UnknownOrigin => (StatusCode::NOT_FOUND, "Unknown log origin"),
+            AppError::Forbidden => (StatusCode::FORBIDDEN, "Missing or invalid log signature"),
+            AppError::Conflict(size) => {
+                return (
+                    StatusCode::CONFLICT,
+                    [(CONTENT_TYPE, CONFLICT_CONTENT_TYPE)],
+                    format!("{size}\n"),
+                )
+                    .into_response();
             }
-            AppError::CheckpointRollback => {
-                (StatusCode::UNPROCESSABLE_ENTITY, "Checkpoint rollback")
-            }
-            AppError::CheckpointFork => (StatusCode::UNPROCESSABLE_ENTITY, "Checkpoint fork"),
-            AppError::InvalidConsistencyProof => (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "Invalid consistency proof",
-            ),
+            AppError::Unprocessable(reason) => (StatusCode::UNPROCESSABLE_ENTITY, reason),
             AppError::InternalError => (StatusCode::INTERNAL_SERVER_ERROR, "Internal error"),
             AppError::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "Too many requests"),
         };

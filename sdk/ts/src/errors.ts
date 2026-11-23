@@ -29,7 +29,8 @@ export type VerificationFailureReason =
   | 'hash-mismatch'
   | 'invalid-key-history'
   | 'epoch-compromised'
-  | 'invalid-proof';
+  | 'invalid-proof'
+  | 'invalid-witness-policy';
 
 /** Base class for all SDK errors. */
 export class WitnessError extends Error {

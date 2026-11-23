@@ -12,7 +12,7 @@ Run one gateway process per database.
 | `sequences` | Next sequence numbers per network. |
 | `batches` | Batch records, including their Merkle roots. |
 | `batch_attestations` | Receipt membership and position within a batch. |
-| `signed_tree_heads` | Published checkpoints, including tree size, root, epoch, and signatures. |
+| `checkpoints` | Published C2SP signed notes, indexed by network and tree size, with root, verified key epoch, and freshness time. |
 
 The gateway allocates a sequence and saves the job in one transaction. A
 worker claims the job with an expiring lease. Completion requires the
@@ -22,10 +22,10 @@ batched receipt records; their full contents, not just their hashes, are
 committed by `receipt_leaf`.
 
 Each signer keeps separate state on its own disk: the last tree size and
-root it accepted for its network. Preserve that file across restarts and
+root it accepted for its log origin, along with the signed note. Preserve that file across restarts and
 key changes. The gateway serves key history from its configured file;
 back it up separately from SQLite.
 
 SQLite is operational state, not tamper-evident evidence. See
 [Backups](../operators/backups.md) and the
-[v0.10 migration guide](../migration-0.10.md) before moving existing data.
+[v0.11 migration guide](../migration-0.11.md) before moving existing data.

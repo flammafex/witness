@@ -1,6 +1,10 @@
 # Override to build images locally instead of pulling from the registry.
 # Usage: docker compose -f docker-compose.yaml -f docker-compose.build.yaml up --build
 services:
+  log-setup:
+    build:
+      context: .
+      target: witness-node
   setup:
     build:
       context: .

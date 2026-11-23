@@ -6,7 +6,7 @@
 //!
 //! # Local verification is the default
 //!
-//! The plainly-named [`verify_for_hash`], [`verify_proof_bundle`], [`verify_sth`],
+//! The plainly-named [`verify_for_hash`], [`verify_proof_bundle`], [`verify_checkpoint`],
 //! [`verify_consistency`] and [`verify_log_inclusion`] functions run client-side
 //! against `witness-core` semantics. They are thin wrappers over `witness-core`
 //! — this crate never re-implements any cryptography. Talking to `POST /v1/verify`
@@ -33,8 +33,8 @@ mod ws;
 pub use client::{PollConfig, WitnessClient, WitnessClientBuilder};
 pub use error::{Error, Result};
 pub use verify::{
-    verify, verify_consistency, verify_consistency_with, verify_for_hash, verify_log_inclusion,
-    verify_proof_bundle, verify_sth, verify_with_history,
+    verify, verify_checkpoint, verify_consistency, verify_for_hash, verify_log_inclusion,
+    verify_proof_bundle, verify_with_history,
 };
 
 // Re-export the wire types used across the public surface for convenience.
@@ -42,6 +42,6 @@ pub use witness_core::types::{AttestationJobResponse, AttestationJobStatus};
 pub use witness_core::{
     receipt_leaf, Attestation, AttestationEvent, KeyHistory, LogConsistencyProof,
     LogInclusionProof, NetworkConfigPublic, NetworkVerificationConfig, ProofBundle,
-    ProofBundleVerification, ReceiptVerification, SignedAttestation, SignedTreeHead,
-    VerifiedKeyHistory, VerifyResponse,
+    ProofBundleVerification, ReceiptVerification, SignedAttestation, VerifiedCheckpoint,
+    VerifiedKeyHistory, VerifyResponse, WitnessPolicy,
 };

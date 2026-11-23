@@ -16,10 +16,10 @@
       "$ref": "#/definitions/AttestationJobStatus"
     },
     {
-      "$ref": "#/definitions/CheckpointSignRequest"
+      "$ref": "#/definitions/Checkpoint"
     },
     {
-      "$ref": "#/definitions/CheckpointState"
+      "$ref": "#/definitions/CheckpointResponse"
     },
     {
       "$ref": "#/definitions/ConsistencyProof"
@@ -47,6 +47,9 @@
     },
     {
       "$ref": "#/definitions/LogInclusionProof"
+    },
+    {
+      "$ref": "#/definitions/LogInfo"
     },
     {
       "$ref": "#/definitions/MerkleProof"
@@ -85,25 +88,22 @@
       "$ref": "#/definitions/SignedAttestation"
     },
     {
-      "$ref": "#/definitions/SignedTreeHead"
-    },
-    {
-      "$ref": "#/definitions/SignerCheckpoint"
-    },
-    {
       "$ref": "#/definitions/TimePolicy"
     },
     {
       "$ref": "#/definitions/TransitionReason"
     },
     {
-      "$ref": "#/definitions/TreeHead"
-    },
-    {
       "$ref": "#/definitions/U64"
     },
     {
       "$ref": "#/definitions/VerificationWitnessInfo"
+    },
+    {
+      "$ref": "#/definitions/VerifiedCheckpoint"
+    },
+    {
+      "$ref": "#/definitions/VerifiedCosignature"
     },
     {
       "$ref": "#/definitions/VerifyRequest"
@@ -113,6 +113,9 @@
     },
     {
       "$ref": "#/definitions/WitnessInfo"
+    },
+    {
+      "$ref": "#/definitions/WitnessPolicy"
     },
     {
       "$ref": "#/definitions/WitnessSignature"
@@ -289,36 +292,9 @@
       "title": "AttestationJobStatus",
       "type": "string"
     },
-    "CheckpointSignRequest": {
+    "Checkpoint": {
       "properties": {
-        "consistency_proof": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "from_tree_size": {
-          "format": "uint64",
-          "minimum": 0.0,
-          "tsType": "U64",
-          "type": "integer"
-        },
-        "tree_head": {
-          "$ref": "#/definitions/TreeHead"
-        }
-      },
-      "required": [
-        "consistency_proof",
-        "from_tree_size",
-        "tree_head"
-      ],
-      "title": "CheckpointSignRequest",
-      "type": "object"
-    },
-    "CheckpointState": {
-      "description": "The last checkpoint a witness signed; size zero and zero root when empty.",
-      "properties": {
-        "network_id": {
+        "origin": {
           "type": "string"
         },
         "root_hash": {
@@ -332,15 +308,28 @@
         }
       },
       "required": [
-        "network_id",
+        "origin",
         "root_hash",
         "tree_size"
       ],
-      "title": "CheckpointState",
+      "title": "Checkpoint",
+      "type": "object"
+    },
+    "CheckpointResponse": {
+      "description": "A C2SP checkpoint note, returned by `GET /v1/log/checkpoint[/{size}]`. Verify it with `verify_checkpoint` before trusting any of its contents.",
+      "properties": {
+        "checkpoint": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "checkpoint"
+      ],
+      "title": "CheckpointResponse",
       "type": "object"
     },
     "ConsistencyProof": {
-      "description": "A bare RFC 9162 consistency proof between two log sizes, with no signed checkpoints attached (`GET /v1/log/consistency-proof`). Verify it with [`checkpoint_extends`] against roots you obtained elsewhere, for example a [`SignerCheckpoint`] and a verified [`SignedTreeHead`].",
+      "description": "A bare RFC 9162 consistency proof between two log sizes, with no signed checkpoints attached (`GET /v1/log/consistency-proof`). Verify it with [`checkpoint_extends`] against independently authenticated roots.",
       "properties": {
         "first": {
           "format": "uint64",
@@ -411,6 +400,9 @@
           "tsType": "U64",
           "type": "integer"
         },
+        "log_public_key": {
+          "type": "string"
+        },
         "threshold": {
           "format": "uint",
           "minimum": 0.0,
@@ -425,6 +417,7 @@
       },
       "required": [
         "key_epoch",
+        "log_public_key",
         "threshold",
         "witnesses"
       ],
@@ -533,17 +526,17 @@
           },
           "type": "array"
         },
-        "new_sth": {
-          "$ref": "#/definitions/SignedTreeHead"
+        "new_checkpoint": {
+          "type": "string"
         },
-        "old_sth": {
-          "$ref": "#/definitions/SignedTreeHead"
+        "old_checkpoint": {
+          "type": "string"
         }
       },
       "required": [
         "hashes",
-        "new_sth",
-        "old_sth"
+        "new_checkpoint",
+        "old_checkpoint"
       ],
       "title": "LogConsistencyProof",
       "type": "object"
@@ -556,14 +549,14 @@
           },
           "type": "array"
         },
+        "checkpoint": {
+          "type": "string"
+        },
         "leaf_index": {
           "format": "uint64",
           "minimum": 0.0,
           "tsType": "U64",
           "type": "integer"
-        },
-        "sth": {
-          "$ref": "#/definitions/SignedTreeHead"
         },
         "tree_size": {
           "format": "uint64",
@@ -574,11 +567,29 @@
       },
       "required": [
         "audit_path",
+        "checkpoint",
         "leaf_index",
-        "sth",
         "tree_size"
       ],
       "title": "LogInclusionProof",
+      "type": "object"
+    },
+    "LogInfo": {
+      "description": "An immutable C2SP log origin and its Ed25519 key for this key epoch.",
+      "properties": {
+        "origin": {
+          "type": "string"
+        },
+        "public_key": {
+          "description": "Ed25519 public key (32 bytes, hex encoded).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "origin",
+        "public_key"
+      ],
+      "title": "LogInfo",
       "type": "object"
     },
     "MerkleProof": {
@@ -635,6 +646,9 @@
           "tsType": "U64",
           "type": "integer"
         },
+        "log": {
+          "$ref": "#/definitions/LogInfo"
+        },
         "signature_scheme": {
           "allOf": [
             {
@@ -668,6 +682,7 @@
       "required": [
         "id",
         "key_epoch",
+        "log",
         "threshold",
         "witnesses"
       ],
@@ -722,6 +737,9 @@
           "tsType": "U64",
           "type": "integer"
         },
+        "log": {
+          "$ref": "#/definitions/LogInfo"
+        },
         "signature_scheme": {
           "allOf": [
             {
@@ -755,6 +773,7 @@
       "required": [
         "id",
         "key_epoch",
+        "log",
         "threshold",
         "witnesses"
       ],
@@ -786,8 +805,18 @@
     "ProofBundleVerification": {
       "properties": {
         "anchored_by_key_transition": {
-          "description": "Whether inclusion was authenticated by a compromise transition rather than a signed tree head. In that case, do not trust the receipt's signer clock readings as evidence of time.",
+          "description": "Whether inclusion was authenticated by a compromise transition rather than a signed checkpoint. In that case, do not trust the receipt's signer clock readings as evidence of time.",
           "type": "boolean"
+        },
+        "checkpoint_fresh_as_of": {
+          "description": "Threshold-th newest signer cosignature time from a verified checkpoint.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "tsType": "U64 | null",
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "existed_no_later_than": {
           "description": "Latest counted signer time for a non-compromised epoch, or the authenticated transition's effective time for an anchored receipt.",
@@ -904,7 +933,7 @@
       "type": "object"
     },
     "SignResponse": {
-      "description": "Witness response to a receipt or checkpoint signing request.",
+      "description": "Witness response to a receipt signing request.",
       "properties": {
         "signature": {
           "type": "string"
@@ -954,44 +983,8 @@
       "title": "SignedAttestation",
       "type": "object"
     },
-    "SignedTreeHead": {
-      "properties": {
-        "signatures": {
-          "items": {
-            "$ref": "#/definitions/WitnessSignature"
-          },
-          "type": "array"
-        },
-        "tree_head": {
-          "$ref": "#/definitions/TreeHead"
-        }
-      },
-      "required": [
-        "signatures",
-        "tree_head"
-      ],
-      "title": "SignedTreeHead",
-      "type": "object"
-    },
-    "SignerCheckpoint": {
-      "description": "The latest checkpoint one signer signed, as published by that signer at `GET /v1/checkpoint`. It is evidence of what that signer saw, independent of what the gateway serves.",
-      "properties": {
-        "signature": {
-          "$ref": "#/definitions/WitnessSignature"
-        },
-        "tree_head": {
-          "$ref": "#/definitions/TreeHead"
-        }
-      },
-      "required": [
-        "signature",
-        "tree_head"
-      ],
-      "title": "SignerCheckpoint",
-      "type": "object"
-    },
     "TimePolicy": {
-      "description": "Limits the difference between signer-attested and gateway-assigned times.",
+      "description": "Bounds receipt timestamp skew and future checkpoint cosignature timestamps.",
       "properties": {
         "max_skew_secs": {
           "default": 300,
@@ -1011,44 +1004,6 @@
       ],
       "title": "TransitionReason",
       "type": "string"
-    },
-    "TreeHead": {
-      "properties": {
-        "key_epoch": {
-          "format": "uint64",
-          "minimum": 0.0,
-          "tsType": "U64",
-          "type": "integer"
-        },
-        "network_id": {
-          "type": "string"
-        },
-        "root_hash": {
-          "type": "string"
-        },
-        "timestamp": {
-          "description": "Gateway-assigned Unix timestamp in seconds.",
-          "format": "uint64",
-          "minimum": 0.0,
-          "tsType": "U64",
-          "type": "integer"
-        },
-        "tree_size": {
-          "format": "uint64",
-          "minimum": 0.0,
-          "tsType": "U64",
-          "type": "integer"
-        }
-      },
-      "required": [
-        "key_epoch",
-        "network_id",
-        "root_hash",
-        "timestamp",
-        "tree_size"
-      ],
-      "title": "TreeHead",
-      "type": "object"
     },
     "U64": {
       "format": "uint64",
@@ -1072,6 +1027,59 @@
         "pubkey"
       ],
       "title": "VerificationWitnessInfo",
+      "type": "object"
+    },
+    "VerifiedCheckpoint": {
+      "properties": {
+        "checkpoint": {
+          "$ref": "#/definitions/Checkpoint"
+        },
+        "cosignatures": {
+          "items": {
+            "$ref": "#/definitions/VerifiedCosignature"
+          },
+          "type": "array"
+        },
+        "fresh_as_of": {
+          "description": "The threshold-th newest cosignature timestamp from the selected epoch.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "tsType": "U64",
+          "type": "integer"
+        },
+        "key_epoch": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "tsType": "U64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "checkpoint",
+        "cosignatures",
+        "fresh_as_of",
+        "key_epoch"
+      ],
+      "title": "VerifiedCheckpoint",
+      "type": "object"
+    },
+    "VerifiedCosignature": {
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "timestamp": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "tsType": "U64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name",
+        "timestamp"
+      ],
+      "title": "VerifiedCosignature",
       "type": "object"
     },
     "VerifyRequest": {
@@ -1142,6 +1150,28 @@
         "pubkey"
       ],
       "title": "WitnessInfo",
+      "type": "object"
+    },
+    "WitnessPolicy": {
+      "properties": {
+        "threshold": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "witnesses": {
+          "description": "C2SP verifier keys for timestamped Ed25519 cosignatures.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "threshold",
+        "witnesses"
+      ],
+      "title": "WitnessPolicy",
       "type": "object"
     },
     "WitnessSignature": {

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fmt};
 
-use crate::{Result, SignatureScheme, TreeHead, WitnessError};
+use crate::{note::validate_name, Result, SignatureScheme, WitnessError};
 
 /// The canonical receipt record.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
@@ -99,7 +99,7 @@ pub struct WitnessInfo {
     pub auth_token: Option<String>,
 }
 
-/// Limits the difference between signer-attested and gateway-assigned times.
+/// Bounds receipt timestamp skew and future checkpoint cosignature timestamps.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(default)]
@@ -113,11 +113,21 @@ impl Default for TimePolicy {
     }
 }
 
+/// An immutable C2SP log origin and its Ed25519 key for this key epoch.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct LogInfo {
+    pub origin: String,
+    /// Ed25519 public key (32 bytes, hex encoded).
+    pub public_key: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct NetworkConfig {
     pub id: String,
     pub key_epoch: u64,
+    pub log: LogInfo,
     pub witnesses: Vec<WitnessInfo>,
     pub threshold: usize,
     #[serde(default)]
@@ -136,6 +146,7 @@ impl NetworkConfig {
         let config = NetworkVerificationConfig {
             id: self.id.clone(),
             key_epoch: self.key_epoch,
+            log: self.log.clone(),
             witnesses: self
                 .witnesses
                 .iter()
@@ -173,6 +184,7 @@ pub struct VerificationWitnessInfo {
 pub struct NetworkVerificationConfig {
     pub id: String,
     pub key_epoch: u64,
+    pub log: LogInfo,
     pub witnesses: Vec<VerificationWitnessInfo>,
     pub threshold: usize,
     #[serde(default)]
@@ -191,6 +203,9 @@ impl NetworkVerificationConfig {
         if witness_count == 0 {
             return Err(invalid("at least one witness is required".into()));
         }
+        if witness_count >= crate::note::MAX_SIGNATURES {
+            return Err(invalid("too many signers for a checkpoint note".into()));
+        }
         // Equivalent to threshold * 2 > witness_count, without overflow.
         if self.threshold <= witness_count / 2 || self.threshold > witness_count {
             return Err(invalid(format!(
@@ -202,16 +217,22 @@ impl NetworkVerificationConfig {
             return Err(invalid("max_skew_secs must be between 1 and 3600".into()));
         }
 
+        validate_name(&self.log.origin).map_err(|err| invalid(format!("log origin: {err}")))?;
+        let log_key = crate::decode_public_key(&self.log.public_key)?.to_bytes();
         let mut witness_ids = HashSet::new();
         let mut decoded_keys = HashSet::new();
         for witness in &self.witnesses {
-            if witness.id.trim().is_empty() {
-                return Err(invalid("witness id must be nonempty".into()));
-            }
+            validate_name(&witness.id).map_err(|err| invalid(format!("witness id: {err}")))?;
             if !witness_ids.insert(witness.id.as_str()) {
                 return Err(invalid(format!("duplicate witness id '{}'", witness.id)));
             }
             let decoded = crate::decode_public_key(&witness.pubkey)?.to_bytes();
+            if decoded == log_key {
+                return Err(invalid(format!(
+                    "log key must differ from the key for witness '{}'",
+                    witness.id
+                )));
+            }
             if !decoded_keys.insert(decoded) {
                 return Err(invalid(format!(
                     "duplicate decoded public key for witness '{}'",
@@ -287,7 +308,7 @@ pub struct SignRequest {
     pub attestation: Attestation,
 }
 
-/// Witness response to a receipt or checkpoint signing request.
+/// Witness response to a receipt signing request.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct SignResponse {
@@ -299,27 +320,12 @@ pub struct SignResponse {
     pub signature: Vec<u8>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+/// A C2SP checkpoint note, returned by `GET /v1/log/checkpoint[/{size}]`.
+/// Verify it with `verify_checkpoint` before trusting any of its contents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub struct CheckpointSignRequest {
-    pub tree_head: TreeHead,
-    pub from_tree_size: u64,
-    #[serde(with = "crate::merkle::hex_bytes_vec")]
-    #[schemars(with = "Vec<String>")]
-    #[cfg_attr(feature = "openapi", schema(value_type = Vec<String>))]
-    pub consistency_proof: Vec<[u8; 32]>,
-}
-
-/// The last checkpoint a witness signed; size zero and zero root when empty.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub struct CheckpointState {
-    pub network_id: String,
-    pub tree_size: u64,
-    #[serde(with = "crate::serde_hex::array32")]
-    #[schemars(with = "String")]
-    #[cfg_attr(feature = "openapi", schema(value_type = String))]
-    pub root_hash: [u8; 32],
+pub struct CheckpointResponse {
+    pub checkpoint: String,
 }
 
 /// Public-facing summary of the network, returned by `GET /v1/config`.

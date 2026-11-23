@@ -9,9 +9,9 @@ use std::{
 };
 use witness_core::{
     encode_public_key, generate_keypair, hash_content, key_set_digest, merkle::merkle_tree_hash,
-    receipt_leaf, sign_checkpoint, sign_key_transition, sign_receipt, Attestation, KeyHistory,
-    KeySet, KeyTransition, KeyTransitionBody, LogCheckpointRef, NetworkVerificationConfig,
-    SignedAttestation, TransitionReason, TreeHead, VerificationWitnessInfo, WitnessSignature,
+    receipt_leaf, sign_key_transition, sign_receipt, Attestation, Checkpoint, KeyHistory, KeySet,
+    KeyTransition, KeyTransitionBody, LogCheckpointRef, NetworkVerificationConfig,
+    SignedAttestation, TransitionReason, VerificationWitnessInfo, WitnessSignature,
 };
 
 struct TestDir(PathBuf);
@@ -54,9 +54,14 @@ impl Drop for TestDir {
 fn fixture() -> Value {
     let (old_key, old_public) = generate_keypair();
     let (new_key, new_public) = generate_keypair();
+    let (log_key, log_public) = generate_keypair();
     let network = NetworkVerificationConfig {
         id: "cli-test-network".into(),
         key_epoch: 1,
+        log: witness_core::LogInfo {
+            origin: "example.org/log".into(),
+            public_key: encode_public_key(&log_public),
+        },
         witnesses: vec![VerificationWitnessInfo {
             id: "w1".into(),
             pubkey: encode_public_key(&old_public),
@@ -84,17 +89,19 @@ fn fixture() -> Value {
         sign_receipt(&signed.attestation, 1_700_000_004, &old_key),
     );
     let sth = |timestamp| {
-        let tree_head = TreeHead {
-            network_id: network.id.clone(),
-            key_epoch: 1,
-            timestamp,
+        let checkpoint = Checkpoint {
+            origin: network.log.origin.clone(),
             tree_size: 1,
             root_hash: root,
         };
-        json!({"tree_head": tree_head, "signatures": [WitnessSignature {
-            witness_id: "w1".into(), signed_at: timestamp,
-            signature: sign_checkpoint(&tree_head, timestamp, &old_key),
-        }]})
+        json!(witness_core::note::Note {
+            text: checkpoint.to_note_text(),
+            signatures: vec![
+                witness_core::log_signature(&checkpoint, &log_key),
+                witness_core::cosign(&checkpoint, "w1", timestamp, &old_key)
+            ],
+        }
+        .format())
     };
     let history = |reason| {
         let body = KeyTransitionBody {
@@ -105,6 +112,7 @@ fn fixture() -> Value {
                 key_epoch: 2,
                 witnesses: next.witnesses.clone(),
                 threshold: 1,
+                log_public_key: next.log.public_key.clone(),
             },
             effective_at: 1_700_000_010,
             reason,
@@ -130,11 +138,115 @@ fn fixture() -> Value {
         }
     };
     json!({
+        "policy": {"witnesses": [witness_core::cosigner_vkey("w1", &old_public).to_string()], "threshold": 1},
+        "missing_policy": {"witnesses": [witness_core::cosigner_vkey("other", &new_public).to_string()], "threshold": 1},
         "data": data, "network": network, "current": next, "signed": signed,
         "sth": sth(1_700_000_005), "other_sth": sth(1_700_000_006),
         "routine": history(TransitionReason::Routine),
         "compromise": history(TransitionReason::Compromise),
     })
+}
+
+#[tokio::test]
+async fn checkpoint_consistency_and_bundle_enforce_witness_policy() {
+    let dir = TestDir::new();
+    let f = fixture();
+    let network = dir.json("network.json", &f["network"]);
+    let history = dir.json("history.json", &f["routine"]);
+    let policy = dir.json("policy.json", &f["policy"]);
+    let missing = dir.json("missing.json", &f["missing_policy"]);
+    let malformed = dir.write("malformed.json", "{");
+    let invalid = dir.json("invalid.json", &json!({"witnesses": [], "threshold": 0}));
+    let bundle = dir.json("bundle.json", &json!({
+        "signed_attestation": f["signed"],
+        "log_inclusion": {"leaf_index": 0, "tree_size": 1, "audit_path": [], "checkpoint": f["sth"]}
+    }));
+    let note = f["sth"].clone();
+    let proof = json!({"old_checkpoint": note, "new_checkpoint": note, "hashes": []});
+    let gateway = serve(
+        Router::new()
+            .route(
+                "/v1/log/checkpoint",
+                get(move || async move { Json(json!({"checkpoint": note})) }),
+            )
+            .route(
+                "/v1/log/consistency",
+                get(move || async move { Json(proof) }),
+            ),
+    )
+    .await;
+    for (policy, valid) in [
+        (&policy, true),
+        (&missing, false),
+        (&malformed, false),
+        (&invalid, false),
+    ] {
+        for mut args in [
+            vec!["log", "checkpoint", "--verify"],
+            vec![
+                "log",
+                "consistency",
+                "--first",
+                "1",
+                "--second",
+                "1",
+                "--verify",
+            ],
+            vec!["verify-proof", "--bundle", &bundle],
+        ] {
+            args.extend([
+                "--network-config",
+                &network,
+                "--key-history",
+                &history,
+                "--witness-policy",
+                policy,
+                "--output",
+                "json",
+            ]);
+            let mut command = witness(&gateway, &args);
+            let output = tokio::task::spawn_blocking(move || command.output().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(output.status.success(), valid, "{output:?}");
+        }
+    }
+    // An explicit policy also requires evidence: no receipt-only success.
+    let no_proof = dir.json("no-proof.json", &json!({"signed_attestation": f["signed"]}));
+    let output = witness(
+        "http://127.0.0.1:1",
+        &[
+            "verify-proof",
+            "--bundle",
+            &no_proof,
+            "--network-config",
+            &network,
+            "--key-history",
+            &history,
+            "--witness-policy",
+            &policy,
+            "--output",
+            "json",
+        ],
+    )
+    .output()
+    .unwrap();
+    json_output(&output, false);
+    let output = witness(
+        "not-a-url",
+        &["keys", "vkeys", "--network-config", &network],
+    )
+    .output()
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let lines: Vec<_> = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert_eq!(lines.len(), 2);
+    for line in lines {
+        witness_core::note::Vkey::parse(line).unwrap();
+    }
 }
 
 fn witness(gateway: &str, args: &[&str]) -> Command {
@@ -239,7 +351,7 @@ fn verify_proof_checks_included_evidence_offline() {
     let network = dir.json("network.json", &fixture["network"]);
     let history = dir.json("history.json", &fixture["routine"]);
     let inclusion = json!({
-        "leaf_index": 0, "tree_size": 1, "audit_path": [], "sth": fixture["sth"],
+        "leaf_index": 0, "tree_size": 1, "audit_path": [], "checkpoint": fixture["sth"],
     });
 
     let proof_path = dir.json(
@@ -368,10 +480,13 @@ async fn log_checkpoints_check_key_history_at_same_epoch() {
         (Some(f["compromise"].clone()), None),
     ] {
         let sth = f["sth"].clone();
-        let proof = json!({"old_sth": sth, "new_sth": sth, "hashes": []});
+        let proof = json!({"old_checkpoint": sth, "new_checkpoint": sth, "hashes": []});
         let gateway = serve(
             Router::new()
-                .route("/v1/log/sth", get(move || async move { Json(sth) }))
+                .route(
+                    "/v1/log/checkpoint",
+                    get(move || async move { Json(json!({"checkpoint": sth})) }),
+                )
                 .route(
                     "/v1/log/consistency",
                     get(move || async move { Json(proof) }),
@@ -389,7 +504,7 @@ async fn log_checkpoints_check_key_history_at_same_epoch() {
         .await;
 
         for args in [
-            vec!["log", "sth"],
+            vec!["log", "checkpoint"],
             vec!["log", "consistency", "--first", "1", "--second", "1"],
         ] {
             let mut command = witness(&gateway, &args);
@@ -421,14 +536,17 @@ async fn log_sth_enforces_optional_checkpoint_age() {
     let pin = dir.json("pin.json", &f["network"]);
     let history = dir.json("history.json", &f["routine"]);
     let sth = f["sth"].clone();
-    let gateway =
-        serve(Router::new().route("/v1/log/sth", get(move || async move { Json(sth) }))).await;
+    let gateway = serve(Router::new().route(
+        "/v1/log/checkpoint",
+        get(move || async move { Json(json!({"checkpoint": sth})) }),
+    ))
+    .await;
     for (max, valid) in [("3600", false), ("18446744073709551615", true)] {
         let mut command = witness(
             &gateway,
             &[
                 "log",
-                "sth",
+                "checkpoint",
                 "--verify",
                 "--network-config",
                 &pin,
@@ -548,7 +666,8 @@ async fn compromise_fetches_final_checkpoint_and_uses_transition_time() {
     for present in [false, true] {
         let history = f["compromise"].clone();
         let hash = hash.clone();
-        let proof = json!({"leaf_index": 0, "tree_size": 1, "audit_path": [], "sth": f["sth"]});
+        let proof =
+            json!({"leaf_index": 0, "tree_size": 1, "audit_path": [], "checkpoint": f["sth"]});
         let gateway = serve(
             Router::new()
                 .route("/v1/key-history", get(move || async move { Json(history) }))
@@ -610,20 +729,21 @@ async fn verify_proof_requires_a_log_proof_against_the_fetched_head() {
     let hash = fixture["signed"]["attestation"]["hash"].as_str().unwrap();
 
     let mut wrong_root = fixture["sth"].clone();
-    wrong_root["tree_head"]["root_hash"] = json!("00".repeat(32));
+    wrong_root =
+        json!(wrong_root
+            .as_str()
+            .unwrap()
+            .replacen("example.org/log", "wrong.org/log", 1));
     for (proof_head, expected_error) in [
         (Some(fixture["sth"].clone()), None),
         (Some(fixture["other_sth"].clone()), None), // same-tree refresh
-        (
-            Some(wrong_root),
-            Some("does not match the latest tree head"),
-        ),
+        (Some(wrong_root), Some("log origin mismatch")),
         (None, Some("attestation may not yet be logged")),
     ] {
         let sth = fixture["sth"].clone();
         let hash = hash.to_owned();
         let server = Router::new()
-            .route("/v1/log/sth", get(move || async move { Json(sth) }))
+            .route("/v1/log/checkpoint", get(move || async move { Json(json!({"checkpoint": sth})) }))
             .route(
                 "/v1/log/proof",
                 get(
@@ -632,7 +752,7 @@ async fn verify_proof_requires_a_log_proof_against_the_fetched_head() {
                         assert_eq!(query.get("tree_size").map(String::as_str), Some("1"));
                         match proof_head {
                             Some(sth) => Json(json!({
-                                "leaf_index": 0, "tree_size": 1, "audit_path": [], "sth": sth,
+                                "leaf_index": 0, "tree_size": 1, "audit_path": [], "checkpoint": sth,
                             }))
                             .into_response(),
                             None => StatusCode::NOT_FOUND.into_response(),

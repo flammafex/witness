@@ -1,7 +1,7 @@
 # Protocol v2
 
-Status: implemented in v0.10 (breaking; no compatibility with v1 receipts,
-checkpoints, configs, or databases).
+This page describes receipts and key changes as of v0.11. The
+[C2SP checkpoint format](checkpoints.md) replaces the v0.10 checkpoint format.
 
 v2 makes three changes:
 
@@ -11,8 +11,8 @@ v2 makes three changes:
 2. **Stateful checkpoint signing.** Signers remember the last log checkpoint
    they signed and only sign a new one that provably extends it. Log leaves
    commit to the full receipt record, not just the submitted hash.
-3. **Key epochs and authenticated key transitions.** Every signed object names
-   the key set (epoch) it was signed under. A key change is a signed document
+3. **Key epochs and authenticated key transitions.** Receipts name the key
+   set (epoch) they were signed under. A key change is a signed document
    that clients can verify starting from a key file they pinned earlier.
 
 It also removes the federation and external-anchor code paths, which were
@@ -34,17 +34,11 @@ All integers are little-endian. `str(x)` is `u32 length || UTF-8 bytes`.
 
 `Attestation::to_bytes() = hash || timestamp || str(network_id) || sequence || key_epoch`
 
-### Checkpoint (`TreeHead`)
+### Checkpoints
 
-| Field | Type |
-| --- | --- |
-| `network_id` | string |
-| `key_epoch` | u64 |
-| `tree_size` | u64 |
-| `timestamp` | u64 (gateway-assigned) |
-| `root_hash` | 32 bytes (RFC 9162 Merkle tree hash) |
-
-`TreeHead::to_bytes() = str(network_id) || key_epoch || tree_size || timestamp || root_hash`
+The log signs a [C2SP checkpoint](checkpoints.md), which contains the log
+origin, tree size, and root. Signers add signatures with their own clock
+readings. The note has no gateway timestamp or explicit key epoch.
 
 ### Signatures
 
@@ -57,16 +51,14 @@ Each signature covers a domain-separated message:
 | Object | Message |
 | --- | --- |
 | Receipt | `"witness/v2/receipt\0" || signed_at || Attestation::to_bytes()` |
-| Checkpoint | `"witness/v2/checkpoint\0" || signed_at || TreeHead::to_bytes()` |
 | Key transition | `"witness/v2/key-transition\0" || signed_at || KeyTransitionBody::to_bytes()` |
 
 Domain separation means a signature on one kind of object can never be
 replayed as another kind (v1 signed checkpoints through the receipt path).
 Signatures use Ed25519 `verify_strict`; weak public keys are rejected.
 
-`SignedAttestation { attestation, signatures: Vec<WitnessSignature> }` and
-`SignedTreeHead { tree_head, signatures: Vec<WitnessSignature> }` (flat list,
-no nested `signatures.signatures`).
+`SignedAttestation { attestation, signatures: Vec<WitnessSignature> }` carries
+a flat signature list. Checkpoints use the separate C2SP signature format.
 
 ### Log leaves
 
@@ -80,7 +72,12 @@ hash, gateway timestamp, sequence, network and epoch of a receipt.
 {
   "id": "example-network",
   "key_epoch": 1,
-  "witnesses": [{"id": "w1", "pubkey": "<hex>"}],
+  "log": {"origin": "example.org/witness/example-network", "public_key": "<hex>"},
+  "witnesses": [
+    {"id": "example.org/witness/w1", "pubkey": "<hex>"},
+    {"id": "example.org/witness/w2", "pubkey": "<hex>"},
+    {"id": "example.org/witness/w3", "pubkey": "<hex>"}
+  ],
   "threshold": 2,
   "signature_scheme": "ed25519",
   "time_policy": {"max_skew_secs": 300}
@@ -95,6 +92,8 @@ keys):
   `2 * threshold - witnesses.len()` signers (one or more) would have to sign
   both, which honest stateful signers refuse.
 - `1 <= time_policy.max_skew_secs <= 3600`.
+- The origin and signer IDs are valid [C2SP names](checkpoints.md#the-log-and-its-key).
+  The log public key must differ from all signer keys.
 
 The operator `network.json` is the same shape plus `endpoint` and
 `auth_token` per witness. `federation`, `external_anchors` and
@@ -149,52 +148,19 @@ Response `{ "witness_id", "signed_at": now, "signature" }`.
 - `GET /health` reports `clock: "ok" | "unhealthy"` and returns 503 when
   unhealthy.
 
-### Checkpoint signing — `POST /v1/checkpoint`
+### Checkpoint signing — `POST /add-checkpoint`
 
-```text
-CheckpointSignRequest {
-  tree_head: TreeHead,
-  from_tree_size: u64,
-  consistency_proof: Vec<[u8;32]>   // RFC 9162 proof from from_tree_size to tree_head.tree_size
-}
-```
-
-The signer keeps durable state `{network_id, tree_size, root_hash}` in
-`checkpoint_state_path` (written atomically: temp file, fsync, rename, fsync
-directory) and handles requests one at a time:
-
-| Condition | Result |
-| --- | --- |
-| network/epoch mismatch, timestamp outside skew, clock unhealthy | 400/503 |
-| `from_tree_size != stored.tree_size` | **409** with body `CheckpointState` (stored state) |
-| `tree_size < stored.tree_size` | **422** rollback |
-| `tree_size == stored.tree_size` and root differs | **422** fork |
-| `tree_size == stored.tree_size` and root equal | sign (re-sign same tree) |
-| stored size 0 (no state) | accept any head as first (trust on first checkpoint) |
-| consistency proof fails | **422** |
-| otherwise | sign, persist new state and the signed checkpoint, **then** reply |
-
-A signature is never returned before the state it implies is on disk. The
-signer rechecks its clock after the write; if that check fails it replies 503
-without the signature, but the saved checkpoint is still a legitimately signed
-one and is what `GET /v1/checkpoint` serves.
-
-`GET /v1/checkpoint/state` (bearer-authenticated) returns the stored
-`CheckpointState` (`tree_size: 0` and zero root when empty).
-
-`GET /v1/checkpoint` (**public**, rate-limited) returns the latest checkpoint
-this signer signed, as `SignerCheckpoint { tree_head, signature }` (404 before
-the first one). It is evidence of what *this signer* saw, independent of the
-gateway, and verifies with `verify_signer_checkpoint` against the signer's key.
-
-The gateway sends `from_tree_size` = its latest stored checkpoint size and, on
-409, retries once using the signer's reported size.
+The signer checks the log's signature and whether the checkpoint extends the
+last tree it accepted. It writes the new state and signed note to
+`checkpoint_state_path` before returning its signature. See
+[Signers are C2SP witnesses](checkpoints.md#signers-are-c2sp-witnesses) for the
+request, responses, and monitoring endpoint.
 
 ### Comparing signers (split-view detection)
 
-`witness-auditor --signer <id>=<url>` fetches each signer's
-`SignerCheckpoint` and checks it against the gateway's latest verified
-checkpoint:
+`witness-auditor --signer <id>=<url>` fetches each signer's latest checkpoint
+and checks it against the gateway's latest verified checkpoint.
+`--monitor-witness <vkey>=<url>` adds an independent witness to the comparison:
 
 | Signer size vs gateway | Check |
 | --- | --- |
@@ -216,19 +182,17 @@ after the fact; it does not stop the split from being signed.
 
 ### Checkpoint freshness
 
-The gateway re-signs the current tree (same size and root, new timestamp)
+The gateway asks signers to sign the current tree again (same size and root)
 every `WITNESS_CHECKPOINT_REFRESH_SECS` (default 600; `0` disables) even when
 nothing new was logged, and replaces the stored checkpoint for that size.
-Signers accept a same-size, same-root re-sign. A checkpoint is therefore never
-older than the refresh interval unless the gateway or a majority of signers has
-stopped.
+The log signature is unchanged; each signer supplies a new clock reading.
 
 The auditor reports a `stale_checkpoint` anomaly when the latest checkpoint is
 older than `--max-checkpoint-age` (default 3600 s). `witness verify-proof` and
-`witness log sth --verify` accept `--max-checkpoint-age` to reject stale
-checkpoints. Age is measured from the checkpoint's `timestamp`, which every
-counted signer checked against its own clock within `max_skew_secs`. An empty
-log has no checkpoint to refresh.
+`witness log checkpoint --verify` accept `--max-checkpoint-age` to reject
+stale checkpoints. Age is measured from `fresh_as_of`, the oldest reading
+among the minimum number of latest valid signer readings. An empty log has
+no checkpoint to refresh.
 
 **What this buys.** To get valid checkpoints for two different histories, the
 gateway needs at least `2m - N` signers (threshold `m` of `N`) to sign both,
@@ -238,14 +202,15 @@ for 5 of 7. The honest signers on each side each see a consistent history and
 cannot tell, because signers do not compare state with each other; an auditor
 comparing the signers' published checkpoints (above) can. Use a higher
 threshold to raise the bar (`m = N` makes every signer an overlap, at the cost
-of availability). It does not prove the log is complete (the gateway can
+of availability). Clients can also require signatures from independent
+witnesses they choose. None of this proves the log is complete (the gateway can
 withhold entries from the log); `--require-log-inclusion` covers that for a
 given receipt, and checkpoint freshness covers a log that stops.
 
 ## Key epochs and transitions
 
 ```text
-KeySet            { key_epoch, witnesses: Vec<VerificationWitnessInfo>, threshold }
+KeySet            { key_epoch, witnesses: Vec<VerificationWitnessInfo>, threshold, log_public_key }
 LogCheckpointRef  { tree_size, root_hash }
 TransitionReason  "routine" | "compromise"
 KeyTransitionBody { network_id, from_epoch, from_key_set_digest, to: KeySet,
@@ -257,14 +222,15 @@ KeyHistory        { genesis: NetworkVerificationConfig, transitions: Vec<KeyTran
 
 `KeyTransitionBody::to_bytes() = str(network_id) || from_epoch ||
 from_key_set_digest || to.key_epoch || u32 count || for each witness (str(id) ||
-32-byte pubkey) || u64 threshold || effective_at || reason byte (0 routine, 1
+32-byte pubkey) || u64 threshold || 32-byte log public key || effective_at || reason byte (0 routine, 1
 compromise) || flag byte (0 none / 1 some) || [tree_size || root_hash]`.
 Encoding fails (rather than producing non-canonical bytes) if a public key is
 not valid 32-byte hex.
 
 `from_key_set_digest = key_set_digest(old config) = SHA-256("witness/v2/key-set\0"
 || str(network_id) || key_epoch || u32 count || (str(id) || pubkey)* || u64
-threshold || u64 max_skew_secs || u8 scheme)`. Because the incoming key set
+threshold || str(log.origin) || 32-byte log public key || u64 max_skew_secs ||
+u8 scheme)`. Because the incoming key set
 signs a body that names the outgoing set, a client that pins a *later* epoch
 also authenticates every earlier key set and time policy on the chain.
 
@@ -279,11 +245,12 @@ also authenticates every earlier key set and time policy on the chain.
    **new** threshold over the transition message (no skew rule; duplicates and
    unknown IDs rejected); `reason = compromise` requires `final_checkpoint`.
 3. The config derived for `pinned.key_epoch` must equal `pinned` exactly (id,
-   epoch, witnesses, threshold, scheme, time policy). Otherwise the history is
+   epoch, log origin and key, witnesses, threshold, scheme, time policy). Otherwise the history is
    rejected: it does not lead through the key set you trust.
 
-Derived configs keep the genesis `id`, `signature_scheme` and `time_policy`
-and replace `key_epoch`, `witnesses` and `threshold`.
+Derived configs keep the genesis `id`, `log.origin`, `signature_scheme` and
+`time_policy`; they replace `log.public_key`, `key_epoch`, `witnesses` and
+`threshold`.
 
 `VerifiedKeyHistory` exposes `config_for_epoch(e)`, `current()`, and
 `retirement(e) -> Option<{reason, effective_at, final_checkpoint}>`.
@@ -309,9 +276,11 @@ pinned. After a compromise, clients must re-pin the new epoch's key file
 through an out-of-band channel; following the chain from a pin at the
 compromised epoch is not enough.
 
-Checkpoints are verified with the config of their own `key_epoch`; a
-checkpoint from a compromised epoch is not trusted (only its
-`final_checkpoint` reference is).
+Checkpoint verification checks the newest key set whose log and signer
+signatures satisfy the policy, skipping epochs retired due to compromise.
+For a receipt verified through a compromise transition, the transition proves
+the root, not which independent witnesses signed it. Verification therefore
+rejects that receipt if the client requires a witness policy.
 
 ### Operating a key change
 
@@ -328,12 +297,12 @@ checkpoint from a compromised epoch is not trusted (only its
 
 ```text
 ProofBundle { signed_attestation, log_inclusion: Option<LogInclusionProof> }
-LogInclusionProof { leaf_index, tree_size, audit_path: Vec<[u8;32]>, sth: SignedTreeHead }
+LogInclusionProof { leaf_index, tree_size, audit_path: Vec<[u8;32]>, checkpoint: String }
 ```
 
 ```text
 ProofBundleVerification { receipt: ReceiptVerification, log_tree_size, log_leaf_index,
-                          existed_no_later_than, anchored_by_key_transition }
+                          checkpoint_fresh_as_of, existed_no_later_than, anchored_by_key_transition }
 ```
 
 `existed_no_later_than` is `receipt.signed_at_latest`, or the retirement's
@@ -349,10 +318,12 @@ inclusion proof is invalid. The leaf is always recomputed from the receipt.
   federation code and tables.
 - `GET /v1/log/proof?hash=&tree_size=` returns `LogInclusionProof` for the
   receipt leaf of that hash.
-- New: `GET /v1/log/consistency-proof?first=&second=` — bare consistency
+- `GET /checkpoint` returns the latest C2SP note as plain text.
+  `GET /v1/log/checkpoint` and `/v1/log/checkpoint/:size` wrap the note in JSON.
+- `GET /v1/log/consistency-proof?first=&second=` — bare consistency
   proof between any two log sizes (used by the auditor to check signers'
   checkpoints).
-- New: `GET /v1/key-history` — the gateway's `KeyHistory` (a single-entry
+- `GET /v1/key-history` — the gateway's `KeyHistory` (a single-entry
   history derived from `network.json` if no file is configured). It is safe to
   fetch from an untrusted gateway because clients verify it against their pin.
 - Startup refuses `WITNESS_JOB_SIGNING_WINDOW_SECS > time_policy.max_skew_secs`

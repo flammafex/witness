@@ -14,7 +14,7 @@ The allowlist model is *route-by-route* (not one blanket rule), split into tiers
 - **Public verification and health**: `/health`, `/v1/config`, `/v1/verify`, the bundle and log reads, `/v1/network`, `/v1/key-history`, and signer `/health` and `/v1/info`.
 - **Admin-only**: `/metrics` (`{{ADMIN_IP}}`); `/admin` (`{{ADMIN_IP}}` + `{{INTERNAL_CIDR}}`); catch-all `/` (`{{ADMIN_IP}}`).
 - **Trusted clients**: `POST /v1/attestations`, `/ws/events`, and the `/v1/` prefix catch-all (`{{ADMIN_IP}}` + `{{CLIENT_IP}}`).
-- **Trusted gateways only**: each signer's `/v1/sign`, `/v1/checkpoint`, and `/v1/checkpoint/state` (`127.0.0.1` + the two `{{PEER_GATEWAY_*}}` IPs).
+- **Trusted gateways only**: each signer's `/v1/sign` and `POST /add-checkpoint` (`127.0.0.1` + the two `{{PEER_GATEWAY_*}}` IPs). Signer `/<origin-sha256>/checkpoint` and gateway `/checkpoint` and `/v1/log/checkpoint[/:size]` are public GET.
 
 **CorsLayer::permissive() context:** the gateway's axum router applies `tower_http::cors::CorsLayer::permissive()` (`crates/witness-gateway/src/server/mod.rs` lines 264, 502, 531), so any origin can issue browser requests at the HTTP layer. This is called out in AGENTS.md as a flagged item ("confirm intent before tightening"). The nginx allowlists are the compensating network-level control that keeps permissive CORS from being a hole — tightening CORS *and* the nginx allowlists together is the defense-in-depth posture.
 
@@ -22,6 +22,13 @@ The allowlist model is *route-by-route* (not one blanket rule), split into tiers
 
 ### Root deployment files (covered here thematically)
 
+- **C2SP bootstrap**: `docker-entrypoint-log.sh` (`log-setup`) creates a
+  mode-0600 log seed in the mode-0700 `log-private` volume and exports only
+  its public key to `log-public`. Only bootstrap and the gateway mount the
+  private volume (gateway read-only). Nodes and config assembly see only the
+  public volume. This first stage has no dependency on nodes or setup.
+  Legacy configs are rejected, not replaced: stop and archive/reset old
+  volumes explicitly, or use a fresh Compose project. No automatic deletion.
 - **`Dockerfile`** — three-stage build:
   - *Builder*: `rust:1.91` (pins the toolchain), `apt` installs `pkg-config`, copies the whole workspace, then `cargo build --release`. Critically it sets `CARGO_PROFILE_RELEASE_LTO=off` and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16` to reduce build memory/time in containers — this **overrides** the root `[profile.release]` (`opt-level = 3`, `lto = true`, `codegen-units = 1`, see root `Cargo.toml`), so Docker artifacts are not the same as locally-built release binaries.
   - *`witness-node` runtime*: `debian:bookworm-slim`, non-root `witness` user, `/data` volume, `EXPOSE 3000`, default `CMD` `witness-node --config /data/node-config.json`.
@@ -33,9 +40,9 @@ The allowlist model is *route-by-route* (not one blanket rule), split into tiers
 
 ## Flow
 
-1. Operator deploys `configs/server/nginx.conf` with placeholders substituted (TLS certs from Let's Encrypt paths), or brings up the container stack via `docker compose` (witnesses → ephemeral `setup` → gateway).
+1. Operator deploys `configs/server/nginx.conf` with placeholders substituted (TLS certs from Let's Encrypt paths), or brings up the container stack via `docker compose` (`log-setup` → witnesses → ephemeral `setup` → gateway).
 2. Client TLS terminates at nginx. Requests are matched to a route's `allow`/`deny` list; if the source IP passes, the request is reverse-proxied to `gateway_backend` (public API) or the named witness upstream.
-3. Submission, polling, and `/ws/events` pass only for allowlisted clients. Receipt signing, checkpoint signing, and checkpoint state access pass only from gateway IPs and also require a bearer token.
+3. Submission, polling, and `/ws/events` pass only for allowlisted clients. Receipt signing requires gateway IPs and a bearer token; checkpoint submission requires gateway IPs and a log signature, not bearer auth.
 4. In the Docker path, the entrypoint fixes volume permissions, drops to the non-root `witness` user, and the gateway persists attestations to the SQLite volume.
 
 ## Integration

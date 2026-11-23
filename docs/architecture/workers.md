@@ -70,14 +70,14 @@ and its Merkle membership transactionally.
 The batch manager runs every `WITNESS_BATCH_PERIOD_SECS` seconds (default 60;
 `0` disables it), and runs
 once immediately at startup. Each tick closes a batch if there are eligible
-attestations, then makes sure the latest signed checkpoint (STH) covers the
-whole log. If the log has grown past the latest STH, or no STH exists, it
-signs one over the current tree; an existing STH for that tree size is never
-stored twice. Checkpoint signing calls each signer's `POST /v1/checkpoint` with
-the new tree head and a consistency proof from the last checkpoint size the
+attestations, then makes sure the latest signed checkpoint covers the
+whole log. If the log has grown past the latest checkpoint, or none exists,
+the gateway signs a new note. It calls each signer's `POST /add-checkpoint`
+with that note and a consistency proof from the last checkpoint size the
 gateway knows; if the signer reports a different last-signed size (HTTP 409),
 the gateway rebuilds the proof from that size and retries once. Signers refuse
 (HTTP 422) any checkpoint that does not extend the one they last signed. The
-gateway verifies each returned signature as it arrives and stops once enough
-distinct valid signatures are collected. See [Protocol v2](protocol-v2.md). If signing fails, the batch
-remains stored and the next tick retries, even when no new attestations arrive.
+gateway verifies returned signatures and publishes only if enough signers
+signed. It includes valid external witness signatures it received. See
+[C2SP checkpoints](checkpoints.md). If signing fails, the batch remains
+stored and the next tick retries, even when no new attestations arrive.

@@ -1,105 +1,102 @@
-//! `witness log` subcommands: fetch STHs and verify RFC 9162 consistency
-//! proofs against a pinned network config or explicitly trusted gateway config.
-
+//! Fetch C2SP checkpoints and authenticate log consistency locally.
 use anyhow::{Context, Result};
 use clap::Args;
-use witness_client::{verify_consistency_with, verify_sth, WitnessClient};
+use witness_client::{verify_checkpoint, verify_consistency, WitnessClient, WitnessPolicy};
 
 use super::{
-    check_checkpoint_age, checkpoint_age_secs,
-    verification_config::{checkpoint_config, ResolvedHistory},
-    HistorySource, VerificationTrust,
+    check_checkpoint_age, checkpoint_age_secs, verification_config::ResolvedHistory, HistorySource,
+    VerificationTrust,
 };
+
+pub(super) fn now() -> Result<u64> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs())
+}
+
+pub(super) fn load_policy(path: Option<&str>) -> Result<Option<WitnessPolicy>> {
+    path.map(|path| {
+        let policy: WitnessPolicy = serde_json::from_str(
+            &std::fs::read_to_string(path)
+                .with_context(|| format!("Failed to read witness policy: {path}"))?,
+        )
+        .context("Failed to parse witness policy")?;
+        policy.validate()?;
+        Ok(policy)
+    })
+    .transpose()
+}
 
 #[derive(Args)]
 pub struct LogVerification {
-    /// Verify locally against the selected network config
+    /// Verify locally against authenticated key history
     #[arg(long, requires = "verification_trust")]
     verify: bool,
-
     #[command(flatten)]
     trust: VerificationTrust,
-
     #[command(flatten)]
     history: HistorySource,
+    /// Require independent C2SP witness cosignatures
+    #[arg(long, requires = "verify")]
+    witness_policy: Option<String>,
 }
 
 impl LogVerification {
-    async fn history(
-        &self,
-        gateway: &str,
-        output: &str,
-        epochs: &[u64],
-    ) -> Result<Option<ResolvedHistory>> {
-        if self.verify {
-            let pin = self.trust.load(gateway, output).await?;
-            Ok(Some(
-                self.history.resolve(gateway, &pin, epochs, output).await?,
-            ))
-        } else {
-            Ok(None)
+    async fn history(&self, gateway: &str, output: &str) -> Result<Option<ResolvedHistory>> {
+        if !self.verify {
+            return Ok(None);
         }
+        let pin = self.trust.load(gateway, output).await?;
+        // Epochs are discovered by signature verification, never from untrusted note metadata.
+        Ok(Some(
+            self.history
+                .resolve(gateway, &pin, &[pin.key_epoch], output)
+                .await?,
+        ))
     }
 }
 
-fn print_json(mut report: serde_json::Value, history: Option<&ResolvedHistory>) -> Result<()> {
-    if let Some(history) = history {
-        report["key_history"] = history.status().into();
-    }
-    println!("{}", serde_json::to_string_pretty(&report)?);
-    Ok(())
-}
-
-/// Fetch and display the gateway's latest STH.  When `--verify` is set, also
-/// check the threshold signatures against the selected network config.
-pub async fn sth(
+pub async fn checkpoint(
     gateway: &str,
     output: &str,
     verification: &LogVerification,
     max_checkpoint_age: Option<u64>,
 ) -> Result<()> {
-    let client = WitnessClient::new(gateway)?;
-    let sth = client.sth().await?;
-
-    let epoch = sth.tree_head.key_epoch;
-    let history = verification.history(gateway, output, &[epoch]).await?;
-    let age = checkpoint_age_secs(sth.tree_head.timestamp)?;
-    let freshness = check_checkpoint_age(age, max_checkpoint_age);
-    if let Some(history) = &history {
-        let config = checkpoint_config(&history.history, epoch)?;
-        let count = verify_sth(&sth, config).context("STH signature verification failed")?;
-        if freshness.is_ok() {
-            eprintln!(
-                "STH verified: {} of {} signatures valid (threshold: {})",
-                count,
-                config.witnesses.len(),
-                config.threshold
-            );
+    let note = WitnessClient::new(gateway)?.checkpoint().await?;
+    let history = verification.history(gateway, output).await?;
+    let policy = load_policy(verification.witness_policy.as_deref())?;
+    let verified = history
+        .as_ref()
+        .map(|h| {
+            verify_checkpoint(&note, &h.history, now()?, policy.as_ref())
+                .map_err(anyhow::Error::from)
+        })
+        .transpose()?;
+    let age = verified
+        .as_ref()
+        .map(|v| checkpoint_age_secs(v.fresh_as_of))
+        .transpose()?;
+    let freshness = age
+        .map(|age| check_checkpoint_age(age, max_checkpoint_age))
+        .transpose();
+    if output == "json" {
+        let mut report = serde_json::json!({"checkpoint": note, "verified": verified, "checkpoint_age_secs": age});
+        if let Some(history) = history {
+            report["key_history"] = history.status().into();
         }
-    }
-
-    match output {
-        "json" => {
-            let mut report = serde_json::to_value(&sth)?;
-            report["checkpoint_age_secs"] = age.into();
-            if let Err(error) = &freshness {
-                report["error"] = error.to_string().into();
-            }
-            print_json(report, history.as_ref())?;
+        if let Err(error) = &freshness {
+            report["error"] = error.to_string().into();
         }
-        _ => {
-            println!("Tree size:    {}", sth.tree_head.tree_size);
-            println!("Timestamp:    {}", sth.tree_head.timestamp);
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{note}");
+        if let Some(age) = age {
             println!("Checkpoint age: {age}s");
-            println!("Network:      {}", sth.tree_head.network_id);
-            println!("Key epoch:    {epoch}");
-            println!("Root hash:    {}", hex::encode(sth.tree_head.root_hash));
         }
     }
-    freshness
+    freshness.map(|_| ())
 }
 
-/// Fetch a consistency proof between two STHs and verify the RFC 9162 chain.
 pub async fn consistency(
     gateway: &str,
     first: u64,
@@ -107,54 +104,32 @@ pub async fn consistency(
     output: &str,
     verification: &LogVerification,
 ) -> Result<()> {
-    let client = WitnessClient::new(gateway)?;
-    let proof = client.consistency(first, second).await?;
-
-    let (old_epoch, new_epoch) = (
-        proof.old_sth.tree_head.key_epoch,
-        proof.new_sth.tree_head.key_epoch,
-    );
-    let history = verification
-        .history(gateway, output, &[old_epoch, new_epoch])
+    let proof = WitnessClient::new(gateway)?
+        .consistency(first, second)
         .await?;
+    let history = verification.history(gateway, output).await?;
+    let policy = load_policy(verification.witness_policy.as_deref())?;
     if let Some(history) = &history {
-        let actual = (proof.old_sth.tree_size(), proof.new_sth.tree_size());
+        let (old, new) = verify_consistency(&proof, &history.history, now()?, policy.as_ref())
+            .context("Consistency proof verification failed")?;
         anyhow::ensure!(
-            actual == (first, second),
-            "Consistency proof covers tree sizes {} and {}, not requested sizes {first} and {second}",
-            actual.0,
-            actual.1
-        );
-        verify_consistency_with(
-            &proof,
-            checkpoint_config(&history.history, old_epoch)?,
-            checkpoint_config(&history.history, new_epoch)?,
-        )
-        .context("Consistency proof verification failed")?;
-        eprintln!(
-            "Consistency proof verified: tree[{}] is a prefix of tree[{}]",
-            first, second
+            (old.checkpoint.tree_size, new.checkpoint.tree_size) == (first, second),
+            "Consistency proof does not cover requested tree sizes"
         );
     }
-
-    match output {
-        "json" => print_json(serde_json::to_value(&proof)?, history.as_ref())?,
-        _ => {
-            println!("Old tree size: {}", proof.old_sth.tree_head.tree_size);
-            println!("New tree size: {}", proof.new_sth.tree_head.tree_size);
-            println!(
-                "Old root:      {}",
-                hex::encode(proof.old_sth.tree_head.root_hash)
-            );
-            println!(
-                "New root:      {}",
-                hex::encode(proof.new_sth.tree_head.root_hash)
-            );
-            println!("Proof hashes:  {}", proof.hashes.len());
-            for (i, h) in proof.hashes.iter().enumerate() {
-                println!("  [{}] {}", i, hex::encode(h));
-            }
+    if output == "json" {
+        let mut report = serde_json::to_value(&proof)?;
+        if let Some(history) = history {
+            report["key_history"] = history.status().into();
         }
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Old checkpoint:\n{}New checkpoint:\n{}Proof hashes: {}",
+            proof.old_checkpoint,
+            proof.new_checkpoint,
+            proof.hashes.len()
+        );
     }
     Ok(())
 }

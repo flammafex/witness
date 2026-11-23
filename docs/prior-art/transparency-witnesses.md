@@ -81,12 +81,10 @@ who chooses the witnesses.
    and `witness-auditor --signer` compares signers against the gateway's
    history. Honest signers on two sides of a split show inconsistent roots,
    so the split is detected after the fact.
-2. **Speak C2SP**: emit checkpoints as `tlog-checkpoint` signed notes, send
-   them to external `tlog-witness` witnesses, and let clients require a k-of-n
-   witness policy (Sigsum-style) in addition to the signer threshold.
-   Independent witnesses would then check the log without the operator choosing
-   them. The Witness Network production list is not yet available, so early
-   use means named witnesses or the staging list.
+2. ✅ **Done in v0.11:** Witness [publishes C2SP checkpoints](../architecture/checkpoints.md),
+   submits them to configured C2SP witnesses, and lets clients choose which
+   additional signatures to require. The Witness Network production list is
+   not yet available, so early use means named witnesses or the staging list.
 3. ✅ **Done in v0.10:** the gateway re-signs periodically
    (`WITNESS_CHECKPOINT_REFRESH_SECS`), and the auditor and
    `--max-checkpoint-age` reject stale checkpoints.

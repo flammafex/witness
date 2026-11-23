@@ -14,7 +14,7 @@ import type {
   NetworkVerificationConfig,
   ProofBundle,
   SignedAttestation,
-  SignedTreeHead,
+  CheckpointResponse,
   VerifyResponse,
 } from './types.generated.js';
 import {
@@ -33,6 +33,7 @@ import { toHex } from './decode.js';
 import { formatU64, parseWitnessJson, stringifyWitnessJson, toBigIntU64 } from './json.js';
 import { subscribeEvents, type EventsSubscription, type SubscribeOptions } from './ws.js';
 import type { U64 } from './types.generated.js';
+
 
 /** Configuration for [`WitnessClient::waitForConfirmation`]. */
 export type PollConfig = {
@@ -433,21 +434,21 @@ export class WitnessClient {
   // Transparency log
   // ========================================================================
 
-  /** Latest signed tree head for the gateway's home network. */
-  async sth(): Promise<SignedTreeHead> {
-    return this.request<SignedTreeHead>(this.url('/v1/log/sth'), { method: 'GET' }, true);
+  /** Latest C2SP checkpoint note in a JSON envelope. */
+  async checkpoint(): Promise<CheckpointResponse> {
+    return this.request<CheckpointResponse>(this.url('/v1/log/checkpoint'), { method: 'GET' }, true);
   }
 
-  /** Look up a historical STH at a specific tree size. */
-  async sthAtSize(treeSize: U64): Promise<SignedTreeHead> {
-    return this.request<SignedTreeHead>(
-      this.url(`/v1/log/sth/${formatU64(treeSize, 'treeSize')}`),
+  /** Look up a historical C2SP checkpoint at a specific tree size. */
+  async checkpointAtSize(treeSize: U64): Promise<CheckpointResponse> {
+    return this.request<CheckpointResponse>(
+      this.url(`/v1/log/checkpoint/${formatU64(treeSize, 'treeSize')}`),
       { method: 'GET' },
       true,
     );
   }
 
-  /** Consistency proof linking two prior STHs (`first ≥ 1`, `first ≤ second`). */
+  /** Consistency proof linking two checkpoint notes (`first ≥ 1`, `first ≤ second`). */
   async consistency(first: U64, second: U64): Promise<LogConsistencyProof> {
     return this.request<LogConsistencyProof>(
       this.url(

@@ -36,6 +36,12 @@ pub struct WitnessNodeConfig {
     /// Durable checkpoint state, relative to the node config file if not absolute
     pub checkpoint_state_path: PathBuf,
 
+    /// Origin of the log this signer witnesses (C2SP log name)
+    pub log_origin: String,
+
+    /// The log's Ed25519 public key (hex); checkpoints must carry its signature
+    pub log_public_key: String,
+
     /// Bearer token required for signing and checkpoint state requests
     #[serde(skip_serializing)]
     pub signing_auth_token: String,
@@ -105,6 +111,17 @@ impl WitnessNodeConfig {
             anyhow::bail!("host must be set and non-empty");
         }
 
+        witness_core::validate_name(&config.id)
+            .with_context(|| "id must be a valid C2SP cosigner name")?;
+        witness_core::validate_name(&config.log_origin)
+            .with_context(|| "log_origin must be a valid C2SP log origin")?;
+        let log_key = config
+            .log_verifying_key()
+            .with_context(|| "Invalid log_public_key")?;
+        if log_key == config.ed25519_verifying_key()? {
+            anyhow::bail!("log_public_key must differ from this signer's key");
+        }
+
         if config.require_clock_sync && !cfg!(target_os = "linux") {
             anyhow::bail!("require_clock_sync is only supported on Linux");
         }
@@ -138,6 +155,15 @@ impl WitnessNodeConfig {
         Ok(signing_key.verifying_key())
     }
 
+    pub fn log_verifying_key(&self) -> Result<VerifyingKey> {
+        Ok(witness_core::decode_public_key(&self.log_public_key)?)
+    }
+
+    /// This signer's C2SP verifier key for timestamped cosignatures.
+    pub fn cosigner_vkey(&self) -> Result<String> {
+        Ok(witness_core::cosigner_vkey(&self.id, &self.ed25519_verifying_key()?).to_string())
+    }
+
     // Generic methods
     pub fn public_key(&self) -> String {
         self.ed25519_verifying_key()
@@ -151,6 +177,14 @@ mod tests {
     use super::*;
     use crate::test_support::{write_private, TestDir};
 
+    fn log_key_hex() -> String {
+        hex::encode(
+            SigningKey::from_bytes(&[9u8; 32])
+                .verifying_key()
+                .as_bytes(),
+        )
+    }
+
     fn node_json(signature_scheme: Option<&str>) -> serde_json::Value {
         let mut value = serde_json::json!({
             "id": "witness-1",
@@ -158,6 +192,8 @@ mod tests {
             "network_id": "test-net",
             "key_epoch": 1,
             "checkpoint_state_path": "checkpoint.json",
+            "log_origin": "test.example/log",
+            "log_public_key": log_key_hex(),
             "signing_auth_token": "test-token"
         });
         if let Some(signature_scheme) = signature_scheme {
@@ -205,12 +241,45 @@ mod tests {
     }
 
     #[test]
-    fn protocol_v2_config_fields_are_required() {
-        for key in ["key_epoch", "checkpoint_state_path"] {
+    fn protocol_config_fields_are_required() {
+        for key in [
+            "key_epoch",
+            "checkpoint_state_path",
+            "log_origin",
+            "log_public_key",
+        ] {
             let mut json = node_json(None);
             json.as_object_mut().unwrap().remove(key);
             assert!(load_config(json, &TestDir::new()).is_err());
         }
+    }
+
+    #[test]
+    fn invalid_names_and_log_keys_are_rejected() {
+        let own_key = hex::encode(
+            SigningKey::from_bytes(&[7u8; 32])
+                .verifying_key()
+                .as_bytes(),
+        );
+        for (field, value) in [
+            ("id", "has space"),
+            ("id", "has+plus"),
+            ("log_origin", ""),
+            ("log_origin", "bad\tname"),
+            ("log_public_key", "not-hex"),
+            ("log_public_key", own_key.as_str()),
+        ] {
+            let mut json = node_json(None);
+            json[field] = value.into();
+            assert!(
+                load_config(json, &TestDir::new()).is_err(),
+                "{field}={value:?} should be rejected"
+            );
+        }
+        let config = load_config(node_json(None), &TestDir::new()).unwrap();
+        let vkey = witness_core::Vkey::parse(&config.cosigner_vkey().unwrap()).unwrap();
+        assert_eq!(vkey.name, "witness-1");
+        assert_eq!(vkey.sig_type, witness_core::SIG_TYPE_COSIGNATURE_V1);
     }
 
     #[cfg(not(target_os = "linux"))]

@@ -368,10 +368,17 @@ impl GatewayServer {
                 "/v1/bundle/:hash",
                 get(self::routes::get_proof_bundle_handler),
             )
-            .route("/v1/log/sth", get(self::routes::get_latest_sth_handler))
             .route(
-                "/v1/log/sth/:tree_size",
-                get(self::routes::get_sth_at_size_handler),
+                "/checkpoint",
+                get(self::routes::get_checkpoint_text_handler),
+            )
+            .route(
+                "/v1/log/checkpoint",
+                get(self::routes::get_latest_checkpoint_handler),
+            )
+            .route(
+                "/v1/log/checkpoint/:tree_size",
+                get(self::routes::get_checkpoint_at_size_handler),
             )
             .route(
                 "/v1/log/consistency",

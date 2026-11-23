@@ -41,6 +41,7 @@ markdown_extensions:
 nav:
   - Home: index.md
   - Quick start: quick-start.md
+  - Migrating to v0.11: migration-0.11.md
   - Migrating to v0.10: migration-0.10.md
   - Migrating to v0.9: migration-0.9.md
   - Concepts:
@@ -62,6 +63,7 @@ nav:
       - Workers: architecture/workers.md
       - Storage model: architecture/storage-model.md
       - Protocol v2: architecture/protocol-v2.md
+      - Checkpoints (C2SP): architecture/checkpoints.md
       - Verification model: architecture/verification-model.md
       - Deployment modes: architecture/deployment-modes.md
   - Verification:

@@ -119,7 +119,7 @@ curl -fsS -X POST http://localhost:8080/v1/attestations \
 curl http://localhost:8080/v1/attestations/$HASH | jq
 
 # Get inclusion proof (once a covering checkpoint is published)
-SIZE=$(curl -fsS http://localhost:8080/v1/log/sth | jq -er '.tree_head.tree_size')
+SIZE=$(curl -fsS http://localhost:8080/checkpoint | sed -n '2p')
 curl -fsS "http://localhost:8080/v1/log/proof?hash=$HASH&tree_size=$SIZE" \
   | jq '{leaf_index, tree_size, audit_path}'
 
@@ -210,7 +210,8 @@ receipt and omit `log_inclusion`.
    changed `signed_at`, unknown epoch, or too few in-skew signatures fails.
 6. Check that signers persist and accept a valid checkpoint extension, but
    refuse rollback, a different root at the same size, or a bad consistency
-   proof. Restart a signer and confirm its `/v1/checkpoint/state` has not reset.
+   proof. Restart a signer and confirm its `/<origin hash>/checkpoint` still
+   returns the same note.
 7. Verify valid key history against an independent pin with `witness keys verify`.
    Reject a non-matching pin, and check that a compromise-retired epoch needs a
    proof at the transition's exact final checkpoint.

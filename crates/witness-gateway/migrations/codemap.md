@@ -4,15 +4,13 @@
 
 SQL migrations for the gateway's SQLite database, compiled in via
 `sqlx::migrate!("./migrations")` and applied automatically at startup
-(`storage::Storage::migrate`). The pre-launch schema is a single clean-break
-initial migration defining attestations, signatures, batches, cross-anchors,
-signed tree heads, anchor proofs, and durable lease-based jobs.
+(`storage::Storage::migrate`). The migrations define attestations, signatures,
+batches, checkpoints, and durable lease-based jobs.
 
 ## Design
 
-- **Pre-launch clean break**: the initial migration intentionally represents the
-  complete current schema. Databases created by the removed legacy sequence are
-  not compatible and must be deleted and recreated.
+- **Pre-launch clean break**: use a new database for v0.11. Archive existing
+  state instead of trying to translate old checkpoint signatures.
 - **Compiled at build time**: `sqlx::migrate!` embeds the SQL and tracks applied
   versions in SQLite's `_sqlx_migrations` table; a checksum mismatch on an
   already-applied migration is a startup failure.
@@ -26,25 +24,26 @@ signed tree heads, anchor proofs, and durable lease-based jobs.
 ## Migration
 
 ### 0001_initial_schema.sql
-- **Defines**: the complete current schema, including durable attestation jobs,
-  individual witness signatures, batches, cross-anchors with embedded signed
-  attestations, signed tree heads, log state, external anchor proofs, indexes,
-  and attestation status triggers.
-- **Origin**: Phase 1 pre-launch clean break.
+- Defines the baseline jobs, signatures, batches, and original log tables.
+
+### 0002_protocol_v2.sql
+- Adds key epochs and signer timestamps and removes retired tables.
+
+### 0003_c2sp_checkpoints.sql
+- Replaces the old checkpoint table with `checkpoints`, which holds the
+  signed note, root, tree size, key epoch, and freshness time.
 
 ## Flow
 
 1. **Startup**: `Storage::new` opens the pool with WAL + busy timeout →
-   `Storage::migrate` runs the single initial migration and records it in
+   `Storage::migrate` runs pending migrations and records them in
    `_sqlx_migrations`.
 2. **Runtime reads/writes** are shaped by the current schema: `reserve_job`
    inserts `pending` rows and consumes `sequences`; `claim_job` picks due
    unexpired jobs; `complete_verified_job` flips to `confirmed` under a
    matching `lease_token`; `store_batch` sets `batch_id` and fills
-   `batch_attestations`; `store_sth` appends STH rows; anchor methods append
-   proofs.
-3. **Database reset**: databases from the removed legacy sequence are not
-   upgraded; pre-launch operators must delete and recreate them.
+   `batch_attestations`; `store_checkpoint` persists signed notes and replaces
+   notes only when the same tree has newer signatures.
 
 ## Integration
 
@@ -52,9 +51,7 @@ signed tree heads, anchor proofs, and durable lease-based jobs.
   in that module; other gateway modules go through `Storage` and never touch SQL
   directly.
 - **witness-core types** map onto these tables: `Attestation` → `attestations`,
-  `WitnessSignature`/`AttestationSignatures::MultiSig` → `signatures`,
-  `AttestationBatch` → `batches` +
-  `batch_attestations`, `CrossAnchor` → `cross_anchors`, `SignedTreeHead` →
-  `signed_tree_heads`, `ExternalAnchorProof` → `external_anchor_proofs`.
-- **Future changes**: schema changes after launch must be additive and use a new
-  migration version. The current one-file layout is a pre-launch exception.
+   `WitnessSignature` → `signatures`,
+   `AttestationBatch` → `batches` and `batch_attestations`.
+- **Future changes**: use a new migration version rather than changing
+   applied migrations.

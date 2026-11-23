@@ -91,6 +91,10 @@ fn malformed_confirmed_job() -> AttestationJobResponse {
 
 fn sample_network() -> NetworkConfig {
     NetworkConfig {
+        log: witness_core::LogInfo {
+            origin: "example.org/log".into(),
+            public_key: witness_core::encode_public_key(&witness_core::generate_keypair().1),
+        },
         id: "net".to_string(),
         key_epoch: 1,
         witnesses: vec![WitnessInfo {

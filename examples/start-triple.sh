@@ -55,7 +55,7 @@ done
 
 # Gateway 3 witnesses (ports 4007-4009)
 for i in 1 2 3; do
-    echo "  Starting gateway3-witness-$i on port $((4003 + i))..."
+    echo "  Starting gateway3-witness-$i on port $((4006 + i))..."
     cargo run --release -p witness-node -- \
         --config "$PROJECT_ROOT/examples/gateway3/witness$i.json" \
         > "examples/gateway3/witness$i.log" 2>&1 &
@@ -78,6 +78,7 @@ touch "$PROJECT_ROOT/examples/gateway1/gateway.db"
 
 cargo run --release -p witness-gateway -- \
     --config "$PROJECT_ROOT/examples/gateway1/network.json" \
+    --log-key "$PROJECT_ROOT/examples/gateway1/witness-log-private/log.key" \
     --port 5001 \
     --database "$PROJECT_ROOT/examples/gateway1/gateway.db" \
     > "examples/gateway1/gateway.log" 2>&1 &
@@ -91,6 +92,7 @@ touch "$PROJECT_ROOT/examples/gateway2/gateway.db"
 
 cargo run --release -p witness-gateway -- \
     --config "$PROJECT_ROOT/examples/gateway2/network.json" \
+    --log-key "$PROJECT_ROOT/examples/gateway2/witness-log-private/log.key" \
     --port 5002 \
     --database "$PROJECT_ROOT/examples/gateway2/gateway.db" \
     > "examples/gateway2/gateway.log" 2>&1 &
@@ -104,6 +106,7 @@ touch "$PROJECT_ROOT/examples/gateway3/gateway.db"
 
 cargo run --release -p witness-gateway -- \
     --config "$PROJECT_ROOT/examples/gateway3/network.json" \
+    --log-key "$PROJECT_ROOT/examples/gateway3/witness-log-private/log.key" \
     --port 5003 \
     --database "$PROJECT_ROOT/examples/gateway3/gateway.db" \
     > "examples/gateway3/gateway.log" 2>&1 &

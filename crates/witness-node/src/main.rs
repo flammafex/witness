@@ -167,12 +167,19 @@ mod tests {
 
         let dir = TestDir::new();
         let config_path = dir.path().join("node.json");
+        let log_key = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&[9; 32])
+                .verifying_key()
+                .as_bytes(),
+        );
         let json = serde_json::json!({
             "id": "witness-1",
             "private_key": hex::encode([7; 32]),
             "network_id": "test-net",
             "key_epoch": 1,
             "checkpoint_state_path": "checkpoint.json",
+            "log_origin": "test.example/log",
+            "log_public_key": log_key,
             "signing_auth_token": "test-token",
         });
         write_private(&config_path, &serde_json::to_vec(&json).unwrap());
@@ -188,6 +195,7 @@ mod tests {
                     pubkey: config.public_key(),
                 }],
                 threshold: 1,
+                log_public_key: log_key,
             },
             effective_at: 1,
             reason: TransitionReason::Routine,

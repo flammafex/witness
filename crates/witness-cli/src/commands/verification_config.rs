@@ -4,7 +4,6 @@ use std::fs;
 use witness_client::{
     Error, KeyHistory, NetworkVerificationConfig, VerifiedKeyHistory, WitnessClient,
 };
-use witness_core::{TransitionReason, WitnessError};
 
 #[derive(Args)]
 #[group(id = "verification_trust", multiple = false)]
@@ -93,21 +92,6 @@ impl HistorySource {
 
 async fn fetch_history(gateway: &str) -> witness_client::Result<KeyHistory> {
     WitnessClient::new(gateway)?.key_history().await
-}
-
-pub fn checkpoint_config(
-    history: &VerifiedKeyHistory,
-    epoch: u64,
-) -> Result<&NetworkVerificationConfig> {
-    if history
-        .retirement(epoch)
-        .is_some_and(|r| r.reason == TransitionReason::Compromise)
-    {
-        return Err(WitnessError::EpochCompromised { epoch }.into());
-    }
-    Ok(history
-        .config_for_epoch(epoch)
-        .ok_or(WitnessError::UnknownKeyEpoch(epoch))?)
 }
 
 impl VerificationTrust {

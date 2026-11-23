@@ -129,8 +129,8 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum LogCommands {
-    /// Fetch the gateway's latest Signed Tree Head
-    Sth {
+    /// Fetch the gateway's latest C2SP checkpoint
+    Checkpoint {
         /// Output format: json or text
         #[arg(short, long, default_value = "text")]
         output: String,
@@ -145,11 +145,11 @@ enum LogCommands {
 
     /// Fetch and (optionally) verify an RFC 9162 consistency proof
     Consistency {
-        /// Smaller tree size (must match a published STH)
+        /// Smaller tree size (must match a published checkpoint)
         #[arg(long)]
         first: u64,
 
-        /// Larger tree size (must match a published STH)
+        /// Larger tree size (must match a published checkpoint)
         #[arg(long)]
         second: u64,
 
@@ -206,12 +206,12 @@ async fn main() -> Result<()> {
             keys::run(&cli.gateway, command).await?;
         }
         Commands::Log { command } => match command {
-            LogCommands::Sth {
+            LogCommands::Checkpoint {
                 output,
                 verification,
                 max_checkpoint_age,
             } => {
-                log::sth(&cli.gateway, &output, &verification, max_checkpoint_age).await?;
+                log::checkpoint(&cli.gateway, &output, &verification, max_checkpoint_age).await?;
             }
             LogCommands::Consistency {
                 first,
@@ -293,7 +293,7 @@ mod tests {
     #[test]
     fn log_verification_requires_an_explicit_trust_source() {
         for command in [
-            vec!["witness", "log", "sth"],
+            vec!["witness", "log", "checkpoint"],
             vec![
                 "witness",
                 "log",
@@ -311,6 +311,14 @@ mod tests {
             assert!(parse(&["--verify"]).is_err());
             assert!(parse(&["--verify", "--network-config", "pin.json"]).is_ok());
             assert!(parse(&["--verify", "--trust-gateway"]).is_ok());
+            assert!(parse(&["--witness-policy", "policy.json"]).is_err());
+            assert!(parse(&[
+                "--verify",
+                "--trust-gateway",
+                "--witness-policy",
+                "policy.json"
+            ])
+            .is_ok());
             assert!(parse(&[
                 "--verify",
                 "--network-config",
@@ -319,5 +327,11 @@ mod tests {
             ])
             .is_err());
         }
+        assert!(Cli::try_parse_from(["witness", "log", "sth"]).is_err());
+        assert!(Cli::try_parse_from(["witness", "keys", "vkeys"]).is_err());
+        assert!(
+            Cli::try_parse_from(["witness", "keys", "vkeys", "--network-config", "pin.json"])
+                .is_ok()
+        );
     }
 }

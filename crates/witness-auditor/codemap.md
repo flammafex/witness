@@ -2,28 +2,46 @@
 
 ## Responsibility
 
-`witness-auditor` is an independent auditor binary that continuously walks a witness gateway's RFC 9162 (Certificate Transparency v2) log chain: it polls the gateway's latest Signed Tree Head, verifies the threshold signature on each new STH and the RFC 9162 consistency proof linking it to the previously accepted STH, and persists an append-only record of every accepted STH and every detected anomaly in SQLite. Its purpose is *anti-rollback memory* — if a gateway deletes or rewinds entries, changes a root at the same tree size, or emits a bogus signature/consistency proof, the auditor records a failure that survives restarts. It is a **client only**: it holds no keys and performs no signing.
+Independent, keyless C2SP checkpoint auditor. Remembers accepted log positions
+across restarts, checks authenticated consistency proofs, and detects rollback,
+same-size forks, stale checkpoints and inconsistent witness views.
 
-## Design
+## Modules
 
-- Hybrid `[[bin]]` + library crate. `lib.rs` exposes `audit`, `client`, `storage` modules; `main.rs` is a thin clap CLI over them.
-- **Core abstraction**: `Auditor` (audit.rs) — holds `gateway_url`, a `GatewayClient`, and `Storage`. Its `tick()` performs one audit cycle and returns `TickResult::{NoChange, NewSth(SignedTreeHead), Failed}`.
-- **Verification is delegated to `witness-core`** (`verify_signed_tree_head`, `verify_log_consistency_with`). Gateway key history is authenticated against the operator's pinned `NetworkVerificationConfig`; each checkpoint uses its own epoch's config.
-- **Persistent state** (`storage.rs`, sqlx/SQLite in WAL mode): `audited_sths` keyed by `(gateway_url, tree_size)` holds every successfully verified STH; `audit_failures` is an append-only anomaly log. `FailureType` is an enum serialized as a string so new variants don't require a schema migration.
-- `tick()` checks, in order: fetch latest STH and history → authenticate history and latest signatures → check tree-size regression or same-size root mismatch → bind consistency proof to the persisted/observed heads → verify both epochs and the consistency path → persist. A compromised epoch's signatures are not trusted.
-- CLI: `check` (one cycle, exit code reflects failure), `watch` (continuous poll loop with configurable interval), `status` (latest STH + recent failures), `history` (recent STHs across gateways). `check` and `watch` require an independently supplied pinned config and never fetch `/v1/network` from the audited gateway.
+- `src/main.rs`: clap `check`, `watch`, `status`, `history`. Check/watch require
+  an independently supplied `--network-config`. Global repeatable
+  `--signer ID=URL` and `--monitor-witness VKEY=URL` configure direct monitoring;
+  global `--witness-policy FILE` requires independent cosignatures.
+  Keep repetitions of the same global option on one side of the subcommand:
+  clap propagation replaces rather than merges values split across both sides.
+- `src/client.rs`: HTTP reads of gateway `/checkpoint` (plain text),
+  `/v1/key-history`, `/v1/log/consistency` and
+  `/v1/log/consistency-proof`. Witness monitoring reads text from
+  `<base>/<lowercase SHA-256(origin)>/checkpoint`; 404 means no checkpoint.
+- `src/audit.rs`: authenticates history against the pin, calls core
+  `verify_checkpoint` with optional policy, uses threshold-derived
+  `fresh_as_of` for freshness, and compares against persistent state.
+  Growth requires `verify_log_consistency` and exact binding of both verified
+  checkpoint bodies to observed positions. Same-size refreshes may only advance
+  freshness, never change roots. Direct signer and external witness notes use
+  `verify_witness_checkpoint` over non-compromised authenticated epochs, reject
+  configured signer keys paired with a different epoch's log key, reject
+  future timestamps, and compare roots/consistency with the gateway and peers.
+  Unavailable monitoring endpoints/proofs are not evidence of a split view.
+- `src/storage.rs`: SQLite WAL persistence of `VerifiedCheckpoint` values and
+  append-only failures. Existing SQL table/column names remain internal:
+  `audited_sths.network_id` stores origin, `timestamp` stores `fresh_as_of`,
+  `signed_attestation_json` stores `{ verified, note }`, preserving the complete
+  verified C2SP checkpoint and its original signed note. Status/history continue
+  to expose verified positions. Split-view evidence contains actual gateway and
+  witness signed notes, earlier conflicting peer notes, and available proofs.
+  Pre-C2SP stored JSON is incompatible; there is no fallback decoder.
+- `tests/audit_integration.rs`: real local HTTP accepted/rejected note and policy
+  cases, time checks, refresh, persistent rollback/fork memory, proof validation
+  and observed-position binding, signer/external monitoring and malformed notes.
 
-## Flow
+## Constraints
 
-1. `main.rs` parses `--gateway`/`WITNESS_GATEWAY`, `--database`/`WITNESS_AUDITOR_DB` (default `witness-auditor.db`) and a subcommand; opens `Storage` and runs `sqlx::migrate!("./migrations")` (forward-only).
-2. `check`/`watch` parse and validate the required `--network-config` pin, construct `Auditor::new` with that owned config, and call `tick()`.
-3. `tick()`: `GatewayClient.get_latest_sth()` → if fetch fails, record `Fetch` failure → `Storage.latest_sth(gateway_url)` → either `accept_first_sth` (verify signature, record) or `audit_with_previous` (regression/root-mismatch checks, signature verify, consistency-proof verify, record).
-4. Every anomaly writes to `audit_failures`; every verified STH writes to `audited_sths`. `status`/`history` read that state back out for operators.
-
-## Integration
-
-- HTTP client to `GET /v1/key-history`, `GET /v1/log/sth`, and `GET /v1/log/consistency?first=&second=`.
-- The existing `signed_attestation_json` SQL column stores the full v2 checkpoint. Audit databases containing v1 heads are incompatible.
-- Depends on `sqlx` with the `migrate` feature; the single forward-only migration `migrations/0001_initial_schema.sql` is compiled in and run at startup.
-- Runs standalone (cron-driven `check` or daemonized `watch`); nothing else in the workspace consumes the auditor crate.
-- **Trust note / security-sensitive**: the auditor reads its `NetworkVerificationConfig` from an operator-supplied file before auditing, so its trust anchor is independent of the gateway transcript. `check` and `watch` require this pin; `status` and `history` only inspect persisted state.
+No keys or signing logic outside tests. Verification is delegated to core.
+The existing `migrations/0001_initial_schema.sql` is unchanged and compiled into
+the binary. No network config is fetched from the gateway as a trust anchor.

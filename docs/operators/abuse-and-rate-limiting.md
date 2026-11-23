@@ -11,8 +11,8 @@ system.
   a global limit (`WITNESS_GLOBAL_RATE_LIMIT_PER_MINUTE`, default 600).
 - Gateway read endpoints are limited per client IP by two token-bucket classes
   (see below).
-- A signing server applies a shared limit of 60 requests per IP per minute
-  to `/v1/sign` and `/v1/checkpoint`, after bearer authentication.
+- A signing server applies separate limits of 60 requests per peer IP per
+  minute to receipt signing, checkpoint signing, and checkpoint reads.
 
 ### Read-endpoint limits (`GET /v1/*`)
 

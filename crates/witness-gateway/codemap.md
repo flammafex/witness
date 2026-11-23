@@ -18,10 +18,12 @@ live in `witness-core`.
   and validates signature identity, clock skew, and threshold before storing
   a confirmed receipt. Retries preserve the original record.
 - `src/batch_manager.rs` closes batches and builds the RFC 9162 log from
-  `receipt_leaf` inputs. For a new checkpoint, it sends signers the head and
-  proof from their previous size. On a `409` with a different signer state
-  it retries once with a proof from the reported size.
-- `src/node_client.rs` calls signer `/v1/sign`, `/v1/checkpoint`, and
+  `receipt_leaf` inputs. It signs a C2SP checkpoint and requests signatures
+  from the network signers and optionally from independent witnesses. On a
+  `409` it retries once with a proof from the reported size.
+- `src/log_key.rs` reads the gateway's private log key and checks that it
+  matches the public key in `network.json`.
+- `src/node_client.rs` calls signer `/v1/sign`, `/add-checkpoint`, and
   `/health`. Keep the outbound HTTP client and DNS safeguards enabled.
 - `src/storage.rs` owns SQLite transactions, job leases, and log
   reconstruction. Migrations are compiled in and forward-only. Use a

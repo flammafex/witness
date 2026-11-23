@@ -30,7 +30,7 @@ readonly GENERATED_PATHS=(
   "sdk/vectors/ed25519.json"
   "sdk/vectors/key_transition.json"
   "sdk/vectors/merkle.json"
-  "sdk/vectors/sth.json"
+  "sdk/vectors/note.json"
   "sdk/vectors/to_bytes.json"
   "sdk/vectors/wire.json"
   "docs/openapi.yaml"

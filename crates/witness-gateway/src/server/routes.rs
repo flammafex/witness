@@ -2,14 +2,17 @@ use std::net::SocketAddr;
 
 use axum::{
     extract::{connect_info::ConnectInfo, State},
-    http::{header::AUTHORIZATION, StatusCode},
+    http::{
+        header::{AUTHORIZATION, CONTENT_TYPE},
+        StatusCode,
+    },
     response::{IntoResponse, Json},
 };
 use witness_core::merkle::{consistency_path, inclusion_path};
 use witness_core::types::{AttestationJobResponse, AttestationJobStatus, CreateAttestationRequest};
 use witness_core::{
-    ConsistencyProof, KeyHistory, LogConsistencyProof, LogInclusionProof, NetworkConfigPublic,
-    ProofBundle, SignedTreeHead, VerifyRequest, VerifyResponse,
+    CheckpointResponse, ConsistencyProof, KeyHistory, LogConsistencyProof, LogInclusionProof,
+    NetworkConfigPublic, ProofBundle, VerifyRequest, VerifyResponse,
 };
 
 // Types referenced only by the (feature-gated) `#[utoipa::path]` annotations.
@@ -21,6 +24,7 @@ use crate::epoch::epoch_secs;
 use crate::error::AppError;
 use crate::metrics::RequestTimer;
 use crate::real_ip::real_ip;
+use crate::storage::StoredCheckpoint;
 
 /// Response body for `GET /health`.
 #[cfg(feature = "openapi")]
@@ -67,7 +71,7 @@ pub(super) async fn config_handler(State(state): State<CoreState>) -> impl IntoR
 }
 
 /// Return the secret-free public verification configuration for offline
-/// verification of attestations, STHs, and proof bundles.  This is an explicit
+/// verification of receipts, checkpoints, and proof bundles. This is an explicit
 /// projection of the operational [`NetworkConfig`] and never serializes
 /// endpoints or bearer tokens.
 #[cfg_attr(feature = "openapi", utoipa::path(
@@ -179,8 +183,8 @@ pub(super) async fn verify_handler(
 
 /// Return a self-contained [`ProofBundle`] for a hash.
 ///
-/// The bundle includes the threshold-signed receipt and, when covered by a
-/// published checkpoint, its inclusion proof under the latest checkpoint.
+/// The bundle includes the receipt and, when covered by a published
+/// checkpoint, its inclusion proof under the latest checkpoint.
 #[cfg_attr(feature = "openapi", utoipa::path(
     get,
     path = "/v1/bundle/{hash}",
@@ -204,8 +208,12 @@ pub(super) async fn get_proof_bundle_handler(
         .get_attestation(&hash_array)
         .await?
         .ok_or(AppError::NotFound)?;
-    let log_inclusion = match state.storage.get_latest_sth(&state.config.id).await? {
-        Some(sth) => build_log_inclusion(&state, &hash_array, sth).await?,
+    let log_inclusion = match state
+        .storage
+        .get_latest_checkpoint(&state.config.id)
+        .await?
+    {
+        Some(checkpoint) => build_log_inclusion(&state, &hash_array, checkpoint).await?,
         None => None,
     };
 
@@ -216,53 +224,81 @@ pub(super) async fn get_proof_bundle_handler(
 }
 
 // ============================================================================
-// RFC 9162 Certificate Transparency v2 endpoints
+// Log checkpoints (C2SP signed notes) and RFC 9162 proofs
 // ============================================================================
 
-/// Latest signed tree head for the gateway's home network. Returns 404 if
-/// no checkpoint has been published yet.
+async fn latest_checkpoint(state: &CoreState) -> Result<StoredCheckpoint, AppError> {
+    state
+        .storage
+        .get_latest_checkpoint(&state.config.id)
+        .await?
+        .ok_or(AppError::NotFound)
+}
+
+async fn checkpoint_at(state: &CoreState, tree_size: u64) -> Result<StoredCheckpoint, AppError> {
+    state
+        .storage
+        .get_checkpoint(&state.config.id, tree_size)
+        .await?
+        .ok_or(AppError::NotFound)
+}
+
+/// Latest checkpoint as a plain-text C2SP signed note, at the location
+/// tiled-log tooling expects. Returns 404 before the first checkpoint.
 #[cfg_attr(feature = "openapi", utoipa::path(
     get,
-    path = "/v1/log/sth",
+    path = "/checkpoint",
     responses(
-        (status = 200, description = "Latest signed tree head", body = SignedTreeHead),
+        (status = 200, description = "Latest checkpoint (C2SP signed note, text/plain)", body = String, content_type = "text/plain"),
         (status = 404, description = "No checkpoint has been published yet")
     )
 ))]
-pub(super) async fn get_latest_sth_handler(
+pub(super) async fn get_checkpoint_text_handler(
     State(state): State<CoreState>,
 ) -> Result<impl IntoResponse, AppError> {
-    let sth = state
-        .storage
-        .get_latest_sth(&state.config.id)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    Ok(Json(sth))
+    let checkpoint = latest_checkpoint(&state).await?;
+    Ok((
+        [(CONTENT_TYPE, "text/plain; charset=utf-8")],
+        checkpoint.note,
+    ))
 }
 
-/// Look up a historical STH at a specific tree size.  Auditors use this to
-/// pin a known-good snapshot and walk forward via consistency proofs.
+/// Latest checkpoint note, as JSON.
 #[cfg_attr(feature = "openapi", utoipa::path(
     get,
-    path = "/v1/log/sth/{tree_size}",
-    params(
-        ("tree_size" = u64, Path, description = "Tree size to fetch the signed tree head for")
-    ),
+    path = "/v1/log/checkpoint",
     responses(
-        (status = 200, description = "Signed tree head at the given tree size", body = SignedTreeHead),
-        (status = 404, description = "No STH published at this tree size")
+        (status = 200, description = "Latest checkpoint note", body = CheckpointResponse),
+        (status = 404, description = "No checkpoint has been published yet")
     )
 ))]
-pub(super) async fn get_sth_at_size_handler(
+pub(super) async fn get_latest_checkpoint_handler(
+    State(state): State<CoreState>,
+) -> Result<Json<CheckpointResponse>, AppError> {
+    Ok(Json(CheckpointResponse {
+        checkpoint: latest_checkpoint(&state).await?.note,
+    }))
+}
+
+/// The checkpoint published at exactly `tree_size`, if any.
+#[cfg_attr(feature = "openapi", utoipa::path(
+    get,
+    path = "/v1/log/checkpoint/{tree_size}",
+    params(
+        ("tree_size" = u64, Path, description = "Tree size of a published checkpoint")
+    ),
+    responses(
+        (status = 200, description = "Checkpoint note at the given tree size", body = CheckpointResponse),
+        (status = 404, description = "No checkpoint published at this tree size")
+    )
+))]
+pub(super) async fn get_checkpoint_at_size_handler(
     State(state): State<CoreState>,
     axum::extract::Path(tree_size): axum::extract::Path<u64>,
-) -> Result<impl IntoResponse, AppError> {
-    let sth = state
-        .storage
-        .get_sth(&state.config.id, tree_size)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    Ok(Json(sth))
+) -> Result<Json<CheckpointResponse>, AppError> {
+    Ok(Json(CheckpointResponse {
+        checkpoint: checkpoint_at(&state, tree_size).await?.note,
+    }))
 }
 
 #[derive(serde::Deserialize)]
@@ -271,9 +307,8 @@ pub(super) struct ConsistencyQuery {
     second: u64,
 }
 
-/// RFC 9162 §4.10 GetConsistency: prove that the log of size `first` is a
-/// prefix of the log of size `second`.  Both endpoints are inclusive — they
-/// must each correspond to a previously published STH.
+/// RFC 9162 consistency proof between two published checkpoints, with both
+/// checkpoint notes attached.
 #[cfg_attr(feature = "openapi", utoipa::path(
     get,
     path = "/v1/log/consistency",
@@ -282,8 +317,9 @@ pub(super) struct ConsistencyQuery {
         ("second" = u64, Query, description = "New tree size (>= first)")
     ),
     responses(
-        (status = 200, description = "Consistency proof linking the two signed tree heads", body = LogConsistencyProof),
-        (status = 404, description = "No STH at one of the requested tree sizes")
+        (status = 200, description = "Consistency proof linking the two checkpoints", body = LogConsistencyProof),
+        (status = 400, description = "Invalid tree size range"),
+        (status = 404, description = "No checkpoint at one of the requested tree sizes")
     )
 ))]
 pub(super) async fn get_consistency_handler(
@@ -291,32 +327,23 @@ pub(super) async fn get_consistency_handler(
     axum::extract::Query(q): axum::extract::Query<ConsistencyQuery>,
 ) -> Result<impl IntoResponse, AppError> {
     if q.first == 0 || q.first > q.second {
-        return Err(AppError::InvalidHash);
+        return Err(AppError::InvalidConsistencyRange);
     }
-
-    let old_sth = state
+    let old = checkpoint_at(&state, q.first).await?;
+    let new = checkpoint_at(&state, q.second).await?;
+    let leaves = state
         .storage
-        .get_sth(&state.config.id, q.first)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    let new_sth = state
-        .storage
-        .get_sth(&state.config.id, q.second)
-        .await?
-        .ok_or(AppError::NotFound)?;
-
-    let mut leaves = state.storage.get_log_leaves(&state.config.id).await?;
-    if (leaves.len() as u64) < q.second {
+        .get_log_leaves_prefix(&state.config.id, q.second)
+        .await?;
+    if leaves.len() as u64 != q.second {
         return Err(AppError::InternalError);
     }
-    leaves.truncate(q.second as usize);
-
     let hashes = consistency_path(q.first as usize, &leaves)
         .ok_or_else(|| AppError::Other(anyhow::anyhow!("invalid consistency proof bounds")))?;
 
     Ok(Json(LogConsistencyProof {
-        old_sth,
-        new_sth,
+        old_checkpoint: old.note,
+        new_checkpoint: new.note,
         hashes,
     }))
 }
@@ -331,7 +358,7 @@ pub(super) async fn get_consistency_handler(
         ("second" = u64, Query, description = "New tree size (>= first, <= closed log size)")
     ),
     responses(
-        (status = 200, description = "Consistency proof without signed tree heads; hashes is empty for equal sizes", body = ConsistencyProof),
+        (status = 200, description = "Consistency proof without checkpoints; hashes is empty for equal sizes", body = ConsistencyProof),
         (status = 400, description = "Invalid tree size range"),
         (status = 429, description = "Rate limited")
     )
@@ -375,13 +402,13 @@ pub(super) struct LogProofQuery {
 }
 
 /// RFC 9162 inclusion proof for the receipt identified by `hash`, against
-/// the signed checkpoint at `tree_size`.
+/// the checkpoint published at `tree_size`.
 #[cfg_attr(feature = "openapi", utoipa::path(
     get,
     path = "/v1/log/proof",
     params(
         ("hash" = String, Query, description = "Hex-encoded SHA-256 hash (64 lowercase hex chars)"),
-        ("tree_size" = u64, Query, description = "Tree size to prove inclusion against")
+        ("tree_size" = u64, Query, description = "Tree size of a published checkpoint")
     ),
     responses(
         (status = 200, description = "Log inclusion proof for the receipt leaf", body = LogInclusionProof),
@@ -393,13 +420,8 @@ pub(super) async fn get_log_proof_handler(
     axum::extract::Query(q): axum::extract::Query<LogProofQuery>,
 ) -> Result<impl IntoResponse, AppError> {
     let hash_array = decode_hash(&q.hash)?;
-    let sth = state
-        .storage
-        .get_sth(&state.config.id, q.tree_size)
-        .await?
-        .ok_or(AppError::NotFound)?;
-
-    let proof = build_log_inclusion(&state, &hash_array, sth)
+    let checkpoint = checkpoint_at(&state, q.tree_size).await?;
+    let proof = build_log_inclusion(&state, &hash_array, checkpoint)
         .await?
         .ok_or(AppError::NotFound)?;
     Ok(Json(proof))
@@ -408,20 +430,22 @@ pub(super) async fn get_log_proof_handler(
 async fn build_log_inclusion(
     state: &CoreState,
     hash: &[u8; 32],
-    sth: SignedTreeHead,
+    checkpoint: StoredCheckpoint,
 ) -> Result<Option<LogInclusionProof>, AppError> {
-    let tree_size = sth.tree_size();
+    let tree_size = checkpoint.tree_size;
     let Some(leaf_index) = state.storage.get_log_index(&state.config.id, hash).await? else {
         return Ok(None);
     };
     if leaf_index >= tree_size {
         return Ok(None);
     }
-    let mut leaves = state.storage.get_log_leaves(&state.config.id).await?;
-    if (leaves.len() as u64) < tree_size {
+    let leaves = state
+        .storage
+        .get_log_leaves_prefix(&state.config.id, tree_size)
+        .await?;
+    if leaves.len() as u64 != tree_size {
         return Err(AppError::InternalError);
     }
-    leaves.truncate(tree_size as usize);
 
     let audit_path = inclusion_path(leaf_index as usize, &leaves)
         .ok_or_else(|| AppError::Other(anyhow::anyhow!("inclusion path generation failed")))?;
@@ -430,7 +454,7 @@ async fn build_log_inclusion(
         leaf_index,
         tree_size,
         audit_path,
-        sth,
+        checkpoint: checkpoint.note,
     }))
 }
 

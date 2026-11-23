@@ -3,10 +3,11 @@ import { VerificationError, type VerificationFailureReason } from '../errors.js'
 import { toHex } from '../decode.js';
 import type {
   Attestation, KeyHistory, LogConsistencyProof, LogInclusionProof, NetworkVerificationConfig,
-  ProofBundle, ProofBundleVerification, ReceiptVerification, SignedAttestation, SignedTreeHead, U64,
+  ProofBundle, ProofBundleVerification, ReceiptVerification, SignedAttestation, U64,
+  WitnessPolicy, VerifiedCheckpoint,
 } from '../types.generated.js';
 import type { WitnessClient } from '../client.js';
-import { stringifyWitnessJson, toBigIntU64 } from '../json.js';
+import { stringifyWitnessJson } from '../json.js';
 import {
   getLoadedModule, loadWitnessCore, type VerifiedKeyHistory, type WasmResult,
 } from '../wasm/loader.js';
@@ -61,8 +62,10 @@ export function verifyProofBundle(
   bundle: ProofBundle,
   history: KeyHistory,
   pin: NetworkVerificationConfig,
+  now: U64,
+  policy?: WitnessPolicy,
 ): ProofBundleVerification {
-  return unwrap(core().verifyProofBundle(json(bundle), json(history), json(pin)));
+  return unwrap(core().verifyProofBundle(json(bundle), json({history, pin, now, policy})));
 }
 
 /** Local verifier using a caller-supplied pin and optionally a key history. */
@@ -103,39 +106,25 @@ export class WitnessVerifier {
     return this.verifyAttestation(signed);
   }
 
-  verifyBundle(bundle: ProofBundle, history = this.history): ProofBundleVerification {
-    return verifyProofBundle(bundle, history ?? { genesis: this.network, transitions: [] }, this.network);
+  verifyBundle(bundle: ProofBundle, now: U64, policy?: WitnessPolicy): ProofBundleVerification {
+    return verifyProofBundle(bundle, this.history ?? { genesis: this.network, transitions: [] }, this.network, now, policy);
   }
 
-  private checkpointConfig(epoch: U64, history?: VerifiedKeyHistory): NetworkVerificationConfig {
-    if (!history) return this.network;
-    const target = toBigIntU64(epoch, 'key_epoch');
-    const match = history.epochs.find(({ config }) => toBigIntU64(config.key_epoch) === target);
-    if (!match) throw new VerificationError('wrong-epoch', `unknown key epoch ${target}`);
-    if (match.retirement?.reason === 'compromise') {
-      throw new VerificationError('epoch-compromised', `checkpoint epoch ${target} was compromised`);
-    }
-    return match.config;
+  private checkpointRequest(now: U64, policy?: WitnessPolicy): string {
+    return json({history: this.history ?? {genesis: this.network, transitions: []}, pin: this.network, now, policy});
   }
 
-  verifySth(sth: SignedTreeHead): number {
-    const history = this.history && this.verifyKeyHistory(this.history);
-    const config = this.checkpointConfig(sth.tree_head.key_epoch, history);
-    return unwrap(core().verifySignedTreeHead(json(sth), json(config)));
+  verifyCheckpoint(note: string, now: U64, policy?: WitnessPolicy): VerifiedCheckpoint {
+    return unwrap(core().verifyCheckpoint(json(note), this.checkpointRequest(now, policy)));
   }
 
-  verifyConsistency(proof: LogConsistencyProof): void {
-    const history = this.history && this.verifyKeyHistory(this.history);
-    const old = this.checkpointConfig(proof.old_sth.tree_head.key_epoch, history);
-    const current = this.checkpointConfig(proof.new_sth.tree_head.key_epoch, history);
-    unwrap(core().verifyLogConsistency(json(proof), json(old), json(current)));
+  verifyConsistency(proof: LogConsistencyProof, now: U64, policy?: WitnessPolicy): void {
+    unwrap(core().verifyLogConsistency(json(proof), this.checkpointRequest(now, policy)));
   }
 
   /** Authenticate inclusion of the full receipt record; does not verify receipt signatures. */
-  verifyLogInclusion(proof: LogInclusionProof, receipt: Attestation | SignedAttestation): void {
-    const history = this.history && this.verifyKeyHistory(this.history);
-    const config = this.checkpointConfig(proof.sth.tree_head.key_epoch, history);
+  verifyLogInclusion(proof: LogInclusionProof, receipt: Attestation | SignedAttestation, now: U64, policy?: WitnessPolicy): VerifiedCheckpoint {
     const attestation = 'attestation' in receipt ? receipt.attestation : receipt;
-    unwrap(core().verifyLogInclusion(json(proof), json(attestation), json(config)));
+    return unwrap(core().verifyLogInclusion(json(proof), json(attestation), this.checkpointRequest(now, policy)));
   }
 }

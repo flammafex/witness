@@ -5,7 +5,21 @@ All notable changes to Witness should be recorded here.
 This project is pre-1.0. Minor versions may include breaking changes until a
 stable API policy is published.
 
-## Unreleased (v0.10 — protocol v2)
+## Unreleased (v0.11)
+
+- **Standard log checkpoints (security).** The gateway publishes C2SP signed
+  notes and signs them with a separate log key. Signers verify that signature
+  and check that the log still extends the last checkpoint they accepted.
+- **Independent witnesses.** The gateway can collect extra signatures from
+  C2SP witnesses. Clients can require signatures from witnesses they choose,
+  and the auditor can compare their checkpoints with the gateway's.
+- **Checkpoint freshness.** Age now comes from signer clock readings, not a
+  gateway clock reading.
+- **Breaking:** the log endpoints, proof format, key history, and configuration
+  changed. Use new databases and signer state. See
+  [Migration to v0.11](docs/migration-0.11.md).
+
+## v0.10 — protocol v2
 
 Breaking: nothing signed or stored by earlier versions verifies or loads. See
 `docs/migration-0.10.md` and `docs/architecture/protocol-v2.md`.

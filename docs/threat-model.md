@@ -129,14 +129,21 @@ only if at least `2m - N` signers sign both (dishonest or with lost state).
 **For 2 of 3 that is a single signer**: one dishonest signer plus a different
 honest signer on each side is enough, and the signers themselves cannot tell
 because they do not compare state. Each signer publishes the latest
-checkpoint it signed (`GET /v1/checkpoint`), and `witness-auditor --signer`
+checkpoint it signed (`GET /<origin hash>/checkpoint`), and `witness-auditor --signer`
 checks every signer against the gateway's history, so such a split is
 **detected after the fact** by an auditor that can reach the signers. It is not
 prevented. Higher thresholds raise the number of signers needed. Log
 leaves commit to the full receipt record (hash, timestamp, sequence, network,
 epoch), so an inclusion proof shows that exact receipt was logged.
 
-The gateway re-signs the current tree every `WITNESS_CHECKPOINT_REFRESH_SECS`
+The gateway's separate log key authenticates checkpoint requests to signers.
+Possession of that key does not meet the signer threshold. Clients can also
+require signatures from external witnesses they choose. An honest witness
+that receives both histories will refuse the one that conflicts with its
+saved checkpoint. This protection depends on the witnesses required by the
+client policy, not on the gateway's list.
+
+The gateway asks signers to sign the current tree again every `WITNESS_CHECKPOINT_REFRESH_SECS`
 (default 600) even without new entries, and the auditor reports a stale
 checkpoint after `--max-checkpoint-age` (default 3600). A gateway that stops
 publishing is therefore noticed.

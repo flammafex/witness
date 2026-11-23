@@ -13,6 +13,9 @@ use super::{
 
 #[derive(Args)]
 pub struct InclusionPolicy {
+    /// Require independent C2SP witness cosignatures
+    #[arg(long)]
+    witness_policy: Option<String>,
     /// Require authenticated inclusion (fetch a proof if missing)
     #[arg(long)]
     require_log_inclusion: bool,
@@ -40,6 +43,8 @@ pub async fn run(
     let mut identity = None;
     let mut history_status = None;
     let verdict = async {
+        let policy = super::log::load_policy(inclusion.witness_policy.as_deref())?;
+        let now = super::log::now()?;
         let mut bundle: ProofBundle = if let Some(path) = bundle_path {
             let content = fs::read_to_string(&path)
                 .with_context(|| format!("Failed to read bundle file: {path}"))?;
@@ -55,13 +60,9 @@ pub async fn run(
         identity = Some((hex::encode(hash), receipt.network_id.clone(), epoch));
 
         let pin = trust.load(gateway, output).await?;
-        let resolved = if let Some(proof) = &bundle.log_inclusion {
-            history_source.resolve(gateway, &pin, &[epoch, proof.sth.tree_head.key_epoch], output).await?
-        } else {
-            history_source.resolve(gateway, &pin, &[epoch], output).await?
-        };
+        let resolved = history_source.resolve(gateway, &pin, &[epoch], output).await?;
         history_status = Some(resolved.status());
-        let mut history = resolved.history;
+        let history = resolved.history;
 
         if let Some(size) = final_checkpoint_size(&history, epoch) {
             let hint = || format!(
@@ -79,59 +80,41 @@ pub async fn run(
                         .with_context(hint)?,
                 );
             }
-            let verified = verify_proof_bundle(&bundle, &history).with_context(hint)?;
+            let verified = verify_proof_bundle(&bundle, &history, now, policy.as_ref()).with_context(hint)?;
             return Ok((bundle, verified));
         }
 
         // Verify any evidence already present. Never silently replace a bad proof.
-        let verified = verify_proof_bundle(&bundle, &history)?;
-        let require_inclusion = inclusion.require_log_inclusion || inclusion.max_checkpoint_age.is_some();
+        let require_inclusion = inclusion.require_log_inclusion || inclusion.max_checkpoint_age.is_some() || policy.is_some();
         if !require_inclusion || bundle.log_inclusion.is_some() {
+            let verified = verify_proof_bundle(&bundle, &history, now, policy.as_ref())?;
             return Ok((bundle, verified));
         }
 
         let client = WitnessClient::new(gateway)?;
-        let sth = client.sth().await.context(
-            "Required log inclusion unavailable: could not fetch latest signed tree head",
+        let note = client.checkpoint().await.context(
+            "Required log inclusion unavailable: could not fetch latest checkpoint",
         )?;
-        if history.config_for_epoch(sth.tree_head.key_epoch).is_none() {
-            history_status = None;
-            let resolved = history_source.resolve(gateway, &pin, &[epoch, sth.tree_head.key_epoch], output).await?;
-            history_status = Some(resolved.status());
-            history = resolved.history;
-        }
-        // Fetching the history for the STH may also reveal a retirement for the
-        // receipt epoch. In this case use only the transition's final checkpoint.
-        if let Some(size) = final_checkpoint_size(&history, epoch) {
-            let hint = || format!(
-                "Key epoch {epoch} is compromised: log anchoring at final checkpoint tree size {size} is required; use an independently re-pinned config"
-            );
-            bundle.log_inclusion = Some(client.log_proof(hash, size).await.with_context(hint)?);
-            let verified = verify_proof_bundle(&bundle, &history).with_context(hint)?;
-            return Ok((bundle, verified));
-        }
-        let size = sth.tree_size();
+        let observed = witness_client::verify_checkpoint(&note, &history, now, policy.as_ref())?;
+        let size = observed.checkpoint.tree_size;
         let proof = client.log_proof(hash, size).await.with_context(|| {
             format!("Required log inclusion proof unavailable at tree size {size} (attestation may not yet be logged)")
         })?;
         // The same log position may be re-signed between these requests.
         // Verify the embedded proof head below; it supplies the age we report.
-        let (proof_head, observed) = (&proof.sth.tree_head, &sth.tree_head);
+        let proof_head = witness_client::verify_checkpoint(&proof.checkpoint, &history, now, policy.as_ref())?;
         anyhow::ensure!(
-            proof_head.tree_size == observed.tree_size
-                && proof_head.root_hash == observed.root_hash
-                && proof_head.network_id == observed.network_id
-                && proof_head.key_epoch == observed.key_epoch,
+            proof_head.checkpoint == observed.checkpoint,
             "Log inclusion proof tree head does not match the latest tree head at size {size}"
         );
         bundle.log_inclusion = Some(proof);
-        let verified = verify_proof_bundle(&bundle, &history)
+        let verified = verify_proof_bundle(&bundle, &history, now, policy.as_ref())
             .with_context(|| format!("Required log inclusion verification failed at tree size {size}"))?;
         Ok((bundle, verified))
     }
     .await;
     let mut age = None;
-    let verdict = verdict.and_then(|(bundle, verified)| {
+    let verdict = verdict.and_then(|(_bundle, verified)| {
         if verified.anchored_by_key_transition {
             // This verifies the transition's root, not the embedded STH or its
             // timestamp. The transition date cannot establish the STH age.
@@ -139,8 +122,8 @@ pub async fn run(
                 inclusion.max_checkpoint_age.is_none(),
                 "Checkpoint freshness cannot be verified: inclusion is anchored by a key transition, not by a verified signed tree head"
             );
-        } else if let Some(proof) = bundle.log_inclusion {
-            let seconds = checkpoint_age_secs(proof.sth.tree_head.timestamp)?;
+        } else if let Some(fresh_as_of) = verified.checkpoint_fresh_as_of {
+            let seconds = checkpoint_age_secs(fresh_as_of)?;
             age = Some(seconds);
             check_checkpoint_age(seconds, inclusion.max_checkpoint_age)?;
         }

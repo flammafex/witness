@@ -4,6 +4,10 @@ use witness_core::*;
 
 const TIMESTAMP: u64 = 1_700_000_000;
 
+fn log_key(epoch: u64) -> SigningKey {
+    SigningKey::from_bytes(&[0x80 ^ epoch as u8; 32])
+}
+
 fn config(
     epoch: u64,
     first_seed: u8,
@@ -25,6 +29,10 @@ fn config(
         NetworkVerificationConfig {
             id: "test-network".into(),
             key_epoch: epoch,
+            log: LogInfo {
+                origin: "example.org/witness/test-network".into(),
+                public_key: encode_public_key(&log_key(epoch).verifying_key()),
+            },
             witnesses,
             threshold,
             signature_scheme: SignatureScheme::Ed25519,
@@ -67,41 +75,32 @@ fn signed_receipt(
     }
 }
 
-fn sth(
+fn checkpoint_note(
     cfg: &NetworkVerificationConfig,
     keys: &[SigningKey],
     leaves: &[[u8; 32]],
-) -> SignedTreeHead {
-    let tree_head = TreeHead {
-        network_id: cfg.id.clone(),
-        key_epoch: cfg.key_epoch,
-        tree_size: leaves.len() as u64,
-        timestamp: TIMESTAMP,
-        root_hash: merkle_tree_hash(leaves),
-    };
-    let signatures = cfg
+) -> String {
+    let checkpoint = head(cfg, leaves);
+    let cosigs = cfg
         .witnesses
         .iter()
         .zip(keys)
         .take(cfg.threshold)
-        .map(|(witness, key)| WitnessSignature {
-            witness_id: witness.id.clone(),
-            signed_at: TIMESTAMP + 3,
-            signature: sign_checkpoint(&tree_head, TIMESTAMP + 3, key),
-        })
+        .map(|(witness, key)| cosign(&checkpoint, &witness.id, TIMESTAMP + 3, key))
         .collect();
-    SignedTreeHead {
-        tree_head,
-        signatures,
-    }
+    signed_checkpoint_note(
+        &checkpoint,
+        log_signature(&checkpoint, &log_key(cfg.key_epoch)),
+        cosigs,
+    )
 }
 
-fn inclusion(index: usize, leaves: &[[u8; 32]], sth: SignedTreeHead) -> LogInclusionProof {
+fn inclusion(index: usize, leaves: &[[u8; 32]], checkpoint: String) -> LogInclusionProof {
     LogInclusionProof {
         leaf_index: index as u64,
         tree_size: leaves.len() as u64,
         audit_path: inclusion_path(index, leaves).unwrap(),
-        sth,
+        checkpoint,
     }
 }
 
@@ -118,6 +117,7 @@ fn transition(
         from_key_set_digest: key_set_digest(old.0).unwrap(),
         to: KeySet {
             key_epoch: new.0.key_epoch,
+            log_public_key: new.0.log.public_key.clone(),
             witnesses: new.0.witnesses.clone(),
             threshold: new.0.threshold,
         },
@@ -249,13 +249,18 @@ fn receipt_rejects_wrong_epoch_network_time_and_signer_ids() {
 fn checkpoint_and_receipt_signatures_are_not_interchangeable() {
     let (cfg, keys) = config(1, 1, 1, 1);
     let receipt = signed_receipt(&cfg, &keys, &[TIMESTAMP]);
-    let sth = sth(&cfg, &keys, &[receipt_leaf(&receipt.attestation)]);
+    let checkpoint = head(&cfg, &[receipt_leaf(&receipt.attestation)]);
     let key = keys[0].verifying_key();
+    let cosig = cosign(&checkpoint, &cfg.witnesses[0].id, TIMESTAMP, &keys[0]);
 
     verify_receipt_signature(&receipt.attestation, &receipt.signatures[0], &key).unwrap();
-    verify_checkpoint_signature(&sth.tree_head, &sth.signatures[0], &key).unwrap();
-    assert!(verify_checkpoint_signature(&sth.tree_head, &receipt.signatures[0], &key).is_err());
-    assert!(verify_receipt_signature(&receipt.attestation, &sth.signatures[0], &key).is_err());
+    verify_cosignature(&checkpoint, &cosig, &key).unwrap();
+    let mut adapted_cosig = cosig.clone();
+    adapted_cosig.signature[8..].copy_from_slice(&receipt.signatures[0].signature);
+    assert!(verify_cosignature(&checkpoint, &adapted_cosig, &key).is_err());
+    let mut adapted_receipt = receipt.signatures[0].clone();
+    adapted_receipt.signature = cosig.signature[8..].to_vec();
+    assert!(verify_receipt_signature(&receipt.attestation, &adapted_receipt, &key).is_err());
 }
 
 #[test]
@@ -278,6 +283,19 @@ fn config_validates_majority_skew_ids_and_keys() {
     cfg = original;
     cfg.witnesses[1].pubkey = cfg.witnesses[0].pubkey.to_uppercase();
     assert!(cfg.validate().is_err());
+    let mut cfg = single.clone();
+    for bad_name in ["", "w +", "w\u{2000}1", "w\u{7f}1", &"é".repeat(128)] {
+        cfg.log.origin = bad_name.into();
+        assert!(cfg.validate().is_err());
+        cfg.log.origin = single.log.origin.clone();
+        cfg.witnesses[0].id = bad_name.into();
+        assert!(cfg.validate().is_err());
+        cfg.witnesses[0].id = single.witnesses[0].id.clone();
+    }
+    cfg.log.public_key = cfg.witnesses[0].pubkey.to_uppercase();
+    assert!(cfg.validate().is_err());
+    cfg.log.public_key = "not-a-key".into();
+    assert!(cfg.validate().is_err());
 
     let mut identity = [0; 32];
     identity[0] = 1;
@@ -292,11 +310,25 @@ fn config_validates_majority_skew_ids_and_keys() {
 }
 
 #[test]
+fn config_reserves_a_checkpoint_signature_line_for_the_log() {
+    let limit = note::MAX_SIGNATURES as u8;
+    let (fits, _) = config(1, 1, limit - 1, usize::from(limit / 2));
+    fits.validate().unwrap();
+    let (oversized, _) = config(1, 1, limit, usize::from(limit / 2 + 1));
+    assert!(matches!(
+        oversized.validate(),
+        Err(WitnessError::InvalidVerificationConfig(reason))
+            if reason.contains("too many signers")
+    ));
+}
+
+#[test]
 fn operator_config_projects_only_public_fields_and_defaults_skew() {
     let (cfg, _) = config(1, 1, 1, 1);
     let input = serde_json::json!({
         "id": cfg.id,
         "key_epoch": cfg.key_epoch,
+        "log": cfg.log,
         "threshold": cfg.threshold,
         "witnesses": [{
             "id": cfg.witnesses[0].id,
@@ -358,38 +390,47 @@ fn receipt_leaf_commits_to_every_field() {
 #[test]
 fn signed_checkpoint_and_inclusion_require_authentic_head_and_path() {
     let (cfg, keys) = config(1, 1, 1, 1);
+    let history = KeyHistory::single(cfg.clone()).verify(&cfg).unwrap();
     let leaves = [[0; 32], receipt_leaf(&receipt(&cfg)), [2; 32]];
-    let head = sth(&cfg, &keys, &leaves);
-    assert_eq!(verify_signed_tree_head(&head, &cfg).unwrap(), 1);
-    let proof = inclusion(1, &leaves, head.clone());
-    assert_eq!(verify_log_inclusion(&proof, leaves[1], &cfg).unwrap(), 1);
+    let text = checkpoint_note(&cfg, &keys, &leaves);
+    let proof = inclusion(1, &leaves, text.clone());
+    let verify = |proof: &LogInclusionProof, leaf| {
+        verify_log_inclusion(proof, leaf, &history, TIMESTAMP, None)
+    };
+    assert_eq!(
+        verify(&proof, leaves[1]).unwrap().checkpoint,
+        head(&cfg, &leaves)
+    );
     let decoded: LogInclusionProof =
         serde_json::from_value(serde_json::to_value(&proof).unwrap()).unwrap();
-    assert_eq!(verify_log_inclusion(&decoded, leaves[1], &cfg).unwrap(), 1);
-    assert!(verify_log_inclusion(&proof, leaves[0], &cfg).is_err());
+    assert_eq!(
+        verify(&decoded, leaves[1]).unwrap().fresh_as_of,
+        TIMESTAMP + 3
+    );
+    assert!(verify(&proof, leaves[0]).is_err());
     let mut altered = proof.clone();
     altered.tree_size += 1;
     assert!(matches!(
-        verify_log_inclusion(&altered, leaves[1], &cfg),
+        verify(&altered, leaves[1]),
         Err(WitnessError::InvalidProof(_))
     ));
     altered = proof.clone();
-    altered.sth.tree_head.root_hash[0] ^= 1;
-    assert!(verify_signed_tree_head(&altered.sth, &cfg).is_err());
-    altered = proof.clone();
-    altered.sth.signatures[0].signature[0] ^= 1;
-    assert!(verify_log_inclusion(&altered, leaves[1], &cfg).is_err());
-
-    let mut too_late = head;
-    let signed_at = TIMESTAMP + 11;
-    too_late.signatures[0].signed_at = signed_at;
-    too_late.signatures[0].signature = sign_checkpoint(&too_late.tree_head, signed_at, &keys[0]);
+    let mut note = Note::parse(&text).unwrap();
+    let mut altered_head = Checkpoint::from_note_text(&note.text).unwrap();
+    altered_head.root_hash[0] ^= 1;
+    note.text = altered_head.to_note_text();
+    altered.checkpoint = note.format();
     assert!(matches!(
-        verify_signed_tree_head(&too_late, &cfg),
-        Err(WitnessError::InsufficientSignatures {
-            got: 0,
-            required: 1
-        })
+        verify(&altered, leaves[1]),
+        Err(WitnessError::InvalidSignature)
+    ));
+    altered = proof.clone();
+    let mut note = Note::parse(&text).unwrap();
+    note.signatures[0].signature[0] ^= 1;
+    altered.checkpoint = note.format();
+    assert!(matches!(
+        verify(&altered, leaves[1]),
+        Err(WitnessError::InvalidSignature)
     ));
 }
 
@@ -397,35 +438,101 @@ fn signed_checkpoint_and_inclusion_require_authentic_head_and_path() {
 fn consistency_verifies_both_checkpoints_and_supports_rotation() {
     let (cfg, keys) = config(1, 1, 1, 1);
     let (next, next_keys) = config(2, 2, 1, 1);
+    let single = KeyHistory::single(cfg.clone()).verify(&cfg).unwrap();
+    let history = KeyHistory {
+        genesis: cfg.clone(),
+        transitions: vec![transition(
+            (&cfg, &keys),
+            (&next, &next_keys),
+            TIMESTAMP,
+            TransitionReason::Routine,
+            None,
+        )],
+    }
+    .verify(&next)
+    .unwrap();
     let leaves: Vec<_> = (0..7).map(|i| [i; 32]).collect();
     let proof = LogConsistencyProof {
-        old_sth: sth(&cfg, &keys, &leaves[..3]),
-        new_sth: sth(&cfg, &keys, &leaves),
+        old_checkpoint: checkpoint_note(&cfg, &keys, &leaves[..3]),
+        new_checkpoint: checkpoint_note(&cfg, &keys, &leaves),
         hashes: consistency_path(3, &leaves).unwrap(),
     };
     let mut decoded: LogConsistencyProof =
         serde_json::from_value(serde_json::to_value(&proof).unwrap()).unwrap();
-    verify_log_consistency(&decoded, &cfg).unwrap();
+    verify_log_consistency(&decoded, &history, TIMESTAMP, None).unwrap();
     decoded.hashes[0][0] ^= 1;
     assert!(matches!(
-        verify_log_consistency(&decoded, &cfg),
+        verify_log_consistency(&decoded, &history, TIMESTAMP, None),
         Err(WitnessError::InvalidProof(_))
     ));
     let rotated = LogConsistencyProof {
-        new_sth: sth(&next, &next_keys, &leaves),
+        new_checkpoint: checkpoint_note(&next, &next_keys, &leaves),
         ..proof
     };
-    verify_log_consistency_with(&rotated, &cfg, &next).unwrap();
-    assert!(verify_log_consistency(&rotated, &cfg).is_err());
+    let (a, b) = verify_log_consistency(&rotated, &history, TIMESTAMP, None).unwrap();
+    assert_eq!((a.key_epoch, b.key_epoch), (1, 2));
+    assert!(verify_log_consistency(&rotated, &single, TIMESTAMP, None).is_err());
     let mut other = next;
-    other.id = "other-network".into();
+    other.log.origin = "other.example/network".into();
     let unrelated = LogConsistencyProof {
-        new_sth: sth(&other, &next_keys, &leaves),
+        new_checkpoint: checkpoint_note(&other, &next_keys, &leaves),
         ..rotated
     };
     assert!(matches!(
-        verify_log_consistency_with(&unrelated, &cfg, &other),
-        Err(WitnessError::NetworkIdMismatch { .. })
+        verify_log_consistency(&unrelated, &history, TIMESTAMP, None),
+        Err(WitnessError::InvalidCheckpoint(_))
+    ));
+}
+
+#[test]
+fn checkpoint_chooses_newest_complete_epoch_without_mixing_keys() {
+    let (old, old_keys) = config(1, 1, 3, 2);
+    let (new, new_keys) = config(2, 4, 3, 2);
+    let history = KeyHistory {
+        genesis: old.clone(),
+        transitions: vec![transition(
+            (&old, &old_keys),
+            (&new, &new_keys),
+            TIMESTAMP,
+            TransitionReason::Routine,
+            None,
+        )],
+    }
+    .verify(&new)
+    .unwrap();
+    let leaves = [[1; 32]];
+    let first = Note::parse(&checkpoint_note(&old, &old_keys, &leaves)).unwrap();
+    let second = Note::parse(&checkpoint_note(&new, &new_keys, &leaves)).unwrap();
+    assert_eq!(first.text, second.text);
+    let verify = |note: &Note| verify_checkpoint(&note.format(), &history, TIMESTAMP, None);
+
+    let mut combined = first.clone();
+    combined
+        .signatures
+        .extend_from_slice(&second.signatures[..2]);
+    assert_eq!(verify(&combined).unwrap().key_epoch, 1);
+    combined.signatures.push(second.signatures[2].clone());
+    assert_eq!(verify(&combined).unwrap().key_epoch, 2);
+
+    combined.signatures[0].signature[0] ^= 1;
+    assert!(matches!(
+        verify(&combined),
+        Err(WitnessError::InvalidSignature)
+    ));
+    let mixed = Note {
+        text: first.text,
+        signatures: vec![
+            second.signatures[0].clone(), // new log key
+            first.signatures[1].clone(),  // old signer key
+            second.signatures[2].clone(), // new signer key
+        ],
+    };
+    assert!(matches!(
+        verify(&mixed),
+        Err(WitnessError::InsufficientSignatures {
+            got: 1,
+            required: 2
+        })
     ));
 }
 
@@ -486,6 +593,19 @@ fn routine_chain_accepts_an_exact_pin_and_rejects_missing_or_broken_transitions(
         chain.verify(&bad_pin),
         Err(WitnessError::InvalidKeyHistory(_))
     ));
+    let mut bad_pin = next.clone();
+    bad_pin.log.origin = "wrong.example/log".into();
+    assert!(matches!(
+        chain.verify(&bad_pin),
+        Err(WitnessError::InvalidKeyHistory(_))
+    ));
+    let mut changed_log_key = chain.clone();
+    changed_log_key.transitions[0].body.to.log_public_key =
+        encode_public_key(&log_key(200).verifying_key());
+    assert!(matches!(
+        changed_log_key.verify(&initial),
+        Err(WitnessError::InsufficientSignatures { .. })
+    ));
     let mut modified = chain.clone();
     modified.transitions[0].old_signatures.pop();
     assert!(matches!(
@@ -543,6 +663,13 @@ fn later_pin_authenticates_departing_keys_through_the_signed_digest() {
         history.verify(&next).unwrap().config_for_epoch(1),
         Some(&initial)
     );
+
+    let mut changed_log_key = history.clone();
+    changed_log_key.genesis.log.public_key = encode_public_key(&log_key(200).verifying_key());
+    assert!(matches!(
+        changed_log_key.verify(&next),
+        Err(WitnessError::InvalidKeyHistory(_))
+    ));
 
     let mut bad = history.clone();
     let transition = &mut bad.transitions[0];
@@ -603,37 +730,51 @@ fn compromised_receipt_requires_inclusion_at_authenticated_final_checkpoint() {
         log_inclusion: None,
     };
     assert!(matches!(
-        verify_proof_bundle(&bundle, &history),
+        verify_proof_bundle(&bundle, &history, TIMESTAMP, None),
         Err(WitnessError::EpochCompromised { epoch: 1 })
     ));
-    let mut proof = inclusion(0, &leaves, sth(&old, &old_keys, &leaves));
-    proof.sth.signatures.clear(); // irrelevant to the transition-authenticated proof
+    // The note is irrelevant to the transition-authenticated proof.
+    let proof = inclusion(0, &leaves, "not a signed note".into());
     bundle.log_inclusion = Some(proof.clone());
-    let verified = verify_proof_bundle(&bundle, &history).unwrap();
+    let verified = verify_proof_bundle(&bundle, &history, TIMESTAMP, None).unwrap();
     assert!(verified.anchored_by_key_transition);
     assert_eq!(verified.existed_no_later_than, effective_at);
     assert_eq!(verified.receipt.signed_at_latest, TIMESTAMP + 1);
     assert_eq!(verified.log_tree_size, Some(2));
     assert_eq!(verified.log_leaf_index, Some(0));
+    assert_eq!(verified.checkpoint_fresh_as_of, None);
+
+    // An explicit witness policy cannot be satisfied by a transition anchor.
+    let witness_key = SigningKey::from_bytes(&[0x77; 32]);
+    let policy = WitnessPolicy {
+        witnesses: vec![
+            cosigner_vkey("witness.example/w1", &witness_key.verifying_key()).to_string(),
+        ],
+        threshold: 1,
+    };
+    assert!(matches!(
+        verify_proof_bundle(&bundle, &history, TIMESTAMP, Some(&policy)),
+        Err(WitnessError::InvalidWitnessPolicy(_))
+    ));
 
     let mut wrong_size = proof.clone();
     wrong_size.tree_size += 1;
     bundle.log_inclusion = Some(wrong_size);
     assert!(matches!(
-        verify_proof_bundle(&bundle, &history),
+        verify_proof_bundle(&bundle, &history, TIMESTAMP, None),
         Err(WitnessError::EpochCompromised { epoch: 1 })
     ));
     let mut wrong_root = proof.clone();
     wrong_root.audit_path[0][0] ^= 1;
     bundle.log_inclusion = Some(wrong_root);
     assert!(matches!(
-        verify_proof_bundle(&bundle, &history),
+        verify_proof_bundle(&bundle, &history, TIMESTAMP, None),
         Err(WitnessError::EpochCompromised { epoch: 1 })
     ));
     bundle.log_inclusion = Some(proof);
     bundle.signed_attestation.signatures.clear();
     assert!(matches!(
-        verify_proof_bundle(&bundle, &history),
+        verify_proof_bundle(&bundle, &history, TIMESTAMP, None),
         Err(WitnessError::InsufficientSignatures { .. })
     ));
 }
@@ -659,35 +800,43 @@ fn bundle_verifies_every_present_proof_against_trusted_checkpoint_epoch() {
         signed_attestation: signed,
         log_inclusion: None,
     };
-    let bare = verify_proof_bundle_with_config(&bundle, &old).unwrap();
+    let bare = verify_proof_bundle_with_config(&bundle, &old, TIMESTAMP, None).unwrap();
     assert!(!bare.anchored_by_key_transition);
     assert_eq!(bare.existed_no_later_than, TIMESTAMP + 3);
     assert_eq!(bare.log_tree_size, None);
-
-    let valid = inclusion(1, &leaves, sth(&new, &new_keys, &leaves));
-    bundle.log_inclusion = Some(valid.clone());
-    assert_eq!(
-        verify_proof_bundle(&bundle, &history)
-            .unwrap()
-            .log_leaf_index,
-        Some(1)
-    );
+    assert_eq!(bare.checkpoint_fresh_as_of, None);
+    let policy = WitnessPolicy {
+        witnesses: vec![
+            cosigner_vkey(&new.witnesses[0].id, &new_keys[0].verifying_key()).to_string(),
+        ],
+        threshold: 1,
+    };
     assert!(matches!(
-        verify_proof_bundle_with_config(&bundle, &old),
-        Err(WitnessError::UnknownKeyEpoch(2))
+        verify_proof_bundle(&bundle, &history, TIMESTAMP, Some(&policy)),
+        Err(WitnessError::InvalidWitnessPolicy(_))
+    ));
+
+    let valid = inclusion(1, &leaves, checkpoint_note(&new, &new_keys, &leaves));
+    bundle.log_inclusion = Some(valid.clone());
+    let verified = verify_proof_bundle(&bundle, &history, TIMESTAMP, Some(&policy)).unwrap();
+    assert_eq!(verified.log_leaf_index, Some(1));
+    assert_eq!(verified.checkpoint_fresh_as_of, Some(TIMESTAMP + 3));
+    assert!(matches!(
+        verify_proof_bundle_with_config(&bundle, &old, TIMESTAMP, None),
+        Err(WitnessError::InvalidCheckpoint(_))
     ));
 
     bundle.log_inclusion.as_mut().unwrap().audit_path[0][0] ^= 1;
     assert!(matches!(
-        verify_proof_bundle(&bundle, &history),
+        verify_proof_bundle(&bundle, &history, TIMESTAMP, None),
         Err(WitnessError::InvalidProof(_))
     ));
     bundle.log_inclusion = Some(valid);
     bundle.signed_attestation = signed_receipt(&new, &new_keys, &[TIMESTAMP]);
-    assert!(verify_proof_bundle(&bundle, &history).is_err()); // leaf commits to epoch
+    assert!(verify_proof_bundle(&bundle, &history, TIMESTAMP, None).is_err()); // leaf commits to epoch
 
     let leaves = [receipt_leaf(&bundle.signed_attestation.attestation)];
-    let head = sth(&old, &old_keys, &leaves);
+    let note = checkpoint_note(&old, &old_keys, &leaves);
     chain.transitions[0] = transition(
         (&old, &old_keys),
         (&new, &new_keys),
@@ -695,41 +844,26 @@ fn bundle_verifies_every_present_proof_against_trusted_checkpoint_epoch() {
         TransitionReason::Compromise,
         Some(LogCheckpointRef {
             tree_size: 1,
-            root_hash: *head.root_hash(),
+            root_hash: merkle_tree_hash(&leaves),
         }),
     );
-    bundle.log_inclusion = Some(inclusion(0, &leaves, head));
+    bundle.log_inclusion = Some(inclusion(0, &leaves, note.clone()));
     let compromised = chain.verify(&new).unwrap();
     assert!(matches!(
-        verify_proof_bundle(&bundle, &compromised),
+        verify_checkpoint(&note, &compromised, TIMESTAMP, None),
+        Err(WitnessError::EpochCompromised { epoch: 1 })
+    ));
+    assert!(matches!(
+        verify_proof_bundle(&bundle, &compromised, TIMESTAMP, None),
         Err(WitnessError::EpochCompromised { epoch: 1 })
     ));
 }
 
-fn head(cfg: &NetworkVerificationConfig, leaves: &[[u8; 32]]) -> TreeHead {
-    TreeHead {
-        network_id: cfg.id.clone(),
-        key_epoch: cfg.key_epoch,
+fn head(cfg: &NetworkVerificationConfig, leaves: &[[u8; 32]]) -> Checkpoint {
+    Checkpoint {
+        origin: cfg.log.origin.clone(),
         tree_size: leaves.len() as u64,
-        timestamp: TIMESTAMP,
         root_hash: merkle_tree_hash(leaves),
-    }
-}
-
-fn signer_checkpoint(
-    cfg: &NetworkVerificationConfig,
-    key: &SigningKey,
-    index: usize,
-    tree_head: TreeHead,
-) -> SignerCheckpoint {
-    let signed_at = TIMESTAMP + 5_000; // old or late checkpoints still verify
-    SignerCheckpoint {
-        signature: WitnessSignature {
-            witness_id: cfg.witnesses[index].id.clone(),
-            signed_at,
-            signature: sign_checkpoint(&tree_head, signed_at, key),
-        },
-        tree_head,
     }
 }
 
@@ -737,35 +871,35 @@ fn signer_checkpoint(
 fn signer_checkpoint_verifies_and_rejects_tampering() {
     let (cfg, keys) = config(1, 50, 3, 2);
     let leaves: Vec<[u8; 32]> = (0u8..4).map(|i| [i; 32]).collect();
-    let checkpoint = signer_checkpoint(&cfg, &keys[1], 1, head(&cfg, &leaves));
-    verify_signer_checkpoint(&checkpoint, &cfg).unwrap();
-
-    let mut wrong_root = checkpoint.clone();
-    wrong_root.tree_head.root_hash = [9; 32];
-    assert!(verify_signer_checkpoint(&wrong_root, &cfg).is_err());
-
-    let mut wrong_signer = checkpoint.clone();
-    wrong_signer.signature.witness_id = cfg.witnesses[0].id.clone();
-    assert!(verify_signer_checkpoint(&wrong_signer, &cfg).is_err());
-
-    let mut unknown = checkpoint.clone();
-    unknown.signature.witness_id = "nobody".into();
+    let checkpoint = head(&cfg, &leaves);
+    let timestamp = TIMESTAMP + 5_000; // monitor helper has no freshness rule
+    let name = &cfg.witnesses[1].id;
+    let witness = cosigner_vkey(name, &keys[1].verifying_key());
+    let wrong_witness = cosigner_vkey(name, &keys[0].verifying_key());
+    let log = log_signature(&checkpoint, &log_key(cfg.key_epoch));
+    let sig = cosign(&checkpoint, name, timestamp, &keys[1]);
+    let text = signed_checkpoint_note(&checkpoint, log.clone(), vec![sig.clone()]);
+    let verify = |text: &str, witness: &Vkey| verify_witness_checkpoint(text, &cfg, witness);
+    assert_eq!(
+        verify(&text, &witness).unwrap(),
+        (checkpoint.clone(), timestamp)
+    );
+    assert!(verify(&text, &wrong_witness).is_err());
+    assert!(verify(&text, &log_vkey(name, &keys[1].verifying_key())).is_err());
+    let mut note = Note::parse(&text).unwrap();
+    note.signatures.remove(0);
+    assert!(verify(&note.format(), &witness).is_err());
+    let mut bad_time = sig;
+    bad_time.signature[7] ^= 1;
     assert!(matches!(
-        verify_signer_checkpoint(&unknown, &cfg),
-        Err(WitnessError::WitnessNotFound(_))
+        verify(
+            &signed_checkpoint_note(&checkpoint, log, vec![bad_time]),
+            &witness
+        ),
+        Err(WitnessError::InvalidSignature)
     ));
-
     let (other_epoch, _) = config(2, 50, 3, 2);
-    assert!(matches!(
-        verify_signer_checkpoint(&checkpoint, &other_epoch),
-        Err(WitnessError::KeyEpochMismatch { .. })
-    ));
-
-    // A receipt signature over the same bytes is not a checkpoint signature.
-    let mut receipt_sig = checkpoint.clone();
-    let att = receipt(&cfg);
-    receipt_sig.signature.signature = sign_receipt(&att, receipt_sig.signature.signed_at, &keys[1]);
-    assert!(verify_signer_checkpoint(&receipt_sig, &cfg).is_err());
+    assert!(verify_witness_checkpoint(&text, &other_epoch, &witness).is_err());
 }
 
 #[test]

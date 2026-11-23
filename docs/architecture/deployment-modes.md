@@ -19,8 +19,9 @@ Internet -- TLS --> nginx / load balancer -- HTTP --> 127.0.0.1:8080 gateway
 
 The gateway speaks plain HTTP and does not terminate TLS. The repository's
 nginx template terminates TLS and applies per-route IP allowlists. In
-particular, signer `/v1/sign`, `/v1/checkpoint`, and `/v1/checkpoint/state`
-should be restricted to trusted gateways, in addition to bearer authentication.
+particular, signer `/v1/sign` and `/add-checkpoint` should be restricted to
+trusted gateways. The first uses bearer authentication; the second checks
+the log signature.
 When a proxy is trusted, pass its CIDR with `--trusted-proxy` or
 `WITNESS_TRUSTED_PROXIES`. Forwarded addresses are used only when the immediate
 peer matches one of those CIDRs; otherwise the gateway uses the socket peer.

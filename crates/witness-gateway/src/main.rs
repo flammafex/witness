@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 use witness_core::{KeyHistory, NetworkConfig};
 use witness_gateway::{
     admin::AdminState,
-    batch_manager::{BatchManager, DEFAULT_CHECKPOINT_REFRESH_SECS},
+    batch_manager::{load_external_witnesses, BatchManager, DEFAULT_CHECKPOINT_REFRESH_SECS},
     job_policy::AttestationJobPolicy,
+    log_key::load_log_key,
     metrics,
     node_client::NodeClient,
     reconciler::{AttestationWorker, Reconciler},
@@ -58,6 +59,14 @@ struct Args {
     /// Path to SQLite database
     #[arg(short, long, default_value = "gateway.db")]
     database: PathBuf,
+
+    /// File holding the log's hex-encoded Ed25519 seed; required unless batching is disabled.
+    #[arg(long, env = "WITNESS_LOG_KEY_FILE")]
+    log_key: Option<PathBuf>,
+
+    /// JSON list of external C2SP witnesses to submit checkpoints to (best effort).
+    #[arg(long, env = "WITNESS_EXTERNAL_WITNESSES")]
+    external_witnesses: Option<PathBuf>,
 
     /// Batch closure and log checkpoint interval in seconds; 0 disables both.
     #[arg(long, env = "WITNESS_BATCH_PERIOD_SECS", default_value_t = 60)]
@@ -232,25 +241,47 @@ async fn main() -> Result<()> {
     }
 
     // Witness HTTP client shared between the leased attestation worker and
-    // batch-manager STH signing.
+    // batch-manager checkpoint signing.
     let witness_client = Arc::new(NodeClient::new());
 
     // Start periodic batch closure and log checkpointing.
-    tracing::info!(
-        checkpoint_refresh_secs = args.checkpoint_refresh_secs,
-        "Configured checkpoint refresh interval (0 = disabled)"
-    );
-    let mut batch_manager = BatchManager::new(
-        network_config.clone(),
-        storage.clone(),
-        witness_client.clone(),
-        Duration::from_secs(args.batch_period_secs),
-    )
-    .with_checkpoint_refresh(Duration::from_secs(args.checkpoint_refresh_secs));
-    if let Some(history) = server.verified_key_history() {
-        batch_manager = batch_manager.with_key_history(history);
+    if args.batch_period_secs == 0 {
+        tracing::warn!("Batch closure and log checkpointing disabled (batch period is zero)");
+    } else {
+        let log_key_path = args
+            .log_key
+            .as_deref()
+            .context("--log-key (or WITNESS_LOG_KEY_FILE) is required to sign log checkpoints")?;
+        let log_key = load_log_key(log_key_path, &network_config.log.public_key)?;
+        let external_witnesses = match &args.external_witnesses {
+            Some(path) => load_external_witnesses(
+                &std::fs::read_to_string(path).with_context(|| {
+                    format!("Failed to read external witnesses {}", path.display())
+                })?,
+                &network_config,
+            )?,
+            None => Vec::new(),
+        };
+        tracing::info!(
+            origin = %network_config.log.origin,
+            external_witnesses = external_witnesses.len(),
+            checkpoint_refresh_secs = args.checkpoint_refresh_secs,
+            "Configured log checkpointing (refresh 0 = disabled)"
+        );
+        let mut batch_manager = BatchManager::new(
+            network_config.clone(),
+            storage.clone(),
+            witness_client.clone(),
+            log_key,
+            Duration::from_secs(args.batch_period_secs),
+        )
+        .with_checkpoint_refresh(Duration::from_secs(args.checkpoint_refresh_secs))
+        .with_external_witnesses(external_witnesses);
+        if let Some(history) = server.verified_key_history() {
+            batch_manager = batch_manager.with_key_history(history);
+        }
+        Arc::new(batch_manager).start();
     }
-    Arc::new(batch_manager).start();
 
     // Create admin state if admin UI is enabled
     let admin_api_key = if args.admin_ui {
@@ -385,6 +416,10 @@ mod tests {
         let config = witness_core::NetworkConfig {
             id: "network".to_string(),
             key_epoch: 1,
+            log: witness_core::LogInfo {
+                origin: "example.org/log".into(),
+                public_key: String::new(),
+            },
             witnesses: Vec::new(),
             threshold: 1,
             signature_scheme: witness_core::SignatureScheme::Ed25519,

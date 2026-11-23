@@ -18,14 +18,31 @@ x-witness-node: &witness-node
     start_period: 5s
   networks:
     - witness-net
+  depends_on:
+    log-setup:
+      condition: service_completed_successfully
 
 services:
+  # Independent first stage: nodes receive only the public log identity.
+  log-setup:
+    image: git.carpocratian.org/sibyl/witness-node:latest
+    user: root
+    network_mode: none
+    entrypoint: ["/bin/bash", "/witness-log-entrypoint.sh"]
+    configs:
+      - source: witness-log-entrypoint
+        target: /witness-log-entrypoint.sh
+    volumes:
+      - log-private:/log-private
+      - log-public:/log-public
+
   witness-1:
     <<: *witness-node
     command: ["witness-1"]
     volumes:
       - witness1-secrets:/data
       - witness1-registration:/registration
+      - log-public:/log-public:ro
 
   witness-2:
     <<: *witness-node
@@ -33,6 +50,7 @@ services:
     volumes:
       - witness2-secrets:/data
       - witness2-registration:/registration
+      - log-public:/log-public:ro
 
   witness-3:
     <<: *witness-node
@@ -40,6 +58,7 @@ services:
     volumes:
       - witness3-secrets:/data
       - witness3-registration:/registration
+      - log-public:/log-public:ro
 
   # Assemble the gateway config from per-signer registration data (public
   # keys and bearer tokens). This service never mounts any signing seeds.
@@ -64,6 +83,7 @@ services:
       - witness3-registration:/registration/witness-3:ro
       - gateway-config:/data
       - gateway-data:/gateway-data:ro # Detect an existing database without its config
+      - log-public:/log-public:ro
 
   gateway:
     image: git.carpocratian.org/sibyl/witness-gateway:latest
@@ -77,6 +97,7 @@ services:
       # with older gateway images whose entrypoint chmods /config.
       - gateway-config:/run/witness:ro
       - gateway-data:/data
+      - log-private:/run/log-private:ro
     env_file:
       - path: .env
         required: false
@@ -87,7 +108,7 @@ services:
       - WITNESS_CHECKPOINT_REFRESH_SECS=${WITNESS_CHECKPOINT_REFRESH_SECS:-600}
       - WITNESS_ATTESTATION_WORKERS=${WITNESS_ATTESTATION_WORKERS:-4}
       - WITNESS_MAX_ACTIVE_JOBS=${WITNESS_MAX_ACTIVE_JOBS:-1000}
-    command: ["witness-gateway", "--config", "/run/witness/network.json", "--host", "0.0.0.0", "--port", "8080", "--database", "/data/gateway.db"]
+    command: ["witness-gateway", "--config", "/run/witness/network.json", "--log-key", "/run/log-private/log.key", "--host", "0.0.0.0", "--port", "8080", "--database", "/data/gateway.db"]
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
       interval: 10s
@@ -98,12 +119,16 @@ services:
       - witness-net
 
 configs:
+  witness-log-entrypoint:
+    file: ./docker-entrypoint-log.sh
   witness-node-entrypoint:
     file: ./docker-entrypoint-node.sh
   witness-setup-entrypoint:
     file: ./docker-entrypoint-setup.sh
 
 volumes:
+  log-private:
+  log-public:
   # Do not reuse the legacy witness-config volume: it contains all signer seeds.
   witness1-secrets:
   witness2-secrets:

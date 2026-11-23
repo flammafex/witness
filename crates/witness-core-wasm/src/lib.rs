@@ -34,7 +34,7 @@ use witness_core::{
         verify_inclusion as merkle_verify_inclusion,
     },
     Attestation, KeyHistory, KeyTransitionBody, LogInclusionProof, NetworkVerificationConfig,
-    ProofBundle, SignedAttestation, SignedTreeHead, TreeHead, VerifiedKeyHistory, WitnessError,
+    ProofBundle, SignedAttestation, VerifiedKeyHistory, WitnessError, WitnessPolicy,
     WitnessSignature,
 };
 
@@ -94,6 +94,8 @@ fn map_error(e: &WitnessError) -> (String, String) {
         WitnessError::InvalidProof(_) => "invalid-proof",
         WitnessError::WitnessNotFound(_) => "unknown-witness",
         WitnessError::DuplicateSigner(_) => "duplicate-signer",
+        WitnessError::InvalidWitnessPolicy(_) => "invalid-witness-policy",
+        WitnessError::InvalidCheckpoint(_) | WitnessError::InvalidNote(_) => "invalid-proof",
         _ => "bad-signature",
     };
     (reason.to_string(), e.to_string())
@@ -193,47 +195,66 @@ pub extern "C" fn verify_signed_attestation(
     }
 }
 
-/// `verify_signed_tree_head(sth_json, config_json) -> {"ok": count}`
+#[derive(serde::Deserialize)]
+struct CheckpointRequest {
+    history: KeyHistory,
+    pin: NetworkVerificationConfig,
+    now: u64,
+    policy: Option<WitnessPolicy>,
+}
+
+fn checkpoint_history(request: &CheckpointRequest) -> Result<VerifiedKeyHistory, i32> {
+    authenticated_history(&request.history, &request.pin)
+}
+
+/// Verify a C2SP note against authenticated history and an explicit clock/policy.
 #[no_mangle]
-pub extern "C" fn verify_signed_tree_head(
+pub extern "C" fn verify_checkpoint(
     sth_ptr: *const u8,
     sth_len: usize,
     config_ptr: *const u8,
     config_len: usize,
 ) -> i32 {
-    let sth_json = unsafe { read_str(sth_ptr, sth_len) };
-    let config_json = unsafe { read_str(config_ptr, config_len) };
-    let sth: SignedTreeHead = match serde_json::from_str(&sth_json) {
+    let note: String = input!(sth_ptr, sth_len, "invalid-proof");
+    let request: CheckpointRequest = input!(config_ptr, config_len, "invalid-config");
+    let history = match checkpoint_history(&request) {
         Ok(v) => v,
-        Err(e) => return set_err("bad-signature", &e.to_string()),
+        Err(status) => return status,
     };
-    let config: NetworkVerificationConfig = match serde_json::from_str(&config_json) {
-        Ok(v) => v,
-        Err(e) => return set_err("bad-signature", &e.to_string()),
-    };
-    match witness_core::verify_signed_tree_head(&sth, &config) {
-        Ok(count) => set_ok(&count),
-        Err(e) => set_witness_err(&e),
-    }
+    set_verified(witness_core::verify_checkpoint(
+        &note,
+        &history,
+        request.now,
+        request.policy.as_ref(),
+    ))
 }
 
-/// `verify_log_consistency(proof_json, old_config_json, new_config_json) -> {"ok": true}`
+/// `verify_log_consistency(proof_json, request_json) -> {"ok": true}`
 #[no_mangle]
 pub extern "C" fn verify_log_consistency(
     proof_ptr: *const u8,
     proof_len: usize,
     old_config_ptr: *const u8,
     old_config_len: usize,
-    new_config_ptr: *const u8,
-    new_config_len: usize,
 ) -> i32 {
     let proof = input!(proof_ptr, proof_len, "invalid-proof");
-    let old = input!(old_config_ptr, old_config_len, "invalid-config");
-    let new = input!(new_config_ptr, new_config_len, "invalid-config");
-    set_verified(witness_core::verify_log_consistency_with(&proof, &old, &new).map(|()| true))
+    let request: CheckpointRequest = input!(old_config_ptr, old_config_len, "invalid-config");
+    let history = match checkpoint_history(&request) {
+        Ok(v) => v,
+        Err(status) => return status,
+    };
+    set_verified(
+        witness_core::verify_log_consistency(
+            &proof,
+            &history,
+            request.now,
+            request.policy.as_ref(),
+        )
+        .map(|_| true),
+    )
 }
 
-/// `verify_log_inclusion(proof_json, attestation_json, config_json) -> {"ok": count}`
+/// `verify_log_inclusion(proof_json, attestation_json, request_json) -> {"ok": VerifiedCheckpoint}`
 #[no_mangle]
 pub extern "C" fn verify_log_inclusion(
     proof_ptr: *const u8,
@@ -245,11 +266,17 @@ pub extern "C" fn verify_log_inclusion(
 ) -> i32 {
     let proof: LogInclusionProof = input!(proof_ptr, proof_len, "invalid-proof");
     let attestation: Attestation = input!(attestation_ptr, attestation_len, "invalid-proof");
-    let config = input!(config_ptr, config_len, "invalid-config");
+    let request: CheckpointRequest = input!(config_ptr, config_len, "invalid-config");
+    let history = match checkpoint_history(&request) {
+        Ok(v) => v,
+        Err(status) => return status,
+    };
     set_verified(witness_core::verify_log_inclusion(
         &proof,
         witness_core::receipt_leaf(&attestation),
-        &config,
+        &history,
+        request.now,
+        request.policy.as_ref(),
     ))
 }
 
@@ -307,24 +334,26 @@ pub extern "C" fn verify_receipt_with_history(
     set_verified(witness_core::verify_receipt_with_history(&signed, &history))
 }
 
-/// Verify a bundle and authenticate the supplied history against a pin.
+/// Verify a bundle using `{history, pin, now, policy?}` request JSON.
 #[no_mangle]
 pub extern "C" fn verify_proof_bundle(
     bundle_ptr: *const u8,
     bundle_len: usize,
     history_ptr: *const u8,
     history_len: usize,
-    pin_ptr: *const u8,
-    pin_len: usize,
 ) -> i32 {
     let bundle: ProofBundle = input!(bundle_ptr, bundle_len, "invalid-proof");
-    let raw = input!(history_ptr, history_len, "invalid-key-history");
-    let pin = input!(pin_ptr, pin_len, "invalid-config");
-    let history = match authenticated_history(&raw, &pin) {
+    let request: CheckpointRequest = input!(history_ptr, history_len, "invalid-config");
+    let history = match checkpoint_history(&request) {
         Ok(history) => history,
         Err(status) => return status,
     };
-    set_verified(witness_core::verify_proof_bundle(&bundle, &history))
+    set_verified(witness_core::verify_proof_bundle(
+        &bundle,
+        &history,
+        request.now,
+        request.policy.as_ref(),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -418,16 +447,6 @@ pub extern "C" fn merkle_tree_hash(leaves_ptr: *const u8, leaves_len: usize) -> 
         Err(e) => return set_err("bad-signature", &e),
     };
     set_ok(&hex::encode(core_merkle_tree_hash(&leaves)))
-}
-
-/// Encode the canonical checkpoint record and its signed message.
-#[no_mangle]
-pub extern "C" fn checkpoint_encoding(ptr: *const u8, len: usize, signed_at: u64) -> i32 {
-    let head: TreeHead = input!(ptr, len, "bad-signature");
-    set_ok(&(
-        hex::encode(head.to_bytes()),
-        hex::encode(witness_core::checkpoint_message(&head, signed_at)),
-    ))
 }
 
 /// Encode the canonical receipt signing message and log leaf.

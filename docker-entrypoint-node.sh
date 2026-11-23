@@ -17,6 +17,12 @@ config=/data/node-config.json
 tmp=
 trap 'if [[ -n $tmp ]]; then rm -f -- "$tmp"; fi' EXIT
 hex_key='^[0-9a-f]{64}$'
+log_public=$(cat /log-public/public.key)
+[[ $log_public =~ $hex_key ]]
+if [[ -e $config ]] && ! grep -q '"log_origin": "localhost/witness/docker-net"' "$config"; then
+    echo "Legacy signer state: stop and explicitly reset/archive old deployment volumes; no v0.10 compatibility." >&2
+    exit 1
+fi
 
 if [[ ! -e $config ]]; then
     keypair=$(witness-node --generate-key)
@@ -40,6 +46,8 @@ if [[ ! -e $config ]]; then
   "host": "0.0.0.0",
   "network_id": "docker-net",
   "key_epoch": 1,
+  "log_origin": "localhost/witness/docker-net",
+  "log_public_key": "$log_public",
   "checkpoint_state_path": "/data/checkpoint.json",
   "max_clock_skew": 300,
   "signing_auth_token": "$token"
@@ -50,6 +58,11 @@ EOF
     unset keypair private_key
 fi
 chmod 0600 "$config"
+stored_log=$(awk -F'"' '$2 == "log_public_key" {print $4}' "$config")
+if [[ $stored_log != "$log_public" ]]; then
+    echo "Signer log key mismatch; refusing to replace existing identity." >&2
+    exit 1
+fi
 
 # Only these two fields leave this signer's private volume. Read the
 # Compose-generated fields (one per line), never copy the node config.

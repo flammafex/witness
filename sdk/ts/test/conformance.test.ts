@@ -53,7 +53,7 @@ function expectReject(result: { ok?: unknown; err?: unknown }, label: string): v
 describe('conformance: to_bytes (§4.1.1)', () => {
   it('matches every canonical-byte vector', () => {
     const v = loadVector('to_bytes.json');
-    expect(v.version).toBe(4);
+    expect(v.version).toBe(5);
     for (const vec of v.vectors) {
       const result = core.attestationToBytes(json(vec.attestation));
       expect(result, `case ${vec.name}`).toMatchObject({ ok: vec.to_bytes_hex });
@@ -67,6 +67,7 @@ describe('conformance: ed25519 (§4.1.2)', () => {
   it('matches accepted + rejected cases', () => {
     const v = loadVector('ed25519.json');
     const config = {
+      log: v.log,
       id: 'ed25519-net',
       key_epoch: v.key_epoch,
       witnesses: v.witnesses,
@@ -93,6 +94,7 @@ describe('conformance: ed25519 (§4.1.2)', () => {
   it('verifies signatures only after binding the receipt to the expected hash', () => {
     const v = loadVector('ed25519.json');
     const config: NetworkVerificationConfig = {
+      log: v.log,
       id: 'ed25519-net',
       key_epoch: v.key_epoch,
       witnesses: v.witnesses,
@@ -173,29 +175,26 @@ describe('conformance: merkle (§4.1.4)', () => {
   });
 });
 
-describe('conformance: sth (§4.1.5)', () => {
-  it('matches canonical checkpoint messages and threshold-signed STHs', () => {
-    const v = loadVector('sth.json');
-    for (const d of v.messages) {
-      const res = core.checkpointEncoding(json(d.tree_head), d.signed_at);
-      expect(res, d.name).toMatchObject({ ok: [d.to_bytes_hex, d.checkpoint_message_hex] });
-    }
-    const sec = v.ed25519;
-    const config = {
-      id: sec.sth.tree_head.network_id,
-      key_epoch: sec.sth.tree_head.key_epoch,
-      witnesses: sec.witnesses,
-      threshold: sec.threshold,
-      signature_scheme: 'ed25519',
-    };
-    const res = core.verifySignedTreeHead(JSON.stringify(sec.sth), JSON.stringify(config));
-    expect(res, 'ed25519 sth').toHaveProperty('ok');
-
-    const legacyConfig = { ...config, signature_scheme: 'bls' };
-    expectReject(
-      core.verifySignedTreeHead(JSON.stringify(sec.sth), JSON.stringify(legacyConfig)),
-      'legacy bls config',
-    );
+describe('conformance: C2SP checkpoint', () => {
+  it('authenticates the golden note and rejects tampering and missing cosignatures', () => {
+    const v = loadVector('note.json');
+    const request = json({history: {genesis: v.config, transitions: []}, pin: v.config, now: v.now});
+    expect(core.verifyCheckpoint(json(v.note), request)).toMatchObject({
+      ok: {checkpoint: v.checkpoint, fresh_as_of: v.fresh_as_of, key_epoch: v.config.key_epoch},
+    });
+    expectReject(core.verifyCheckpoint(json(v.note.replace('\n5\n', '\n6\n')), request), 'tampered body');
+    expectReject(core.verifyCheckpoint(json(v.note_text + '\n' + v.log_signature.signature_line), request), 'missing cosignatures');
+    expectReject(core.verifyCheckpoint(json({tree_head: v.checkpoint}), request), 'legacy JSON STH');
+    const verifier = new WitnessVerifier(v.config);
+    const policy = {witnesses: [v.cosignatures[0].vkey], threshold: 1};
+    expect(verifier.verifyCheckpoint(v.note, v.now, policy).fresh_as_of).toBe(v.fresh_as_of);
+    expect(() => verifier.verifyCheckpoint(v.note.replace(v.cosignatures[0].signature_line, ''), v.now, policy)).toThrow();
+    expect(() => verifier.verifyCheckpoint(v.note, v.now, {...policy, threshold: 2})).toThrow();
+    expect(() => verifier.verifyCheckpoint(v.note, v.now, {witnesses: ['bad'], threshold: 1})).toThrow();
+    expect(() => verifier.verifyCheckpoint(v.note, v.now - 1000)).toThrow();
+    expect(() => verifier.verifyCheckpoint(v.note.replace(v.log_signature.signature_line, ''), v.now)).toThrow();
+    verifier.verifyConsistency({old_checkpoint: v.note, new_checkpoint: v.note, hashes: []}, v.now, policy);
+    expect(() => verifier.verifyConsistency({old_checkpoint: v.note, new_checkpoint: v.note, hashes: ['00'.repeat(32)]}, v.now, policy)).toThrow();
   });
 });
 
@@ -304,7 +303,8 @@ describe('conformance: key transitions', () => {
     for (const vec of v.vectors) {
       const transition = vec.transition;
       const history = { genesis: v.genesis, transitions: [transition] };
-      const next = { ...v.genesis, ...transition.body.to };
+      const {log_public_key, ...keys} = transition.body.to;
+      const next = { ...v.genesis, ...keys, log: {...v.genesis.log, public_key: log_public_key} };
       expect(core.keyTransitionEncoding(json(transition.body), vec.signed_at), vec.name)
         .toEqual({ ok: [vec.to_bytes_hex, vec.key_transition_message_hex] });
       for (const pin of [v.genesis, next]) {

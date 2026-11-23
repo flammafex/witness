@@ -61,7 +61,8 @@ not client endpoint choice.
 | Write | `create_attestation(hash)` — idempotent on duplicate hash |
 | Read | `get_attestation(hash)`, `wait_for_confirmation(hash, poll)`, `bundle(hash)`, `health()` |
 | Config | `public_config()` (informational), `network()` (explicit gateway trust), `key_history()` (unverified) |
-| Log | `sth()`, `sth_at_size(size)`, `consistency(first, second)`, `log_proof(hash, size)` |
+| Log | `checkpoint()`, `checkpoint_at_size(size)` (C2SP note strings), `consistency(first, second)`, `log_proof(hash, size)`, `consistency_proof(first, second)` |
+| Witness monitoring | `signer_checkpoint(base_url, origin)` — public C2SP origin-hashed monitoring endpoint |
 | Push (`ws` feature) | `subscribe_events(token)` |
 | Remote (non-authoritative) | `verify_remote(&signed)` — the gateway's opinion |
 
@@ -90,11 +91,17 @@ never re-implements any cryptography.
 | `verify_for_hash(&signed, hash, &config)` | threshold-signed attestation for the expected content hash | `ReceiptVerification` |
 | `verify(&signed, &config)` | threshold-signed attestation, without comparing an expected hash | `ReceiptVerification` |
 | `verify_with_history(&signed, &history)` | receipt from a non-compromised epoch in verified history | `ReceiptVerification` |
-| `verify_proof_bundle(&bundle, &history)` | receipt and any log inclusion evidence | `ProofBundleVerification` |
-| `verify_sth(&sth, &config)` | signed tree head | number of valid signatures |
-| `verify_consistency(&proof, &config)` | RFC 9162 consistency between two STHs | `()` |
-| `verify_consistency_with(&proof, &old, &new)` | consistency with independently trusted configs for both epochs | `()` |
-| `verify_log_inclusion(&proof, receipt_leaf(&attestation), &config)` | inclusion of the full receipt record under a verified STH | number of valid STH signatures |
+| `verify_proof_bundle(&bundle, &history, now, policy)` | receipt and any log inclusion evidence | `ProofBundleVerification` |
+| `verify_checkpoint(&note, &history, now, policy)` | log signature, signer quorum and optional witness policy | `VerifiedCheckpoint` |
+| `verify_consistency(&proof, &history, now, policy)` | RFC 9162 consistency between authenticated checkpoints | `(VerifiedCheckpoint, VerifiedCheckpoint)` |
+| `verify_log_inclusion(&proof, receipt_leaf(&attestation), &history, now, policy)` | inclusion of the full receipt record under an authenticated checkpoint | `VerifiedCheckpoint` |
+
+Checkpoint verification takes Unix seconds `now` and an optional `WitnessPolicy`.
+An explicit policy fails closed if checkpoint evidence or required cosignatures
+are absent, including for compromise-transition-only anchoring. Freshness uses
+`VerifiedCheckpoint::fresh_as_of` (the threshold-th newest signer timestamp),
+or the bundle result's `checkpoint_fresh_as_of`, never a single newest signature.
+The old JSON STH surface is removed without compatibility.
 
 Authenticate remote history with `client.key_history().await?.verify(&pinned)?`
 before using it. After a known compromise, obtain and pin the new config

@@ -2,20 +2,15 @@
 
 use sha2::{Digest, Sha256};
 
-use crate::{Attestation, KeyTransitionBody, Result, TreeHead};
+use crate::{Attestation, KeyTransitionBody, Result};
 
 pub const RECEIPT_DOMAIN: &[u8] = b"witness/v2/receipt\0";
-pub const CHECKPOINT_DOMAIN: &[u8] = b"witness/v2/checkpoint\0";
 pub const KEY_TRANSITION_DOMAIN: &[u8] = b"witness/v2/key-transition\0";
 pub const KEY_SET_DOMAIN: &[u8] = b"witness/v2/key-set\0";
 pub const LEAF_DOMAIN: &[u8] = b"witness/v2/leaf\0";
 
 pub fn receipt_message(attestation: &Attestation, signed_at: u64) -> Vec<u8> {
     signed_message(RECEIPT_DOMAIN, signed_at, &attestation.to_bytes())
-}
-
-pub fn checkpoint_message(tree_head: &TreeHead, signed_at: u64) -> Vec<u8> {
-    signed_message(CHECKPOINT_DOMAIN, signed_at, &tree_head.to_bytes())
 }
 
 /// Returns an error if the body contains an invalid public key.

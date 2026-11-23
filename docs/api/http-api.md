@@ -15,8 +15,9 @@ the request and response schemas.
 | `GET` | `/v1/attestations/{hash}` | Poll a job; a confirmed snapshot contains `signed_attestation`. |
 | `POST` | `/v1/verify` | Submit `{"attestation": <SignedAttestation>}` for the gateway's verdict. Prefer local verification. |
 | `GET` | `/v1/bundle/{hash}` | Confirmed receipt, plus an inclusion proof if covered by the latest published checkpoint. |
-| `GET` | `/v1/log/sth` | Latest signed checkpoint. |
-| `GET` | `/v1/log/sth/{tree_size}` | Signed checkpoint at a published size. |
+| `GET` | `/checkpoint` | Latest checkpoint as a plain-text C2SP signed note. |
+| `GET` | `/v1/log/checkpoint` | Latest checkpoint, as `{"checkpoint":"<note>"}`. |
+| `GET` | `/v1/log/checkpoint/{tree_size}` | Checkpoint at a published size, in the same JSON wrapper. |
 | `GET` | `/v1/log/consistency?first=SIZE&second=SIZE` | Proof that the first tree is a prefix of the second. Both sizes must be published. |
 | `GET` | `/v1/log/proof?hash=HASH&tree_size=SIZE` | Inclusion proof for the receipt leaf at the given published size. |
 

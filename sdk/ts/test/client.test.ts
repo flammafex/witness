@@ -275,26 +275,26 @@ describe('WitnessClient', () => {
   it('formats exact u64 log query values and rejects unsafe numbers', async () => {
     let requested = '';
     const fetchImpl = mockFetch({
-      [`/v1/log/sth/${U64_MAX}`]: (request) => {
+      [`/v1/log/checkpoint/${U64_MAX}`]: (request) => {
         requested = request.url;
         return new Response('{}', { status: 200 });
       },
     });
     const client = new WitnessClient({ gatewayUrl: 'http://gw', fetch: fetchImpl });
 
-    await client.sthAtSize(U64_MAX);
-    expect(requested).toBe(`http://gw/v1/log/sth/${U64_MAX}`);
-    await expect(client.sthAtSize(Number.MAX_SAFE_INTEGER + 1)).rejects.toThrow(TypeError);
+    await client.checkpointAtSize(U64_MAX);
+    expect(requested).toBe(`http://gw/v1/log/checkpoint/${U64_MAX}`);
+    await expect(client.checkpointAtSize(Number.MAX_SAFE_INTEGER + 1)).rejects.toThrow(TypeError);
   });
 
   it('maps non-2xx to HttpStatusError and 404-on-read to NotFoundError', async () => {
     const fetchImpl = mockFetch({
       '/v1/config': () => new Response('nope', { status: 500 }),
-      '/v1/log/sth': () => new Response('gone', { status: 404 }),
+      '/v1/log/checkpoint': () => new Response('gone', { status: 404 }),
     });
     const client = new WitnessClient({ gatewayUrl: 'http://gw', fetch: fetchImpl });
     await expect(client.publicConfig()).rejects.toMatchObject({ code: 'http', status: 500 });
-    await expect(client.sth()).rejects.toBeInstanceOf(NotFoundError);
+    await expect(client.checkpoint()).rejects.toBeInstanceOf(NotFoundError);
   });
 
   it('maps transport failures to TransportError', async () => {
