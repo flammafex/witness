@@ -35,6 +35,15 @@ batches, checkpoints, and durable lease-based jobs.
 
 ## Flow
 
+### 0004_log_index.sql
+- Adds per-network append tips, indexed receipt positions and hash-only complete
+  binary subtrees at every height (`log_nodes` uses a `WITHOUT ROWID` composite
+  primary key). `Storage::migrate` performs a one-time,
+  transactional backfill, preserving `(batch_id, merkle_index)` order and
+  checking historical batch and checkpoint roots before publishing the index.
+- The readiness marker commits with the entire rebuild; a failed rebuild can
+  be retried without exposing a partial index. New nodes commit with each batch.
+
 1. **Startup**: `Storage::new` opens the pool with WAL + busy timeout →
    `Storage::migrate` runs pending migrations and records them in
    `_sqlx_migrations`.

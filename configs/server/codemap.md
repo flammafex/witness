@@ -33,6 +33,7 @@ TLS: port 80 redirects to HTTPS; port 443 uses TLS 1.2/1.3 with a restrained ECD
 |---|---|---|---|
 | `/health` | exact | **public** | |
 | `/checkpoint`, `/v1/log/checkpoint[/{size}]` | exact/regex | **public GET** | C2SP checkpoints |
+| `/tile/{level}/{index}[.p/{width}]` | regex | **public GET** | C2SP hash tiles only |
 | `/metrics` | exact | `{{ADMIN_IP}}` only | |
 | `/admin` | prefix | `{{ADMIN_IP}}`, `{{INTERNAL_CIDR}}` | admin panel |
 | `/v1/config` | exact | **public** | client discovery of witnesses/threshold |

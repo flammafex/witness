@@ -3,12 +3,11 @@ use std::net::SocketAddr;
 use axum::{
     extract::{connect_info::ConnectInfo, State},
     http::{
-        header::{AUTHORIZATION, CONTENT_TYPE},
+        header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE},
         StatusCode,
     },
-    response::{IntoResponse, Json},
+    response::{IntoResponse, Json, Response},
 };
-use witness_core::merkle::{consistency_path, inclusion_path};
 use witness_core::types::{AttestationJobResponse, AttestationJobStatus, CreateAttestationRequest};
 use witness_core::{
     CheckpointResponse, ConsistencyProof, KeyHistory, LogConsistencyProof, LogInclusionProof,
@@ -22,6 +21,7 @@ use witness_core::NetworkVerificationConfig;
 use super::{AttestationState, CoreState, MetricsState};
 use crate::epoch::epoch_secs;
 use crate::error::AppError;
+use crate::log_proofs;
 use crate::metrics::RequestTimer;
 use crate::real_ip::real_ip;
 use crate::storage::StoredCheckpoint;
@@ -253,14 +253,18 @@ async fn checkpoint_at(state: &CoreState, tree_size: u64) -> Result<StoredCheckp
         (status = 404, description = "No checkpoint has been published yet")
     )
 ))]
-pub(super) async fn get_checkpoint_text_handler(
-    State(state): State<CoreState>,
-) -> Result<impl IntoResponse, AppError> {
-    let checkpoint = latest_checkpoint(&state).await?;
-    Ok((
-        [(CONTENT_TYPE, "text/plain; charset=utf-8")],
-        checkpoint.note,
-    ))
+pub(super) async fn get_checkpoint_text_handler(State(state): State<CoreState>) -> Response {
+    match latest_checkpoint(&state).await {
+        Ok(checkpoint) => (
+            [
+                (CONTENT_TYPE, "text/plain; charset=utf-8"),
+                (CACHE_CONTROL, "no-cache, max-age=0"),
+            ],
+            checkpoint.note,
+        )
+            .into_response(),
+        Err(error) => ([(CACHE_CONTROL, "no-store")], error).into_response(),
+    }
 }
 
 /// Latest checkpoint note, as JSON.
@@ -331,15 +335,8 @@ pub(super) async fn get_consistency_handler(
     }
     let old = checkpoint_at(&state, q.first).await?;
     let new = checkpoint_at(&state, q.second).await?;
-    let leaves = state
-        .storage
-        .get_log_leaves_prefix(&state.config.id, q.second)
-        .await?;
-    if leaves.len() as u64 != q.second {
-        return Err(AppError::InternalError);
-    }
-    let hashes = consistency_path(q.first as usize, &leaves)
-        .ok_or_else(|| AppError::Other(anyhow::anyhow!("invalid consistency proof bounds")))?;
+    let hashes =
+        log_proofs::consistency(&state.storage, &state.config.id, q.first, q.second).await?;
 
     Ok(Json(LogConsistencyProof {
         old_checkpoint: old.note,
@@ -376,18 +373,7 @@ pub(super) async fn get_consistency_proof_handler(
         return Err(AppError::InvalidConsistencyRange);
     }
 
-    let hashes = if first == second {
-        Vec::new()
-    } else {
-        let leaves = state
-            .storage
-            .get_log_leaves_prefix(network_id, second)
-            .await?;
-        if leaves.len() as u64 != second {
-            return Err(AppError::InternalError);
-        }
-        consistency_path(first as usize, &leaves).ok_or(AppError::InternalError)?
-    };
+    let hashes = log_proofs::consistency(&state.storage, network_id, first, second).await?;
     Ok(Json(ConsistencyProof {
         first,
         second,
@@ -439,16 +425,8 @@ async fn build_log_inclusion(
     if leaf_index >= tree_size {
         return Ok(None);
     }
-    let leaves = state
-        .storage
-        .get_log_leaves_prefix(&state.config.id, tree_size)
-        .await?;
-    if leaves.len() as u64 != tree_size {
-        return Err(AppError::InternalError);
-    }
-
-    let audit_path = inclusion_path(leaf_index as usize, &leaves)
-        .ok_or_else(|| AppError::Other(anyhow::anyhow!("inclusion path generation failed")))?;
+    let audit_path =
+        log_proofs::inclusion(&state.storage, &state.config.id, leaf_index, tree_size).await?;
 
     Ok(Some(LogInclusionProof {
         leaf_index,

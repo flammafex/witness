@@ -1,6 +1,6 @@
 # HTTP API
 
-The gateway uses `/v1` URLs for protocol v2. The signed formats are described
+Most gateway endpoints use `/v1` URLs. The signed formats are described
 in [Protocol v2](../architecture/protocol-v2.md). Use 64 hex characters
 for a SHA-256 hash. The [OpenAPI document](../openapi.yaml) defines
 the request and response schemas.
@@ -16,6 +16,7 @@ the request and response schemas.
 | `POST` | `/v1/verify` | Submit `{"attestation": <SignedAttestation>}` for the gateway's verdict. Prefer local verification. |
 | `GET` | `/v1/bundle/{hash}` | Confirmed receipt, plus an inclusion proof if covered by the latest published checkpoint. |
 | `GET` | `/checkpoint` | Latest checkpoint as a plain-text C2SP signed note. |
+| `GET` | `/tile/{level}/{index}[.p/{width}]` | [Merkle hash tile](../architecture/log-tiles.md), as consecutive 32-byte hashes. |
 | `GET` | `/v1/log/checkpoint` | Latest checkpoint, as `{"checkpoint":"<note>"}`. |
 | `GET` | `/v1/log/checkpoint/{tree_size}` | Checkpoint at a published size, in the same JSON wrapper. |
 | `GET` | `/v1/log/consistency?first=SIZE&second=SIZE` | Proof that the first tree is a prefix of the second. Both sizes must be published. |

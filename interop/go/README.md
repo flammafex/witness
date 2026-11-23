@@ -62,6 +62,26 @@ close-before-bind race. Polling is bounded to 20 seconds per readiness step.
 Omit `--with-cli` to run only upstream Go verification; the harness reports the
 CLI policy check as skipped in that mode. The harness never builds the CLI.
 
+### Hash-only C2SP tiles
+
+Add `--with-tiles` (combinable with `--with-cli`) to verify two growing live
+checkpoints and receipt inclusion against both, independently in Go:
+
+```sh
+python3 live.py --with-cli --with-tiles
+```
+
+The harness independently canonicalizes the known receipt and derives its
+domain-separated leaf input, not a value copied from a tile. `cmd/verify-tiles`
+authenticates both notes with pinned log/external keys, maps height-8 paths with
+Torchwood v0.10.0 `TilePath`/`ParseTilePath`, and uses x/mod v0.40.0
+`TileHashReader`, `ProveRecord`/`CheckRecord`, and `ProveTree`/`CheckTree`.
+It requires growth and rejects corrupted/truncated tile data and wrong leaf/root.
+Only hash tiles are requested; entry coordinates and redirects are rejected.
+The small live trees are intentional; this is not a 256-leaf boundary test.
+`TestHashOnlyTiles` covers the singleton tile case, including explicit authenticated
+leaf reading (a singleton inclusion proof alone needs no tile fetch).
+
 ## Recorded result
 
 Native Go tests passed, including rejected mutations. The live harness with
@@ -70,7 +90,12 @@ Witness CLI accepted the required external-witness policy, and the unmatched
 witness policy exited 1 with “Insufficient signatures: got 0, required 1”.
 All harness processes stopped and temporary state was removed.
 
-This establishes the architecture document's live interoperability and
-witness-policy claim for a first checkpoint. Nonempty consistency proofs,
-restart persistence and stale-size recovery are not exercised. Broader Rust
+The live harness with `--with-cli --with-tiles` also exited 0: pinned checkpoints
+grew from 1 to 2, independently derived receipt leaf 0 was included in both,
+and the Go consistency proof verified. Tampered/truncated tiles and wrong
+leaf/root were rejected. Hash requests were `tile/0/000.p/1` and
+`tile/0/000.p/2`; no entry bundles were requested. The CLI unmatched-witness
+negative case again exited 1. Harness state and owned tool binaries were removed.
+
+Restart persistence and stale-size recovery are not exercised. Broader Rust
 workspace and deployment checks are outside this focused check.

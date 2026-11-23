@@ -164,6 +164,10 @@ serving an open stream. Events are sent only after the reconciler confirms and
 persists an attestation, so submission activity and unconfirmed reservations are
 not streamed at all.
 
+Public [log tiles](architecture/log-tiles.md) reveal the log's size and growth
+but do not list submitted hashes or receipt records. Someone who already has
+a receipt can use the tiles to verify that the log includes it.
+
 ### Admin compromise
 
 An attacker with an admin key/session, database access, or deployment

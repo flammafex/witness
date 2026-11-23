@@ -31,6 +31,7 @@ use crate::real_ip::real_ip;
 use crate::storage::Storage;
 
 mod routes;
+mod tiles;
 mod ws;
 
 #[cfg(feature = "openapi")]
@@ -53,7 +54,7 @@ pub(crate) fn confirmed_event(hash: [u8; 32], timestamp: u64) -> AttestationEven
     }
 }
 
-/// Per-client-IP limits for the unauthenticated `/v1` GET read surface.
+/// Per-client-IP limits for unauthenticated reads.
 ///
 /// Two classes are used because downstream products poll the attestation
 /// endpoint much more aggressively than they read proofs, config, or the log.
@@ -353,7 +354,7 @@ impl GatewayServer {
             "Configured /v1 GET read rate limits (0 = unlimited)"
         );
 
-        // Unauthenticated `/v1` GET read surface. POST routes, /health,
+        // Unauthenticated read surface. POST routes, /health,
         // /metrics, /admin, and the WebSocket upgrade are deliberately outside
         // this router so they are never subject to the read buckets.
         let read_routes = Router::new()
@@ -372,6 +373,7 @@ impl GatewayServer {
                 "/checkpoint",
                 get(self::routes::get_checkpoint_text_handler),
             )
+            .route("/tile/*tile_path", get(self::tiles::get_tile_handler))
             .route(
                 "/v1/log/checkpoint",
                 get(self::routes::get_latest_checkpoint_handler),
@@ -499,13 +501,15 @@ async fn read_rate_limit_middleware(
     request: Request,
     next: Next,
 ) -> Response {
-    // Only GET reads are metered. CORS preflight (and any future non-GET
-    // method on this router) passes through untouched.
-    if request.method() != Method::GET {
+    // A tile HEAD executes the same database lookups as GET. Meter both,
+    // without changing the method handling of the existing routes.
+    let path = request.uri().path();
+    let is_tile_head = request.method() == Method::HEAD && path.starts_with("/tile/");
+    if request.method() != Method::GET && !is_tile_head {
         return next.run(request).await;
     }
 
-    let Some(limiter) = state.limiter_for(request.uri().path()) else {
+    let Some(limiter) = state.limiter_for(path) else {
         return next.run(request).await;
     };
 

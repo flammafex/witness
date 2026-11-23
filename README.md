@@ -50,6 +50,8 @@ was logged (check that with `--require-log-inclusion`). See
 - **Automatic Merkle log:** confirmed hashes are batched and covered by signed
   checkpoints (RFC 9162 Merkle rules) every `WITNESS_BATCH_PERIOD_SECS`
   (default 60).
+- **Cacheable log tiles:** clients can build proofs from public
+  [hash tiles](docs/architecture/log-tiles.md) without downloading receipts.
 - **Request limits:** built-in per-IP and global limits, plus access rules at
   your reverse proxy.
 - **Separate checkpoint monitor:** `witness-auditor` checks that each new
@@ -171,6 +173,7 @@ witness config
 | `POST` | `/v1/verify` | Verify a signed attestation |
 | `GET` | `/v1/bundle/:hash` | Receipt plus inclusion proof under the latest signed checkpoint (once logged) |
 | `GET` | `/checkpoint` | Latest checkpoint as a plain-text signed note |
+| `GET` | `/tile/{level}/{index}[.p/{width}]` | C2SP Merkle hash tile (binary) |
 | `GET` | `/v1/log/checkpoint` | Latest signed checkpoint, wrapped in JSON |
 | `GET` | `/v1/log/proof?hash=&tree_size=` | Inclusion proof for a receipt |
 | `GET` | `/v1/log/consistency?first=&second=` | Consistency proof between two checkpoints |

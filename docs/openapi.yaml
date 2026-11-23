@@ -43,6 +43,32 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HealthResponse'
+  /tile/{tile_path}:
+    get:
+      tags:
+      - super::tiles
+      summary: |-
+        A C2SP Merkle hash tile, containing between 1 and 256 consecutive
+        SHA-256 hashes. Receipt entry bundles are not published.
+      operationId: get_tile_handler
+      parameters:
+      - name: tile_path
+        in: path
+        description: 'C2SP height-8 tile coordinates: <level>/<index> or <level>/<index>.p/<width>; index can span multiple slash-separated path segments'
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Concatenated 32-byte Merkle hashes
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+        '404':
+          description: Tile does not exist at a published checkpoint or path is invalid
+        '429':
+          description: Rate limited
   /v1/attestations:
     post:
       tags:

@@ -35,6 +35,19 @@ active signing attempts rather than draining them; their leases expire and can
 be reclaimed by a surviving or restarted worker. Operators should still use a
 controlled upgrade window.
 
+## Upgrading a gateway to log tiles
+
+An existing C2SP checkpoint database can be upgraded in place. Back it up and
+test the upgrade on a copy first. The gateway builds the new SQLite index on
+the first startup, before serving requests. Plan time and disk space for it to
+read all closed batches and write their receipt positions and subtree hashes.
+If a saved batch or checkpoint root disagrees with the rebuild, the gateway
+refuses to start; investigate the discrepancy rather than dropping old state.
+Later starts do not repeat the rebuild.
+
+Do not run the old gateway binary against the upgraded database. If you need
+to roll back, follow the backup procedure below.
+
 ## Rollback boundary
 
 There are no down migrations. To roll back, stop the gateway, restore a

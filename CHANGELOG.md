@@ -7,6 +7,9 @@ stable API policy is published.
 
 ## Unreleased (v0.11)
 
+- **Cacheable log tiles.** The gateway serves C2SP Merkle hash tiles and uses
+  a SQLite index to build proofs and checkpoints without rereading the whole
+  log. Receipt records are not published as entry bundles.
 - **Standard log checkpoints (security).** The gateway publishes C2SP signed
   notes and signs them with a separate log key. Signers verify that signature
   and check that the log still extends the last checkpoint they accepted.

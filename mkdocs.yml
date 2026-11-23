@@ -64,6 +64,7 @@ nav:
       - Storage model: architecture/storage-model.md
       - Protocol v2: architecture/protocol-v2.md
       - Checkpoints (C2SP): architecture/checkpoints.md
+      - Log tiles: architecture/log-tiles.md
       - Verification model: architecture/verification-model.md
       - Deployment modes: architecture/deployment-modes.md
   - Verification:

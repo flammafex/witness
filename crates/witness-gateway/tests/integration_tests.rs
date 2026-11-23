@@ -7,6 +7,7 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use ipnet::IpNet;
+use reqwest::header::{CACHE_CONTROL, CONTENT_TYPE as RESPONSE_CONTENT_TYPE};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -14,13 +15,13 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 use witness_core::{
     checkpoint_extends, cosign, encode_public_key, generate_keypair, log_signature,
-    merkle::{empty_root, merkle_tree_hash, verify_consistency},
+    merkle::{empty_root, hash_leaf, merkle_tree_hash, verify_consistency},
     receipt_leaf, sign_receipt, signed_checkpoint_note,
     tlog_witness::{AddCheckpointRequest, CONFLICT_CONTENT_TYPE},
     verify_checkpoint_with_config, AttestationBatch, AttestationJobResponse, Checkpoint,
     CheckpointResponse, ConsistencyProof, KeyHistory, LogInclusionProof, LogInfo, NetworkConfig,
     NetworkConfigPublic, Note, ProofBundle, SignRequest, SignResponse, SignatureScheme,
-    SignedAttestation, VerifiedCheckpoint, VerifyResponse, WitnessInfo,
+    SignedAttestation, VerifiedCheckpoint, VerifyResponse, WitnessInfo, WitnessSignature,
 };
 use witness_gateway::batch_manager::{BatchManager, DEFAULT_CHECKPOINT_REFRESH_SECS};
 use witness_gateway::epoch::epoch_secs;
@@ -363,6 +364,41 @@ impl TestApp {
         };
         let batch_id = self.storage.store_batch(&batch, &hashes).await.unwrap();
         (batch_id, batch.merkle_root)
+    }
+
+    async fn confirm_without_http(&self, number: u16) -> SignedAttestation {
+        // The tile boundary fixture intentionally spans more receipts than
+        // can be submitted in a minute. Use the same leased storage writes
+        // as the worker rather than lowering any HTTP admission limits.
+        let mut hash = [0; 32];
+        hash[..2].copy_from_slice(&number.to_be_bytes());
+        let now = epoch_secs();
+        let network_id = &self.config.id;
+        self.storage
+            .reserve_job(&hash, network_id, self.config.key_epoch, now)
+            .await
+            .unwrap();
+        let claim = self
+            .storage
+            .claim_job(network_id, now, 30)
+            .await
+            .unwrap()
+            .unwrap();
+        let signature = sign_receipt(&claim.attestation, now, &self.witness_key);
+        let receipt = SignedAttestation {
+            attestation: claim.attestation,
+            signatures: vec![WitnessSignature {
+                witness_id: WITNESS_ID.into(),
+                signed_at: now,
+                signature,
+            }],
+        };
+        assert!(self
+            .storage
+            .complete_verified_job(&receipt, &claim.lease_token, now)
+            .await
+            .unwrap());
+        receipt
     }
 
     // Seed a valid checkpoint at a known age without waiting for wall time:
@@ -766,6 +802,99 @@ async fn pending_jobs_cannot_return_proofs_or_bundles() {
             .status(),
         404
     );
+}
+
+#[tokio::test]
+async fn hash_tiles_follow_published_checkpoint_widths_and_remain_immutable() {
+    let app = TestApp::new_with_worker(false).await;
+    let get = |path: &str| {
+        let req = app.client.get(format!("{}{}", app.gateway_url, path));
+        async move { req.send().await.unwrap() }
+    };
+    let partial = "/tile/0/000.p/255";
+    let manager = app.batch_manager();
+    let mut receipts = Vec::new();
+    for n in 0..255 {
+        receipts.push(app.confirm_without_http(n).await);
+    }
+    app.close_batch(&receipts).await;
+    let uncheckpointed = get(partial).await;
+    assert_eq!(uncheckpointed.status(), 404);
+    assert_eq!(uncheckpointed.headers()[CACHE_CONTROL], "no-store");
+
+    manager.run_once().await.unwrap();
+    let note = get("/checkpoint").await;
+    assert_eq!(note.headers()[CACHE_CONTROL], "no-cache, max-age=0");
+    assert_eq!(
+        app.verify(&note.text().await.unwrap()).checkpoint.tree_size,
+        255
+    );
+    let response = get(partial).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.headers()[RESPONSE_CONTENT_TYPE],
+        "application/octet-stream"
+    );
+    assert_eq!(
+        response.headers()[CACHE_CONTROL],
+        "public, max-age=31536000, immutable"
+    );
+    let old_tile = response.bytes().await.unwrap();
+    assert_eq!(old_tile.len(), 255 * 32);
+    assert_eq!(get("/tile/0/000").await.status(), 404);
+
+    for n in 255..257 {
+        receipts.push(app.confirm_without_http(n).await);
+    }
+    app.close_batch(&receipts[255..]).await;
+    assert_eq!(get("/tile/0/000").await.status(), 404);
+    assert_eq!(get("/tile/1/000.p/1").await.status(), 404);
+    manager.run_once().await.unwrap();
+
+    let leaves: Vec<_> = receipts
+        .iter()
+        .map(|receipt| receipt_leaf(&receipt.attestation))
+        .collect();
+    let expected: Vec<_> = leaves[..256].iter().flat_map(hash_leaf).collect();
+    let full = get("/tile/0/000").await.error_for_status().unwrap();
+    let bytes = full.bytes().await.unwrap();
+    assert_eq!(bytes.as_ref(), expected.as_slice());
+    assert_eq!(&bytes[..255 * 32], old_tile.as_ref());
+    assert_eq!(get(partial).await.bytes().await.unwrap(), old_tile);
+    assert_eq!(
+        get("/tile/0/001.p/1").await.bytes().await.unwrap().as_ref(),
+        hash_leaf(&leaves[256])
+    );
+    assert_eq!(
+        get("/tile/1/000.p/1").await.bytes().await.unwrap().as_ref(),
+        merkle_tree_hash(&leaves[..256])
+    );
+    for path in [
+        "/tile/0/000.p/254",
+        "/tile/0/001.p/2",
+        "/tile/0/001",
+        "/tile/1/000",
+        "/tile/0/000.p/256",
+        "/tile/0/%30%30%30",
+        "/tile/entries/000",
+    ] {
+        let response = get(path).await;
+        assert_eq!(response.status(), 404, "{path}");
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+    }
+}
+
+#[tokio::test]
+async fn hash_tile_head_cannot_bypass_the_read_limit() {
+    let app = TestApp::new_with_read_limits(ReadRateLimits {
+        read_rps: 1,
+        read_burst: 1,
+        ..unlimited_read_limits()
+    })
+    .await;
+    let url = format!("{}/tile/0/000", app.gateway_url);
+    assert_eq!(app.client.head(&url).send().await.unwrap().status(), 404);
+    assert_eq!(app.client.get(&url).send().await.unwrap().status(), 429);
 }
 
 #[tokio::test]

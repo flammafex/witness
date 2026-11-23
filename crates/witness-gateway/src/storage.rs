@@ -16,6 +16,8 @@ use witness_core::{
 use crate::epoch::epoch_secs;
 use crate::job_policy::AttestationJobPolicy;
 
+mod log_index;
+
 /// A published checkpoint: the exact signed note plus the fields the gateway
 /// indexes it by. The note is verified before it is stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +91,7 @@ impl Storage {
             .run(&self.pool)
             .await
             .map_err(|e| anyhow::anyhow!("Database migration failed: {}", e))?;
+        self.backfill_log_index().await?;
         Ok(())
     }
 
@@ -948,6 +951,14 @@ impl Storage {
             anyhow::bail!("batch linking was partial");
         }
 
+        Self::append_log_index(
+            &mut tx,
+            &batch.network_id,
+            batch_id,
+            attestation_hashes,
+            &leaves,
+        )
+        .await?;
         tx.commit().await?;
         Ok(batch_id)
     }
@@ -1182,73 +1193,32 @@ impl Storage {
 
     /// Count closed log leaves using the counts validated by `store_batch`.
     pub(crate) async fn get_closed_log_size(&self, network_id: &str) -> Result<u64> {
-        let size: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(attestation_count), 0) FROM batches WHERE network_id = ?1",
-        )
-        .bind(network_id)
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(u64::try_from(size)?)
+        Ok(self.log_tip(network_id).await?.map_or(0, |tip| tip.0))
     }
 
     /// All log leaves for `network_id` in append order
     /// `(batch_id ASC, merkle_index ASC)`. This is confirmation/batch order,
     /// not global reservation-sequence order: a recovered lower sequence may
-    /// append in a later batch. Used to compute the global Merkle Tree Hash and
-    /// inclusion / consistency proofs.
+    /// append in a later batch. Diagnostics/reference-only full scan for
+    /// regression tests; steady request and checkpoint paths use the log index.
     pub async fn get_log_leaves(&self, network_id: &str) -> Result<Vec<[u8; 32]>> {
-        let (leaves, _) = self.get_log_leaves_with_batch_id(network_id).await?;
-        Ok(leaves)
-    }
-
-    /// Read up to `tree_size` log leaves in append order.
-    pub(crate) async fn get_log_leaves_prefix(
-        &self,
-        network_id: &str,
-        tree_size: u64,
-    ) -> Result<Vec<[u8; 32]>> {
-        let (leaves, _) = self
-            .read_log_leaves(network_id, i64::try_from(tree_size)?)
-            .await?;
-        Ok(leaves)
-    }
-
-    /// Read the log and its last batch ID together so a concurrent append
-    /// cannot make the checkpoint record refer to a batch outside its tree.
-    pub(crate) async fn get_log_leaves_with_batch_id(
-        &self,
-        network_id: &str,
-    ) -> Result<(Vec<[u8; 32]>, Option<i64>)> {
-        self.read_log_leaves(network_id, -1).await // SQLite: no LIMIT
-    }
-
-    async fn read_log_leaves(
-        &self,
-        network_id: &str,
-        limit: i64,
-    ) -> Result<(Vec<[u8; 32]>, Option<i64>)> {
         let rows = sqlx::query(
             r#"
-            SELECT a.hash, a.timestamp, a.network_id, a.sequence, a.key_epoch, ba.batch_id
+            SELECT a.hash, a.timestamp, a.network_id, a.sequence, a.key_epoch
             FROM batch_attestations ba
             JOIN batches b ON ba.batch_id = b.id
             JOIN attestations a ON a.hash = ba.hash AND a.batch_id = ba.batch_id
             WHERE b.network_id = ?1 AND a.status = 'confirmed'
             ORDER BY ba.batch_id ASC, ba.merkle_index ASC
-            LIMIT ?2
             "#,
         )
         .bind(network_id)
-        .bind(limit)
         .fetch_all(&self.pool)
         .await?;
 
-        let last_batch_id = rows.last().map(|row| row.get("batch_id"));
-        let leaves = rows
-            .iter()
+        rows.iter()
             .map(|row| Ok(receipt_leaf(&Self::attestation_from_row(row)?)))
-            .collect::<Result<Vec<_>>>()?;
-        Ok((leaves, last_batch_id))
+            .collect()
     }
 
     /// Position of `attestation_hash` in the global log, if it has been
@@ -1259,32 +1229,15 @@ impl Storage {
         attestation_hash: &[u8; 32],
     ) -> Result<Option<u64>> {
         let hash_hex = hex::encode(attestation_hash);
-        let row = sqlx::query(
-            r#"
-            SELECT (
-                SELECT COUNT(*)
-                FROM batch_attestations ba2
-                JOIN batches b2 ON ba2.batch_id = b2.id
-                JOIN attestations a2 ON a2.hash = ba2.hash AND a2.batch_id = ba2.batch_id
-                WHERE b2.network_id = ?1
-                  AND a2.status = 'confirmed'
-                  AND (
-                    ba2.batch_id < ba.batch_id
-                    OR (ba2.batch_id = ba.batch_id AND ba2.merkle_index < ba.merkle_index)
-                  )
-            ) AS log_index
-            FROM batch_attestations ba
-            JOIN batches b ON ba.batch_id = b.id
-            JOIN attestations a ON a.hash = ba.hash AND a.batch_id = ba.batch_id
-            WHERE b.network_id = ?1 AND ba.hash = ?2 AND a.status = 'confirmed'
-            "#,
-        )
-        .bind(network_id)
-        .bind(&hash_hex)
-        .fetch_optional(&self.pool)
-        .await?;
+        let row =
+            sqlx::query("SELECT log_index FROM log_positions WHERE network_id = ?1 AND hash = ?2")
+                .bind(network_id)
+                .bind(&hash_hex)
+                .fetch_optional(&self.pool)
+                .await?;
 
-        Ok(row.map(|r| r.get::<i64, _>("log_index") as u64))
+        row.map(|r| Self::nonnegative_i64_to_u64(r.get("log_index"), "log index"))
+            .transpose()
     }
 
     // ========== Admin Dashboard Stats ==========
@@ -1951,7 +1904,7 @@ mod tests {
                 .fetch_all(&storage.pool)
                 .await
                 .unwrap();
-        assert_eq!(migrations, [1, 2, 3]);
+        assert_eq!(migrations, [1, 2, 3, 4]);
 
         for table in [
             "attestations",
@@ -1960,6 +1913,10 @@ mod tests {
             "batch_attestations",
             "sequences",
             "checkpoints",
+            "log_index_ready",
+            "log_tips",
+            "log_positions",
+            "log_nodes",
         ] {
             let exists: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -2042,7 +1999,26 @@ mod tests {
             let mut conn = storage.pool.acquire().await.unwrap();
             conn.ensure_migrations_table().await.unwrap();
             conn.apply(migrations.iter().next().unwrap()).await.unwrap();
-            sqlx::query("INSERT INTO batches VALUES (1, 'network', X'00', 1, 2, 1, 2)")
+            let attestation = Attestation {
+                hash: [1; 32],
+                timestamp: 1,
+                network_id: "network".into(),
+                sequence: 1,
+                key_epoch: 0,
+            };
+            let root = merkle_tree_hash(&[receipt_leaf(&attestation)]);
+            sqlx::query("INSERT INTO batches VALUES (1, 'network', ?1, 1, 2, 1, 2)")
+                .bind(&root[..])
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO attestations (hash, timestamp, network_id, sequence, created_at, batch_id) VALUES (?1, 1, 'network', 1, 1, 1)")
+                .bind(hex::encode(attestation.hash))
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO batch_attestations VALUES (1, ?1, 0)")
+                .bind(hex::encode(attestation.hash))
                 .execute(&mut *conn)
                 .await
                 .unwrap();

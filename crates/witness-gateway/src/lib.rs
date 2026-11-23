@@ -6,6 +6,7 @@ pub mod error;
 pub mod http_client;
 pub mod job_policy;
 pub mod log_key;
+mod log_proofs;
 pub use job_policy::AttestationJobPolicy;
 pub mod metrics;
 pub mod node_client;

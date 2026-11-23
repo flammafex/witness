@@ -32,21 +32,16 @@ Checked 2026-11-21. Witness column describes v0.10 (protocol v2).
 
 ## Where Witness is behind
 
-- **No outside check on the log.** C2SP/Sigsum witnesses, CT monitors and the
-  KEYTRANS architecture all say the same thing: a log's consistency with your
-  own past view is not enough; someone independent must compare views
-  ([KEYTRANS architecture §3.4](https://datatracker.ietf.org/doc/draft-ietf-keytrans-architecture/)).
-  Witness signers are chosen by the operator and never compare state with
-  each other. Since step 1 below, an auditor can compare their published
-  checkpoints and detect a split after the fact. Nobody outside the signer set
-  can *refuse* a split checkpoint up front.
-- **No interoperable format.** Neither RFC 3161 tokens nor C2SP checkpoints.
+- **Outside checks are optional.** The operator chooses the receipt signers.
+  A client that wants an outside check must require signatures from witnesses
+  it trusts. An auditor can compare the views those witnesses publish.
+- **Receipt format.** Checkpoints use C2SP, but receipts are not RFC 3161 tokens.
 - **No traceable time.** A receipt time is only as good as an honest signer's
   clock. Qualified TSAs must keep UTC traceability, record loss of sync, and
   stop issuing when out of bounds
   ([ETSI EN 319 421 §7.7.2](https://www.etsi.org/deliver/etsi_en/319400_319499/319421/01.03.01_60/en_319421v010301p.pdf)).
-- **Log serving reads every leaf.** CT and Rekor moved to static tiles
-  (`tlog-tiles`, Static CT API) for this reason.
+- **No public entry bundles.** Witness serves hash tiles; it does not publish
+  a complete feed of receipt records.
 - **No long-term evidence or post-quantum plan.** Ed25519 receipts have no
   renewal path, unlike RFC 4998 evidence records.
 
@@ -60,7 +55,7 @@ Effort is a rough size for this codebase.
 | 1 | ✅ **Done (v0.10).** Publish each signer's latest signed checkpoint and have the auditor compare them (`--signer`). In v0.11, use `GET /<origin hash>/checkpoint` | Detects split views produced by the `2m−N` overlap: honest signers on the two sides would show different roots at comparable sizes | C2SP tlog-witness "monitor retrieval" endpoint; KEYTRANS §3.4 | Small |
 | 2 | ✅ **Done (v0.11).** Publish [C2SP checkpoint notes](../architecture/checkpoints.md) and accept signatures from external witnesses that a client can require | Brings in independent parties without trusting the operator's choice of signers | C2SP, Sigsum, Tessera witness policies | Medium |
 | 3 | ✅ **Done (v0.10).** Freshness rule: re-sign the current tree every `WITNESS_CHECKPOINT_REFRESH_SECS`; auditor and `--max-checkpoint-age` reject stale checkpoints | Detects a frozen log or withheld checkpoints (not withheld *entries*) | C2SP cosignature timestamps; witness monitor endpoint ("SHOULD NOT delay more than an hour") | Small |
-| 4 | **Tile-based log serving** (`tlog-tiles`) | Fixes the full-leaf scans; lets proofs be served from static storage/CDN | C2SP tlog-tiles, Static CT API, Rekor v2 | Medium |
+| 4 | ✅ **Done.** [Merkle hash tiles](../architecture/log-tiles.md) | Avoids full-leaf scans and lets clients build proofs from cacheable tiles | C2SP tlog-tiles, Static CT API, Rekor v2 | Medium |
 | 5 | **Signer clock evidence**: signers check their clocks against several Roughtime servers and record the result. Optionally, the receipt includes the signer's claimed accuracy (radius) | Turns "honest signer's clock" into a measured bound; detects a shared bad NTP source | Roughtime ([RFC 10049](https://www.rfc-editor.org/rfc/rfc10049.html), Experimental) | Medium |
 | 6 | **RFC 3161 output**: each signer, or the gateway as a TSA, issues RFC 3161 tokens alongside receipts | Standard tooling and counterparties that require TSA tokens. Does **not** by itself confer eIDAS qualified status | RFC 3161, RFC 5816 | Medium–large |
 | 7 | **Optional public anchoring of checkpoint roots** (for example OpenTimestamps) | Evidence that does not depend on any operator's keys, with coarse (hours) time. v0.9 removed a broad anchoring framework; this would be one narrow anchor | OpenTimestamps | Small–medium |
@@ -70,9 +65,9 @@ Ordering rationale: 1 and 3 were cheap and closed the most specific known gaps
 (split view now detectable, frozen log now visible) using parts Witness already
 had. Step 2 is the
 step that changes the trust model: it adds parties the operator does not
-choose, and it reuses an ecosystem instead of inventing one. Step 4 is needed
-before any serious volume. Steps 5–8 depend on which customers and
-jurisdictions matter.
+choose, and it reuses an ecosystem instead of inventing one. Step 4 makes
+proving a receipt's inclusion less expensive as the log grows. Steps 5–8
+depend on which customers and jurisdictions matter.
 
 ## When to use something else instead
 

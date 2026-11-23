@@ -188,6 +188,8 @@ one signature line for the log.
 for that size is replaced. The log signature is identical because the body is
 unchanged.
 
+Clients can also build proofs from public [Merkle hash tiles](log-tiles.md).
+
 ## Auditor and clients
 
 - `witness-auditor --signer <id>=<url>` reads each signer's monitoring

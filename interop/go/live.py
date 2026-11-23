@@ -10,6 +10,7 @@ import pathlib
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import tempfile
 import time
@@ -20,6 +21,7 @@ BASE = pathlib.Path(os.environ["INTEROP_TOOLS"]).resolve()
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--retain-state", action="store_true")
 parser.add_argument("--with-cli", action="store_true", help="Require built witness CLI")
+parser.add_argument("--with-tiles", action="store_true", help="Verify hash tiles and growth using Go")
 args = parser.parse_args()
 os.umask(0o077)
 STATE = pathlib.Path(tempfile.mkdtemp(prefix="witness-live-", dir=BASE))
@@ -181,6 +183,42 @@ def main():
         str(STATE / "note.txt"), log_vkey, external_vkey,
         cwd=ROOT / "interop/go",
     ))
+    if args.with_tiles:
+        content_hash = hashlib.sha256(b"isolated live interoperability").hexdigest()
+        job = json.loads(get(url + "/v1/attestations/" + content_hash))
+        a = job["attestation"]
+        if a["hash"] != content_hash or a["network_id"] != "interop":
+            raise RuntimeError("unexpected receipt identity")
+        # Independent protocol-v2 canonicalization, never sourced from a tile.
+        network_bytes = a["network_id"].encode()
+        canonical = (
+            bytes.fromhex(a["hash"]) + struct.pack("<Q", a["timestamp"])
+            + struct.pack("<I", len(network_bytes)) + network_bytes
+            + struct.pack("<QQ", a["sequence"], a["key_epoch"])
+        )
+        leaf = hashlib.sha256(b"witness/v2/leaf\0" + canonical).hexdigest()
+        old_size = int((STATE / "note.txt").read_text().splitlines()[1])
+        request = urllib.request.Request(
+            url + "/v1/attestations",
+            data=json.dumps({"hash": hashlib.sha256(b"tile growth").hexdigest()}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=5) as response:
+            if response.status != 202:
+                raise RuntimeError("growth submission failed")
+
+        def grown():
+            text = checkpoint()
+            if int(text.splitlines()[1]) <= old_size:
+                raise RuntimeError("waiting for tree growth")
+            return text
+
+        (STATE / "note-grown.txt").write_text(wait(grown))
+        print(run(
+            "go", "run", "-mod=readonly", "./cmd/verify-tiles", url,
+            str(STATE / "note.txt"), str(STATE / "note-grown.txt"),
+            log_vkey, external_vkey, "0", leaf, cwd=ROOT / "interop/go",
+        ))
     if args.with_cli:
         # Only public trust material is needed for local CLI verification.
         network["witnesses"][0].pop("auth_token")

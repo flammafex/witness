@@ -26,8 +26,10 @@ live in `witness-core`.
 - `src/node_client.rs` calls signer `/v1/sign`, `/add-checkpoint`, and
   `/health`. Keep the outbound HTTP client and DNS safeguards enabled.
 - `src/storage.rs` owns SQLite transactions, job leases, and log
-  reconstruction. Migrations are compiled in and forward-only. Use a
-  fresh database when moving from protocol v1 to v2.
+  batch closure; `src/storage/log_index.rs` indexes the closed log in the
+  batch write transaction and builds the index on first upgrade.
+- `src/log_proofs.rs` builds roots and proofs from indexed subtrees;
+  `src/server/tiles.rs` serves hash tiles covered by published checkpoints.
 
 ## Integration
 

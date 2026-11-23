@@ -47,6 +47,7 @@ use super::routes::HealthResponse;
         super::routes::verify_handler,
         super::routes::get_proof_bundle_handler,
         super::routes::get_checkpoint_text_handler,
+        super::tiles::get_tile_handler,
         super::routes::get_latest_checkpoint_handler,
         super::routes::get_checkpoint_at_size_handler,
         super::routes::get_consistency_handler,

@@ -6,15 +6,13 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time;
 use witness_core::{
-    log_signature,
-    merkle::{consistency_path, merkle_tree_hash},
-    receipt_leaf,
-    tlog_witness::AddCheckpointRequest,
+    log_signature, merkle::merkle_tree_hash, receipt_leaf, tlog_witness::AddCheckpointRequest,
     AttestationBatch, Checkpoint, NetworkConfig, NoteSignature, VerifiedKeyHistory, Vkey,
     SIG_TYPE_COSIGNATURE_V1,
 };
 
 use crate::epoch::epoch_secs;
+use crate::log_proofs;
 use crate::metrics;
 use crate::storage::{Storage, StoredCheckpoint};
 use crate::traits::{CheckpointError, WitnessClientTrait};
@@ -218,8 +216,9 @@ impl BatchManager {
     }
 
     async fn ensure_checkpoint(&self) -> anyhow::Result<()> {
-        // Avoid materializing the entire log if it already has a fresh checkpoint.
-        let tree_size = self.storage.get_closed_log_size(&self.config.id).await?;
+        let Some((tree_size, batch_id)) = self.storage.log_tip(&self.config.id).await? else {
+            return Ok(());
+        };
         if tree_size == 0 {
             return Ok(());
         }
@@ -234,45 +233,37 @@ impl BatchManager {
                 return Ok(());
             }
         }
-        let (leaves, batch_id) = self
-            .storage
-            .get_log_leaves_with_batch_id(&self.config.id)
-            .await?;
-        let snapshot_size = leaves.len() as u64;
-        anyhow::ensure!(
-            snapshot_size >= tree_size,
-            "Closed log size exceeds the number of available leaves"
-        );
-        if refreshing && snapshot_size != tree_size {
-            // Another manager appended after the size check. Let the next
-            // tick checkpoint the larger tree instead of refreshing it here.
+        if refreshing && self.storage.log_tip(&self.config.id).await? != Some((tree_size, batch_id))
+        {
+            // Prefer checkpointing the larger tree on the next tick to
+            // refreshing a snapshot that another manager has already extended.
             return Ok(());
         }
-        let batch_id = batch_id.context("Nonempty closed log has no leaves")?;
-        self.publish_checkpoint(&leaves, batch_id, latest.as_ref(), epoch_secs())
+        self.publish_checkpoint(tree_size, batch_id, latest.as_ref(), epoch_secs())
             .await
     }
 
-    /// Log-sign a checkpoint over `leaves`, collect cosignatures from the
+    /// Log-sign a checkpoint over the indexed prefix, collect cosignatures from the
     /// signers (threshold required) and external witnesses (best effort),
     /// verify the result as a client would, and store it.
     async fn publish_checkpoint(
         &self,
-        leaves: &[[u8; 32]],
+        tree_size: u64,
         batch_id: i64,
         previous: Option<&StoredCheckpoint>,
         now: u64,
     ) -> anyhow::Result<()> {
         let checkpoint = Checkpoint {
             origin: self.config.log.origin.clone(),
-            tree_size: leaves.len() as u64,
-            root_hash: merkle_tree_hash(leaves),
+            tree_size,
+            root_hash: log_proofs::root(&self.storage, &self.config.id, tree_size).await?,
         };
         if let Some(previous) = previous {
             // Never log-sign a tree that does not extend what was published.
-            let prefix = usize::try_from(previous.tree_size)?;
             anyhow::ensure!(
-                prefix <= leaves.len() && merkle_tree_hash(&leaves[..prefix]) == previous.root_hash,
+                previous.tree_size <= tree_size
+                    && log_proofs::root(&self.storage, &self.config.id, previous.tree_size).await?
+                        == previous.root_hash,
                 "Refusing to checkpoint size {}: the log does not extend the published checkpoint at size {}",
                 checkpoint.tree_size,
                 previous.tree_size
@@ -291,14 +282,7 @@ impl BatchManager {
                 let checkpoint = &checkpoint;
                 async move {
                     let result = self
-                        .request_cosignature(
-                            cosigner,
-                            checkpoint,
-                            unsigned_note,
-                            leaves,
-                            old_size,
-                            now,
-                        )
+                        .request_cosignature(cosigner, checkpoint, unsigned_note, old_size, now)
                         .await;
                     (cosigner, result)
                 }
@@ -401,11 +385,17 @@ impl BatchManager {
         cosigner: &Cosigner<'_>,
         checkpoint: &Checkpoint,
         unsigned_note: &str,
-        leaves: &[[u8; 32]],
         old_size: u64,
         now: u64,
     ) -> Result<NoteSignature, CheckpointError> {
-        let body = add_checkpoint_body(unsigned_note, leaves, old_size)?;
+        let body = add_checkpoint_body(
+            &self.storage,
+            &self.config.id,
+            unsigned_note,
+            checkpoint.tree_size,
+            old_size,
+        )
+        .await?;
         let response = match self
             .witness_client
             .add_checkpoint(cosigner.url, &body)
@@ -414,7 +404,14 @@ impl BatchManager {
             Err(CheckpointError::Conflict(size))
                 if size != old_size && size <= checkpoint.tree_size =>
             {
-                let retry = add_checkpoint_body(unsigned_note, leaves, size)?;
+                let retry = add_checkpoint_body(
+                    &self.storage,
+                    &self.config.id,
+                    unsigned_note,
+                    checkpoint.tree_size,
+                    size,
+                )
+                .await?;
                 self.witness_client
                     .add_checkpoint(cosigner.url, &retry)
                     .await?
@@ -463,16 +460,17 @@ impl BatchManager {
     }
 }
 
-fn add_checkpoint_body(
+async fn add_checkpoint_body(
+    storage: &Storage,
+    network_id: &str,
     unsigned_note: &str,
-    leaves: &[[u8; 32]],
+    tree_size: u64,
     old_size: u64,
 ) -> anyhow::Result<String> {
     let consistency_proof = if old_size == 0 {
         Vec::new()
     } else {
-        consistency_path(usize::try_from(old_size)?, leaves)
-            .context("checkpoint consistency proof bounds")?
+        log_proofs::consistency(storage, network_id, old_size, tree_size).await?
     };
     Ok(AddCheckpointRequest {
         old_size,
@@ -554,4 +552,33 @@ pub fn load_external_witnesses(
         });
     }
     Ok(witnesses)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn checkpoint_body_empty_prefix_needs_no_index() {
+        let storage = Storage::new("sqlite::memory:").await.unwrap();
+        let note = "example/log\n1\nroot\n\n";
+        let body = add_checkpoint_body(&storage, "missing", note, 1, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            body,
+            AddCheckpointRequest {
+                old_size: 0,
+                consistency_proof: Vec::new(),
+                checkpoint: note.to_owned(),
+            }
+            .format()
+        );
+        assert!(add_checkpoint_body(&storage, "missing", note, 1, 1)
+            .await
+            .is_err());
+        assert!(add_checkpoint_body(&storage, "missing", note, 1, 2)
+            .await
+            .is_err());
+    }
 }

@@ -129,7 +129,8 @@ pub fn hash_leaf(leaf: &[u8; 32]) -> [u8; 32] {
     h.finalize().into()
 }
 
-fn hash_internal(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+/// Combine two already-hashed child subtrees in RFC 9162 left-to-right order.
+pub fn hash_internal(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update([INTERNAL_PREFIX]);
     h.update(left);
