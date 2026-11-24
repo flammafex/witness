@@ -168,6 +168,19 @@ Public [log tiles](architecture/log-tiles.md) reveal the log's size and growth
 but do not list submitted hashes or receipt records. Someone who already has
 a receipt can use the tiles to verify that the log includes it.
 
+### Long-term evidence
+
+[Evidence records](architecture/evidence-records.md) add a time-stamp
+authority (TSA) and, later, custodians. A record shows that the document and
+signed receipt existed by the TSA's time, as far as the TSA is trusted. A
+dishonest or compromised TSA can issue false times; choose TSAs you would
+trust independently of the gateway. Custodians and verifiers configure their
+own TSA roots and Witness pin; certificates inside a record are never trusted
+on their own. A record must be renewed before its newest timestamp can no
+longer be verified; if every custodian misses that deadline, it cannot be
+repaired. CRLs are the only revocation evidence supported, and SHA-256 is
+assumed to stay collision-resistant.
+
 ### Admin compromise
 
 An attacker with an admin key/session, database access, or deployment

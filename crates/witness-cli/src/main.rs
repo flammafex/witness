@@ -3,7 +3,9 @@ mod commands;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-use commands::{get, keys, log, timestamp, verify, verify_proof, HistorySource, VerificationTrust};
+use commands::{
+    evidence, get, keys, log, timestamp, verify, verify_proof, HistorySource, VerificationTrust,
+};
 
 #[derive(Parser)]
 #[command(name = "witness")]
@@ -52,6 +54,12 @@ enum Commands {
         /// Output format: json or text
         #[arg(short, long, default_value = "text")]
         output: String,
+    },
+
+    /// Export portable timestamp evidence for a confirmed receipt
+    Evidence {
+        #[command(subcommand)]
+        command: evidence::EvidenceCommands,
     },
 
     /// Verify a signed attestation
@@ -177,6 +185,9 @@ async fn main() -> Result<()> {
         }
         Commands::Status { hash, output } => {
             get::run(&cli.gateway, &hash, &output).await?;
+        }
+        Commands::Evidence { command } => {
+            evidence::run(&cli.gateway, command).await?;
         }
         Commands::Verify {
             file,

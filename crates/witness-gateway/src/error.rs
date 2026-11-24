@@ -6,6 +6,7 @@ pub enum AppError {
     InvalidHash,
     InvalidConsistencyRange,
     NotFound,
+    NoEvidenceYet,
     InvalidSignature,
     InsufficientSignatures { got: usize, required: usize },
     InternalError,
@@ -47,6 +48,14 @@ impl IntoResponse for AppError {
                 "Expected 1 <= first <= second <= closed log size".to_string(),
             ),
             AppError::NotFound => (StatusCode::NOT_FOUND, "Attestation not found".to_string()),
+            AppError::NoEvidenceYet => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    [(axum::http::header::CACHE_CONTROL, "no-store")],
+                    Json(serde_json::json!({ "error": "No evidence yet for this hash" })),
+                )
+                    .into_response();
+            }
             AppError::InvalidSignature => {
                 (StatusCode::BAD_REQUEST, "Invalid signature".to_string())
             }

@@ -3,6 +3,7 @@
 pub mod checkpoint;
 pub mod crypto;
 pub mod error;
+pub mod evidence;
 pub mod keys;
 pub mod log;
 pub mod merkle;
@@ -27,6 +28,7 @@ pub use crypto::{
     sign_receipt, verify_receipt_signature, verify_signed_attestation, ReceiptVerification,
 };
 pub use error::{Result, WitnessError};
+pub use evidence::{DocumentEvidence, EvidencePackage, ReceiptEvidence, EVIDENCE_PACKAGE_FORMAT};
 pub use keys::{
     key_set_digest, verify_receipt_with_history, KeyHistory, KeySet, KeyTransition,
     KeyTransitionBody, LogCheckpointRef, Retirement, TransitionReason, VerifiedKeyHistory,

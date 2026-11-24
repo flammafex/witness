@@ -14,6 +14,7 @@ The `witness` CLI uses `http://localhost:8080` unless you set `--gateway`
 | `keys digest --network-config FILE` | Print the key-set digest used in a key transition. |
 | `keys vkeys --network-config FILE` | Print the public C2SP verifier keys for the log and its signers. |
 | `log checkpoint` | Fetch the latest signed checkpoint. |
+| `evidence export --hash HASH --out DIR` | Download an [evidence package](../operators/preserve-evidence.md) and write its records and receipt files. Does not verify them. |
 | `log consistency --first SIZE --second SIZE` | Fetch a consistency proof between two published checkpoints. |
 
 `verify` and `verify-proof` require exactly one of `--network-config FILE`

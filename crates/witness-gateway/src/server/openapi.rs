@@ -13,11 +13,11 @@ use utoipa::OpenApi;
 
 use witness_core::types::{AttestationJobResponse, AttestationJobStatus, CreateAttestationRequest};
 use witness_core::{
-    Attestation, CheckpointResponse, ConsistencyProof, KeyHistory, KeySet, KeyTransition,
-    KeyTransitionBody, LogCheckpointRef, LogConsistencyProof, LogInclusionProof, LogInfo,
-    NetworkConfigPublic, NetworkVerificationConfig, ProofBundle, SignatureScheme,
-    SignedAttestation, TimePolicy, TransitionReason, VerificationWitnessInfo, VerifyRequest,
-    VerifyResponse, WitnessSignature,
+    Attestation, CheckpointResponse, ConsistencyProof, DocumentEvidence, EvidencePackage,
+    KeyHistory, KeySet, KeyTransition, KeyTransitionBody, LogCheckpointRef, LogConsistencyProof,
+    LogInclusionProof, LogInfo, NetworkConfigPublic, NetworkVerificationConfig, ProofBundle,
+    ReceiptEvidence, SignatureScheme, SignedAttestation, TimePolicy, TransitionReason,
+    VerificationWitnessInfo, VerifyRequest, VerifyResponse, WitnessSignature,
 };
 
 use super::routes::HealthResponse;
@@ -46,6 +46,7 @@ use super::routes::HealthResponse;
         super::routes::get_attestation_handler,
         super::routes::verify_handler,
         super::routes::get_proof_bundle_handler,
+        super::routes::get_evidence_handler,
         super::routes::get_checkpoint_text_handler,
         super::tiles::get_tile_handler,
         super::routes::get_latest_checkpoint_handler,
@@ -78,6 +79,9 @@ use super::routes::HealthResponse;
             VerifyRequest,
             VerifyResponse,
             ProofBundle,
+            EvidencePackage,
+            DocumentEvidence,
+            ReceiptEvidence,
             CheckpointResponse,
             LogInfo,
             LogConsistencyProof,
@@ -91,6 +95,7 @@ use super::routes::HealthResponse;
         (name = "attestations", description = "Attestation lifecycle"),
         (name = "verify", description = "Gateway verification opinion"),
         (name = "proofs", description = "Merkle / proof bundle retrieval"),
+        (name = "evidence", description = "Evidence package export"),
         (name = "log", description = "C2SP checkpoints and RFC 9162 proofs"),
         (name = "events", description = "WebSocket event stream (see docs/asyncapi.yaml)")
     )

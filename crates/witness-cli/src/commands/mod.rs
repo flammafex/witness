@@ -1,3 +1,4 @@
+pub mod evidence;
 pub mod get;
 pub mod keys;
 pub mod log;

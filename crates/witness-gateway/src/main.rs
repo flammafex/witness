@@ -6,9 +6,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use witness_core::{KeyHistory, NetworkConfig};
+use witness_evidence::{EvidenceSources, TrustPolicy};
 use witness_gateway::{
     admin::AdminState,
     batch_manager::{load_external_witnesses, BatchManager, DEFAULT_CHECKPOINT_REFRESH_SECS},
+    evidence::{EvidenceBatcher, HttpFetch},
     job_policy::AttestationJobPolicy,
     log_key::load_log_key,
     metrics,
@@ -76,6 +78,9 @@ struct Args {
     #[arg(long, env = "WITNESS_CHECKPOINT_REFRESH_SECS", default_value_t = DEFAULT_CHECKPOINT_REFRESH_SECS)]
     checkpoint_refresh_secs: u64,
 
+    #[command(flatten)]
+    evidence: EvidenceArgs,
+
     /// Enable admin dashboard UI at /admin
     #[arg(long, default_value = "false")]
     admin_ui: bool,
@@ -139,6 +144,78 @@ struct Args {
         default_value = "10"
     )]
     read_rate_limit_burst: u32,
+}
+
+#[derive(clap::Args, Debug)]
+struct EvidenceArgs {
+    /// RFC 3161 authority URL; omit to disable evidence issuance and export.
+    #[arg(long, env = "WITNESS_TSA_URL")]
+    tsa_url: Option<String>,
+
+    /// PEM file containing the TSA trust anchor(s); required with --tsa-url.
+    #[arg(long, env = "WITNESS_TSA_TRUST_ANCHORS", requires = "tsa_url")]
+    tsa_trust_anchor: Option<PathBuf>,
+
+    /// Optional PEM file containing intermediate certificate(s) for the TSA.
+    #[arg(long, env = "WITNESS_TSA_INTERMEDIATES", requires = "tsa_url")]
+    tsa_intermediates: Option<PathBuf>,
+
+    /// Operator-configured CRL URL; repeatable (or comma-separated in the environment).
+    #[arg(
+        long,
+        env = "WITNESS_TSA_CRL_URLS",
+        value_delimiter = ',',
+        requires = "tsa_url"
+    )]
+    tsa_crl_url: Vec<String>,
+
+    /// Evidence batch interval in seconds; 0 disables issuance.
+    #[arg(long, env = "WITNESS_EVIDENCE_PERIOD_SECS", default_value_t = 600)]
+    evidence_period_secs: u64,
+
+    /// Maximum number of receipts (two objects each) reserved per evidence batch.
+    #[arg(long, env = "WITNESS_EVIDENCE_MAX_RECEIPTS", default_value = "5000", value_parser = clap::value_parser!(i64).range(1..))]
+    evidence_max_receipts: i64,
+}
+
+impl EvidenceArgs {
+    fn batcher(self, storage: Arc<Storage>) -> Result<Option<EvidenceBatcher>> {
+        let Some(tsa_url) = self.tsa_url else {
+            return Ok(None);
+        };
+        let fetch = Arc::new(HttpFetch::new(&tsa_url, &self.tsa_crl_url)?);
+        let path = self
+            .tsa_trust_anchor
+            .as_deref()
+            .context("--tsa-trust-anchor (WITNESS_TSA_TRUST_ANCHORS) is required with --tsa-url")?;
+        let anchors = load_certificates(path, "TSA trust anchors")?;
+        let intermediates = self
+            .tsa_intermediates
+            .as_deref()
+            .map(|path| load_certificates(path, "TSA intermediates").map(|certs| certs.anchors))
+            .transpose()?
+            .unwrap_or_default();
+        let policy = anchors.with_intermediates(intermediates.clone());
+        let sources = EvidenceSources {
+            intermediates,
+            crl_urls: self.tsa_crl_url,
+        };
+        Ok(Some(EvidenceBatcher::new(
+            storage,
+            tsa_url,
+            policy,
+            sources,
+            fetch,
+            self.evidence_max_receipts,
+        )?))
+    }
+}
+
+fn load_certificates(path: &std::path::Path, label: &str) -> Result<TrustPolicy> {
+    let input = std::fs::read(path)
+        .with_context(|| format!("failed to read {label} at {}", path.display()))?;
+    TrustPolicy::from_pem_or_der(&[input])
+        .with_context(|| format!("invalid {label} at {}", path.display()))
 }
 
 fn validate_signing_window(policy: AttestationJobPolicy, config: &NetworkConfig) -> Result<()> {
@@ -215,6 +292,13 @@ async fn main() -> Result<()> {
     let network_config = Arc::new(network_config);
     let storage = Arc::new(storage);
 
+    let evidence_period = Duration::from_secs(args.evidence.evidence_period_secs);
+    anyhow::ensure!(
+        Instant::now().checked_add(evidence_period).is_some(),
+        "--evidence-period-secs is too large"
+    );
+    let evidence_batcher = args.evidence.batcher(storage.clone())?;
+
     // Single broadcast channel shared by the confirmation workers (producer)
     // and the HTTP server (WebSocket subscribers).
     let (event_tx, _) = tokio::sync::broadcast::channel(256);
@@ -229,7 +313,8 @@ async fn main() -> Result<()> {
         args.global_rate_limit_per_minute.get(),
     )
     .with_event_sender(event_tx.clone())
-    .with_read_rate_limits(read_rate_limits);
+    .with_read_rate_limits(read_rate_limits)
+    .with_evidence(evidence_batcher.is_some());
     if let Some(path) = args.key_history {
         let file = std::fs::File::open(&path)
             .with_context(|| format!("Failed to open key history {}", path.display()))?;
@@ -333,6 +418,9 @@ async fn main() -> Result<()> {
 
     let cancel = tokio_util::sync::CancellationToken::new();
     let cancel_clone = cancel.clone();
+    let evidence_handle = evidence_batcher
+        .filter(|_| !evidence_period.is_zero())
+        .map(|batcher| tokio::spawn(batcher.run(evidence_period, cancel.clone())));
     let mut reconciler_handles = Vec::with_capacity(job_policy.workers);
     for _ in 0..job_policy.workers {
         let worker = AttestationWorker::new(
@@ -394,6 +482,11 @@ async fn main() -> Result<()> {
         )
         .await;
     cancel.cancel();
+    if let Some(handle) = evidence_handle {
+        if let Err(error) = handle.await {
+            tracing::warn!("Evidence batcher ended unexpectedly: {error}");
+        }
+    }
     for handle in reconciler_handles {
         if let Err(error) = handle.await {
             tracing::warn!("Attestation worker task ended unexpectedly: {error}");

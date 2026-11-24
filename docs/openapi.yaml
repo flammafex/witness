@@ -155,6 +155,32 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/NetworkConfigPublic'
+  /v1/evidence/{hash}:
+    get:
+      tags:
+      - evidence
+      summary: Export a completed evidence package. No trust is conferred by this response.
+      operationId: get_evidence_handler
+      parameters:
+      - name: hash
+        in: path
+        description: Hex-encoded SHA-256 hash (64 lowercase hex chars)
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Completed evidence package
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EvidencePackage'
+        '400':
+          description: Invalid hash format
+        '404':
+          description: Attestation not found or no evidence yet
+        '429':
+          description: Rate limited
   /v1/key-history:
     get:
       tags:
@@ -473,6 +499,45 @@ components:
           type: string
           description: SHA-256 hash to attest (hex encoded).
       additionalProperties: false
+    DocumentEvidence:
+      type: object
+      description: The evidence record for the client's document.
+      required:
+      - sha256
+      - evidence_record
+      properties:
+        evidence_record:
+          type: string
+          description: Base64-encoded DER RFC 4998 evidence record.
+        sha256:
+          type: string
+          description: The SHA-256 hash the client submitted, encoded as lowercase hex.
+      additionalProperties: false
+    EvidencePackage:
+      type: object
+      description: One document's evidence, as exported by the issuing gateway.
+      required:
+      - format
+      - document
+      - receipt
+      - key_history
+      properties:
+        document:
+          $ref: '#/components/schemas/DocumentEvidence'
+        format:
+          type: string
+          description: Always [`EVIDENCE_PACKAGE_FORMAT`].
+        key_history:
+          $ref: '#/components/schemas/KeyHistory'
+          description: The gateway's key history; authenticate it against your own pin.
+        proof_bundle:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/ProofBundle'
+            description: The Witness log proof, when the receipt is logged.
+        receipt:
+          $ref: '#/components/schemas/ReceiptEvidence'
+      additionalProperties: false
     HealthResponse:
       type: object
       description: Response body for `GET /health`.
@@ -689,6 +754,24 @@ components:
           - $ref: '#/components/schemas/LogInclusionProof'
         signed_attestation:
           $ref: '#/components/schemas/SignedAttestation'
+    ReceiptEvidence:
+      type: object
+      description: The exact signed receipt bytes and their evidence record.
+      required:
+      - content
+      - sha256
+      - evidence_record
+      properties:
+        content:
+          type: string
+          description: Base64-encoded exact bytes of the `SignedAttestation` JSON that was timestamped.
+        evidence_record:
+          type: string
+          description: Base64-encoded DER RFC 4998 evidence record.
+        sha256:
+          type: string
+          description: SHA-256 of the decoded `content` bytes, encoded as lowercase hex.
+      additionalProperties: false
     SignatureScheme:
       type: string
       description: Signature scheme used by the network. Ed25519 is the only accepted scheme.
@@ -790,6 +873,8 @@ tags:
   description: Gateway verification opinion
 - name: proofs
   description: Merkle / proof bundle retrieval
+- name: evidence
+  description: Evidence package export
 - name: log
   description: C2SP checkpoints and RFC 9162 proofs
 - name: events

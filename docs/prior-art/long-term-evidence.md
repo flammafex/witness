@@ -26,12 +26,14 @@ before the algorithms or keys they rely on become unsafe.
   preserves evidence that already exists. Renewal must happen in time and needs
   ongoing operation.
 
-## Compared with Witness v0.10
+## Compared with Witness
 
 Witness handles **key** change (signed transitions; old receipts after a
-compromise must be in the log at a trusted checkpoint). It has no answer for
-**algorithm** ageing: if Ed25519 or SHA-256 weakens, every receipt and
-checkpoint weakens with it. There is no post-quantum signature option.
+compromise must be in the log at a trusted checkpoint). Since v0.11 a gateway
+can also preserve receipts as RFC 4998
+[evidence records](../architecture/evidence-records.md), and any custodian can
+renew their timestamps before they expire. Hash-tree renewal (if SHA-256
+weakens) and post-quantum signatures are not supported yet.
 
 ## What Witness could borrow
 

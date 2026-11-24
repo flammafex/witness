@@ -35,15 +35,18 @@ Checked 2026-11-21. Witness column describes v0.10 (protocol v2).
 - **Outside checks are optional.** The operator chooses the receipt signers.
   A client that wants an outside check must require signatures from witnesses
   it trusts. An auditor can compare the views those witnesses publish.
-- **Receipt format.** Checkpoints use C2SP, but receipts are not RFC 3161 tokens.
+- **Receipt format.** Checkpoints use C2SP. Receipts themselves are not RFC
+  3161 tokens, although they can be preserved with RFC 3161 tokens from an
+  outside TSA.
 - **No traceable time.** A receipt time is only as good as an honest signer's
   clock. Qualified TSAs must keep UTC traceability, record loss of sync, and
   stop issuing when out of bounds
   ([ETSI EN 319 421 §7.7.2](https://www.etsi.org/deliver/etsi_en/319400_319499/319421/01.03.01_60/en_319421v010301p.pdf)).
 - **No public entry bundles.** Witness serves hash tiles; it does not publish
   a complete feed of receipt records.
-- **No long-term evidence or post-quantum plan.** Ed25519 receipts have no
-  renewal path, unlike RFC 4998 evidence records.
+- **Long-term evidence is partial.** Receipts can be preserved as renewable
+  RFC 4998 evidence records, but hash-tree renewal (needed if SHA-256
+  weakens), OCSP-only TSAs, and post-quantum signatures are not supported.
 
 ## Candidate next steps
 
@@ -57,9 +60,9 @@ Effort is a rough size for this codebase.
 | 3 | ✅ **Done (v0.10).** Freshness rule: re-sign the current tree every `WITNESS_CHECKPOINT_REFRESH_SECS`; auditor and `--max-checkpoint-age` reject stale checkpoints | Detects a frozen log or withheld checkpoints (not withheld *entries*) | C2SP cosignature timestamps; witness monitor endpoint ("SHOULD NOT delay more than an hour") | Small |
 | 4 | ✅ **Done.** [Merkle hash tiles](../architecture/log-tiles.md) | Avoids full-leaf scans and lets clients build proofs from cacheable tiles | C2SP tlog-tiles, Static CT API, Rekor v2 | Medium |
 | 5 | **Signer clock evidence**: signers check their clocks against several Roughtime servers and record the result. Optionally, the receipt includes the signer's claimed accuracy (radius) | Turns "honest signer's clock" into a measured bound; detects a shared bad NTP source | Roughtime ([RFC 10049](https://www.rfc-editor.org/rfc/rfc10049.html), Experimental) | Medium |
-| 6 | **RFC 3161 output**: each signer, or the gateway as a TSA, issues RFC 3161 tokens alongside receipts | Standard tooling and counterparties that require TSA tokens. Does **not** by itself confer eIDAS qualified status | RFC 3161, RFC 5816 | Medium–large |
+| 6 | ✅ **Done, as a client.** The gateway gets RFC 3161 tokens from a TSA the operator chooses and exports them in [evidence records](../architecture/evidence-records.md). Witness does not act as a TSA itself | Standard tooling and counterparties that require TSA tokens. Does **not** by itself confer eIDAS qualified status | RFC 3161, RFC 5816 | Medium–large |
 | 7 | **Optional public anchoring of checkpoint roots** (for example OpenTimestamps) | Evidence that does not depend on any operator's keys, with coarse (hours) time. v0.9 removed a broad anchoring framework; this would be one narrow anchor | OpenTimestamps | Small–medium |
-| 8 | **Post-quantum and long-term renewal**: add ML-DSA signatures (as C2SP recommends for cosignatures) and an ERS-style renewal of old receipts or checkpoint roots | Survives Ed25519 weakening; matches long-retention needs | C2SP cosignature v1.1.0, RFC 4998, BSI TR-ESOR | Large |
+| 8 | **Post-quantum and long-term renewal.** ✅ Timestamp renewal of RFC 4998 records by any custodian is done (`witness-custodian`). Still to do: hash-tree renewal and ML-DSA signatures | Survives Ed25519 weakening; matches long-retention needs | C2SP cosignature v1.1.0, RFC 4998, BSI TR-ESOR | Large |
 
 Ordering rationale: 1 and 3 were cheap and closed the most specific known gaps
 (split view now detectable, frozen log now visible) using parts Witness already

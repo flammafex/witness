@@ -27,13 +27,15 @@ forward-only SQL compiled in via `sqlx::migrate!`. See
 
 | Directory | Responsibility Summary | Detailed Map |
 |-----------|------------------------|--------------|
-| `crates/` | Seven-crate Rust workspace: core (trust root), node (signing), gateway (API/aggregation), cli (client), auditor (checkpoint audit), client (Rust SDK), core-wasm (WASM verifier). | [View Map](crates/codemap.md) |
+| `crates/` | Nine-crate Rust workspace: core (trust root), node (signing), gateway (API/aggregation), cli (client), auditor (checkpoint audit), client (Rust SDK), core-wasm (WASM verifier), evidence (RFC 3161/4998), custodian (evidence renewal). | [View Map](crates/codemap.md) |
 | `crates/witness-core/` | Wire types, Ed25519 signing and verification, RFC 9162 Merkle proofs, key history, and proof bundle verification. No network I/O or key custody. | [View Map](crates/witness-core/codemap.md) |
 | `crates/witness-node/` | Signing service with clock checks, persistent checkpoint state, and C2SP witness endpoints. | [View Map](crates/witness-node/codemap.md) |
 | `crates/witness-gateway/` | Main binary: public HTTP API, bounded admission and deduplication, read rate limiting, durable workers, C2SP checkpoint publication, admin/metrics/authenticated WebSocket, SSRF-safe outbound HTTP. | [View Map](crates/witness-gateway/codemap.md) |
 | `crates/witness-cli/` | `witness` binary: submits hashes, polls jobs, and locally verifies receipts, log proofs, and key history. | [View Map](crates/witness-cli/codemap.md) |
 | `crates/witness-auditor/` | Independent RFC 9162 log monitor: verifies checkpoints using epoch keys from authenticated history, checks consistency, and saves accepted checkpoints and failures in SQLite. No signing. | [View Map](crates/witness-auditor/codemap.md) |
 | `crates/witness-client/` | Rust SDK: typed keyless HTTP client for the attestation/read surface with optional WebSocket push and local verification wrappers over `witness-core`. | — |
+| `crates/witness-evidence/` | RFC 3161 time-stamp requests and token checks, CRL evidence, and RFC 4998 evidence records (create, renew, verify). Test-only TSA behind the `test-tsa` feature. No network access of its own. | — |
+| `crates/witness-custodian/` | `witness-custodian` binary: imports evidence packages under independent trust settings, renews them through a chosen TSA, and exports them. Own SQLite database. | — |
 | `crates/witness-core-wasm/` | WASM verifier: compiles `witness-core` verification functions to `wasm32-unknown-unknown`, backing the TypeScript SDK from the single trust root. | — |
 | `configs/` | Deployment + access-control config: `server/nginx.conf` reverse proxy with per-route IP allowlists (compensating control for gateway `CorsLayer::permissive()`), plus root Docker/compose/entrypoint assets. | [View Map](configs/codemap.md) |
 | `examples/` | Runnable example networks covering the standard 3-signer, dual/triple gateway variants via a uniform setup → start → demo → stop lifecycle. | [View Map](examples/codemap.md) |
@@ -47,6 +49,7 @@ forward-only SQL compiled in via `sqlx::migrate!`. See
 3. The gateway collects and checks signer signatures and `signed_at` values until the threshold is met.
 4. The gateway builds RFC 9162 trees and signs C2SP checkpoint notes with its log key. Signers check its signature and consistency with their saved state before adding signatures.
 5. Clients verify receipts and optional log inclusion against pinned keys and authenticated key history; the auditor independently checks checkpoint consistency.
+6. Optionally, the gateway timestamps receipts through an outside TSA and exports RFC 4998 evidence records; `witness-custodian` imports and renews them (see `docs/architecture/evidence-records.md`).
 
 ## Security-Sensitive Areas (flag before modifying)
 
@@ -59,3 +62,4 @@ forward-only SQL compiled in via `sqlx::migrate!`. See
 - Signer clock checks and checkpoint state — `witness-node/src/{clock,checkpoint}.rs`
 - Database migrations (forward-only) — `crates/*/migrations/`
 - `CorsLayer::permissive()` on the gateway router
+- Time-stamp token, certificate path, and CRL checks; evidence record verification — `witness-evidence/src/{token,validation,record}.rs`

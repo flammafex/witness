@@ -1,0 +1,34 @@
+[package]
+name = "witness-custodian"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Imports, preserves, and renews Witness evidence records"
+repository.workspace = true
+homepage.workspace = true
+keywords = ["timestamp", "rfc4998", "evidence-record", "preservation"]
+categories = ["cryptography", "command-line-utilities"]
+
+[[bin]]
+name = "witness-custodian"
+path = "src/main.rs"
+
+[dependencies]
+witness-core.workspace = true
+witness-evidence.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+sqlx = { workspace = true, features = ["migrate"] }
+anyhow.workspace = true
+clap.workspace = true
+hex.workspace = true
+der.workspace = true
+x509-cert.workspace = true
+async-trait.workspace = true
+
+[dev-dependencies]
+witness-evidence = { workspace = true, features = ["test-tsa"] }
+ed25519-dalek.workspace = true

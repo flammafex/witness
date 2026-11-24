@@ -16,6 +16,7 @@ use witness_core::{
 use crate::epoch::epoch_secs;
 use crate::job_policy::AttestationJobPolicy;
 
+pub(crate) mod evidence;
 mod log_index;
 
 /// A published checkpoint: the exact signed note plus the fields the gateway
@@ -1904,7 +1905,7 @@ mod tests {
                 .fetch_all(&storage.pool)
                 .await
                 .unwrap();
-        assert_eq!(migrations, [1, 2, 3, 4]);
+        assert_eq!(migrations, [1, 2, 3, 4, 5]);
 
         for table in [
             "attestations",
@@ -1917,6 +1918,8 @@ mod tests {
             "log_tips",
             "log_positions",
             "log_nodes",
+            "evidence_batches",
+            "evidence_objects",
         ] {
             let exists: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -1955,6 +1958,7 @@ mod tests {
             ("index", "idx_attestation_jobs_due"),
             ("index", "idx_batch_attestations_hash"),
             ("index", "idx_checkpoints_batch_id"),
+            ("index", "idx_evidence_batches_unfinished"),
             ("trigger", "attestations_status_insert"),
             ("trigger", "attestations_status_update"),
         ] {

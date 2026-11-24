@@ -3,6 +3,7 @@ pub mod batch_manager;
 pub mod dns_resolver;
 pub mod epoch;
 pub mod error;
+pub mod evidence;
 pub mod http_client;
 pub mod job_policy;
 pub mod log_key;

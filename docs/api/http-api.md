@@ -21,6 +21,7 @@ the request and response schemas.
 | `GET` | `/v1/log/checkpoint/{tree_size}` | Checkpoint at a published size, in the same JSON wrapper. |
 | `GET` | `/v1/log/consistency?first=SIZE&second=SIZE` | Proof that the first tree is a prefix of the second. Both sizes must be published. |
 | `GET` | `/v1/log/proof?hash=HASH&tree_size=SIZE` | Inclusion proof for the receipt leaf at the given published size. |
+| `GET` | `/v1/evidence/{hash}` | [Evidence package](../architecture/evidence-records.md#export-package) for a receipt, once its batch is complete; `404` before that or when issuance is off. |
 
 An authenticated WebSocket at `/ws/events` broadcasts confirmed
 attestations only. It is disabled without a configured token.

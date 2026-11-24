@@ -40,7 +40,7 @@ pub use verify::{
 // Re-export the wire types used across the public surface for convenience.
 pub use witness_core::types::{AttestationJobResponse, AttestationJobStatus};
 pub use witness_core::{
-    receipt_leaf, Attestation, AttestationEvent, KeyHistory, LogConsistencyProof,
+    receipt_leaf, Attestation, AttestationEvent, EvidencePackage, KeyHistory, LogConsistencyProof,
     LogInclusionProof, NetworkConfigPublic, NetworkVerificationConfig, ProofBundle,
     ProofBundleVerification, ReceiptVerification, SignedAttestation, VerifiedCheckpoint,
     VerifiedKeyHistory, VerifyResponse, WitnessPolicy,

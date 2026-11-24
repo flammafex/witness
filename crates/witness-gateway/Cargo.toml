@@ -27,6 +27,7 @@ openapi = ["witness-core/openapi", "dep:utoipa"]
 
 [dependencies]
 witness-core.workspace = true
+witness-evidence.workspace = true
 utoipa = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
@@ -58,3 +59,4 @@ zeroize.workspace = true
 
 [dev-dependencies]
 tokio-tungstenite.workspace = true
+witness-evidence = { workspace = true, features = ["test-tsa"] }

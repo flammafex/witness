@@ -52,6 +52,10 @@ was logged (check that with `--require-log-inclusion`). See
   (default 60).
 - **Cacheable log tiles:** clients can build proofs from public
   [hash tiles](docs/architecture/log-tiles.md) without downloading receipts.
+- **Long-term evidence:** optionally timestamp receipts through an outside
+  time-stamp authority and export standard
+  [evidence records](docs/architecture/evidence-records.md) that another
+  operator can import and renew with `witness-custodian`.
 - **Request limits:** built-in per-IP and global limits, plus access rules at
   your reverse proxy.
 - **Separate checkpoint monitor:** `witness-auditor` checks that each new
@@ -174,6 +178,7 @@ witness config
 | `GET` | `/v1/bundle/:hash` | Receipt plus inclusion proof under the latest signed checkpoint (once logged) |
 | `GET` | `/checkpoint` | Latest checkpoint as a plain-text signed note |
 | `GET` | `/tile/{level}/{index}[.p/{width}]` | C2SP Merkle hash tile (binary) |
+| `GET` | `/v1/evidence/{hash}` | Long-term evidence package for a receipt |
 | `GET` | `/v1/log/checkpoint` | Latest signed checkpoint, wrapped in JSON |
 | `GET` | `/v1/log/proof?hash=&tree_size=` | Inclusion proof for a receipt |
 | `GET` | `/v1/log/consistency?first=&second=` | Consistency proof between two checkpoints |

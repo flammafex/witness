@@ -10,6 +10,8 @@ This section is for operators of gateways and signing servers:
 
 - [Run a signing server](run-a-witness.md) — operate one signing node.
 - [Run a gateway](run-a-gateway.md) — operate the public API and aggregator.
+- [Preserve evidence](preserve-evidence.md) — issue long-term evidence
+  records, and import and renew them as a custodian.
 - [Key management](key-management.md) — protect signing keys and bearer
   credentials.
 - [Monitoring](monitoring.md) — health, metrics, logs, and incidents.

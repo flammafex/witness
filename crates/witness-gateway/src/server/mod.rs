@@ -137,6 +137,7 @@ struct CoreState {
     storage: Arc<Storage>,
     event_tx: broadcast::Sender<AttestationEvent>,
     ws_auth_token: Option<Arc<str>>,
+    evidence_enabled: bool,
 }
 
 /// State for the `/v1` GET rate-limit middleware. A `None` limiter means that
@@ -204,6 +205,7 @@ pub struct GatewayServer {
     event_sender: Option<broadcast::Sender<AttestationEvent>>,
     read_rate_limits: ReadRateLimits,
     key_history: Option<(Arc<KeyHistory>, Arc<VerifiedKeyHistory>)>,
+    evidence_enabled: bool,
 }
 
 impl GatewayServer {
@@ -251,6 +253,7 @@ impl GatewayServer {
             event_sender: None,
             read_rate_limits: ReadRateLimits::default(),
             key_history: None,
+            evidence_enabled: false,
         }
     }
 
@@ -264,6 +267,12 @@ impl GatewayServer {
     /// Override the `/v1` GET read rate limits.
     pub fn with_read_rate_limits(mut self, limits: ReadRateLimits) -> Self {
         self.read_rate_limits = limits;
+        self
+    }
+
+    /// Serve completed evidence batches. Off by default.
+    pub fn with_evidence(mut self, enabled: bool) -> Self {
+        self.evidence_enabled = enabled;
         self
     }
 
@@ -315,6 +324,7 @@ impl GatewayServer {
             storage: self.storage.clone(),
             event_tx: event_tx.clone(),
             ws_auth_token: self.ws_auth_token.clone(),
+            evidence_enabled: self.evidence_enabled,
         };
 
         let attestation_state = AttestationState {
@@ -368,6 +378,10 @@ impl GatewayServer {
             .route(
                 "/v1/bundle/:hash",
                 get(self::routes::get_proof_bundle_handler),
+            )
+            .route(
+                "/v1/evidence/:hash",
+                get(self::routes::get_evidence_handler),
             )
             .route(
                 "/checkpoint",
@@ -501,11 +515,12 @@ async fn read_rate_limit_middleware(
     request: Request,
     next: Next,
 ) -> Response {
-    // A tile HEAD executes the same database lookups as GET. Meter both,
-    // without changing the method handling of the existing routes.
+    // Tile and evidence HEADs execute the same work as GET. Meter both
+    // without changing the method handling of the other routes.
     let path = request.uri().path();
-    let is_tile_head = request.method() == Method::HEAD && path.starts_with("/tile/");
-    if request.method() != Method::GET && !is_tile_head {
+    let metered_head = request.method() == Method::HEAD
+        && (path.starts_with("/tile/") || path.starts_with("/v1/evidence/"));
+    if request.method() != Method::GET && !metered_head {
         return next.run(request).await;
     }
 

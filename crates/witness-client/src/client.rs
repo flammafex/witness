@@ -6,8 +6,9 @@ use reqwest::{Client, RequestBuilder, StatusCode};
 use serde::de::{DeserializeOwned, Error as _};
 use witness_core::types::{AttestationJobResponse, AttestationJobStatus, CreateAttestationRequest};
 use witness_core::{
-    ConsistencyProof, KeyHistory, LogConsistencyProof, LogInclusionProof, NetworkConfigPublic,
-    NetworkVerificationConfig, ProofBundle, SignedAttestation, VerifyRequest, VerifyResponse,
+    ConsistencyProof, EvidencePackage, KeyHistory, LogConsistencyProof, LogInclusionProof,
+    NetworkConfigPublic, NetworkVerificationConfig, ProofBundle, SignedAttestation, VerifyRequest,
+    VerifyResponse, EVIDENCE_PACKAGE_FORMAT,
 };
 
 use crate::error::{Error, Result};
@@ -326,6 +327,32 @@ impl WitnessClient {
         let bundle: ProofBundle = self.send_json(req, true).await?;
         crate::verify::check_hash(&bundle.signed_attestation, hash)?;
         Ok(bundle)
+    }
+
+    /// Fetch a completed evidence package (`GET /v1/evidence/{hash}`).
+    ///
+    /// Checks the package format and requested document hash, but does not
+    /// verify the evidence records, receipt, or proof bundle.
+    pub async fn evidence(&self, hash: [u8; 32]) -> Result<EvidencePackage> {
+        let path = format!("/v1/evidence/{}", Self::hash_path(&hash));
+        let package: EvidencePackage = self
+            .send_json(self.client.get(self.url(&path)), true)
+            .await?;
+        if package.format != EVIDENCE_PACKAGE_FORMAT {
+            return Err(Error::ResponseMismatch {
+                reason: "unsupported evidence package format".to_owned(),
+            });
+        }
+        if package.document.sha256 != hash {
+            return Err(Error::ResponseMismatch {
+                reason: format!(
+                    "evidence document hash {} does not match requested hash {}",
+                    Self::hash_path(&package.document.sha256),
+                    Self::hash_path(&hash)
+                ),
+            });
+        }
+        Ok(package)
     }
 
     /// Check gateway health (`{"status":"ok"}`).

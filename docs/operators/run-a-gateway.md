@@ -21,6 +21,7 @@ The gateway's relevant flags are:
 | `--key-history` (`WITNESS_KEY_HISTORY`) | none | Signed key history file, needed after the first key change |
 | `--log-key` (`WITNESS_LOG_KEY_FILE`) | none | Private log key file. Required unless batching is disabled |
 | `--external-witnesses` (`WITNESS_EXTERNAL_WITNESSES`) | none | JSON file listing optional independent C2SP witnesses |
+| `--tsa-url` and related flags | off | Issue long-term evidence records through an RFC 3161 time-stamp authority; see [Preserve evidence](preserve-evidence.md) |
 | `--host` | `127.0.0.1` | Listen interface |
 | `--port` | `8080` | HTTP listen port |
 | `--database` | `gateway.db` | SQLite path |

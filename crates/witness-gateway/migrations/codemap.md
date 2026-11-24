@@ -33,8 +33,6 @@ batches, checkpoints, and durable lease-based jobs.
 - Replaces the old checkpoint table with `checkpoints`, which holds the
   signed note, root, tree size, key epoch, and freshness time.
 
-## Flow
-
 ### 0004_log_index.sql
 - Adds per-network append tips, indexed receipt positions and hash-only complete
   binary subtrees at every height (`log_nodes` uses a `WITHOUT ROWID` composite
@@ -43,6 +41,13 @@ batches, checkpoints, and durable lease-based jobs.
   checking historical batch and checkpoint roots before publishing the index.
 - The readiness marker commits with the entire rebuild; a failed rebuild can
   be retried without exposing a partial index. New nodes commit with each batch.
+
+### 0005_evidence.sql
+- Adds evidence batches (root, stored TSA request and nonce, token as issued,
+  frozen token with CRLs, state) and evidence objects (document and receipt
+  per receipt, leaf position, exact receipt bytes).
+
+## Flow
 
 1. **Startup**: `Storage::new` opens the pool with WAL + busy timeout →
    `Storage::migrate` runs pending migrations and records them in

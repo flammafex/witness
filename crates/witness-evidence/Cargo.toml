@@ -1,0 +1,45 @@
+[package]
+name = "witness-evidence"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "RFC 3161 time-stamp tokens and RFC 4998 evidence records for Witness"
+repository.workspace = true
+homepage.workspace = true
+keywords = ["timestamp", "rfc3161", "rfc4998", "evidence-record"]
+categories = ["cryptography"]
+
+[features]
+default = []
+# Test-only time-stamp authority and certificate authority. Never enable in
+# production builds: it signs tokens with any requested time.
+test-tsa = ["dep:rcgen", "dep:p256", "cms/builder", "sha2/oid", "dep:axum", "dep:tokio", "dep:clap"]
+
+[[bin]]
+name = "witness-test-tsa"
+path = "src/bin/witness-test-tsa.rs"
+required-features = ["test-tsa"]
+
+[dependencies]
+der.workspace = true
+cms.workspace = true
+x509-cert.workspace = true
+x509-tsp.workspace = true
+spki.workspace = true
+const-oid.workspace = true
+rustls-webpki.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+rand.workspace = true
+url.workspace = true
+rcgen = { workspace = true, optional = true }
+p256 = { workspace = true, optional = true }
+axum = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+clap = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio.workspace = true

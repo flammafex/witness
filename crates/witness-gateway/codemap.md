@@ -23,6 +23,7 @@ live in `witness-core`.
   `409` it retries once with a proof from the reported size.
 - `src/log_key.rs` reads the gateway's private log key and checks that it
   matches the public key in `network.json`.
+- `src/evidence/` issues evidence batches through the configured TSA (reserve, timestamp, complete) and holds the TSA/CRL HTTP client, which only contacts configured URLs. `src/storage/evidence.rs` stores batches and objects (migration `0005`).
 - `src/node_client.rs` calls signer `/v1/sign`, `/add-checkpoint`, and
   `/health`. Keep the outbound HTTP client and DNS safeguards enabled.
 - `src/storage.rs` owns SQLite transactions, job leases, and log

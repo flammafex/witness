@@ -14,7 +14,8 @@ use axum::{
 use witness_client::{Error, PollConfig, WitnessClient};
 use witness_core::types::{AttestationJobResponse, AttestationJobStatus};
 use witness_core::{
-    Attestation, NetworkConfig, SignedAttestation, VerifyRequest, VerifyResponse, WitnessInfo,
+    Attestation, DocumentEvidence, EvidencePackage, KeyHistory, NetworkConfig, ReceiptEvidence,
+    SignedAttestation, VerifyRequest, VerifyResponse, WitnessInfo, EVIDENCE_PACKAGE_FORMAT,
 };
 
 const HASH: [u8; 32] = [7u8; 32];
@@ -114,6 +115,50 @@ async fn spawn_server(app: Router) -> String {
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     format!("http://{address}")
+}
+
+#[tokio::test]
+async fn evidence_get_preserves_receipt_bytes_and_binds_response_to_requested_hash() {
+    let package = EvidencePackage {
+        format: EVIDENCE_PACKAGE_FORMAT.into(),
+        document: DocumentEvidence {
+            sha256: HASH,
+            evidence_record: vec![1, 2, 3],
+        },
+        receipt: ReceiptEvidence {
+            content: b"{  }\n".to_vec(),
+            sha256: [5; 32],
+            evidence_record: vec![4, 5, 6],
+        },
+        proof_bundle: None,
+        key_history: KeyHistory::single(sample_network().verification_config().unwrap()),
+    };
+    let url = spawn_server(Router::new().route(
+        "/v1/evidence/:hash",
+        get(move |Path(hash): Path<String>| {
+            let package = package.clone();
+            async move {
+                if hash == hex::encode([0; 32]) {
+                    return (StatusCode::NOT_FOUND, "no evidence yet").into_response();
+                }
+                Json(package).into_response()
+            }
+        }),
+    ))
+    .await;
+    let client = WitnessClient::new(&url).unwrap();
+    assert_eq!(
+        client.evidence(HASH).await.unwrap().receipt.content,
+        b"{  }\n"
+    );
+    assert!(matches!(
+        client.evidence([1; 32]).await,
+        Err(Error::ResponseMismatch { .. })
+    ));
+    assert!(matches!(
+        client.evidence([0; 32]).await,
+        Err(Error::NotFound(body)) if body == "no evidence yet"
+    ));
 }
 
 fn fast_poll() -> PollConfig {

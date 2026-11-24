@@ -65,6 +65,7 @@ nav:
       - Protocol v2: architecture/protocol-v2.md
       - Checkpoints (C2SP): architecture/checkpoints.md
       - Log tiles: architecture/log-tiles.md
+      - Evidence records: architecture/evidence-records.md
       - Verification model: architecture/verification-model.md
       - Deployment modes: architecture/deployment-modes.md
   - Verification:
@@ -78,6 +79,7 @@ nav:
       - Overview: operators/index.md
       - Run a signing server: operators/run-a-witness.md
       - Run a gateway: operators/run-a-gateway.md
+      - Preserve evidence: operators/preserve-evidence.md
       - Key management: operators/key-management.md
       - Monitoring: operators/monitoring.md
       - Backups: operators/backups.md

@@ -10,8 +10,9 @@ use axum::{
 };
 use witness_core::types::{AttestationJobResponse, AttestationJobStatus, CreateAttestationRequest};
 use witness_core::{
-    CheckpointResponse, ConsistencyProof, KeyHistory, LogConsistencyProof, LogInclusionProof,
-    NetworkConfigPublic, ProofBundle, VerifyRequest, VerifyResponse,
+    CheckpointResponse, ConsistencyProof, EvidencePackage, KeyHistory, LogConsistencyProof,
+    LogInclusionProof, NetworkConfigPublic, ProofBundle, VerifyRequest, VerifyResponse,
+    EVIDENCE_PACKAGE_FORMAT,
 };
 
 // Types referenced only by the (feature-gated) `#[utoipa::path]` annotations.
@@ -208,18 +209,71 @@ pub(super) async fn get_proof_bundle_handler(
         .get_attestation(&hash_array)
         .await?
         .ok_or(AppError::NotFound)?;
-    let log_inclusion = match state
+    let log_inclusion = latest_log_inclusion(&state, &hash_array).await?;
+    Ok(Json(ProofBundle {
+        signed_attestation,
+        log_inclusion,
+    }))
+}
+
+async fn latest_log_inclusion(
+    state: &CoreState,
+    hash: &[u8; 32],
+) -> Result<Option<LogInclusionProof>, AppError> {
+    match state
         .storage
         .get_latest_checkpoint(&state.config.id)
         .await?
     {
-        Some(checkpoint) => build_log_inclusion(&state, &hash_array, checkpoint).await?,
+        Some(checkpoint) => build_log_inclusion(state, hash, checkpoint).await,
+        None => Ok(None),
+    }
+}
+
+/// Export a completed evidence package. No trust is conferred by this response.
+#[cfg_attr(feature = "openapi", utoipa::path(
+    get,
+    path = "/v1/evidence/{hash}",
+    tag = "evidence",
+    params(
+        ("hash" = String, Path, description = "Hex-encoded SHA-256 hash (64 lowercase hex chars)")
+    ),
+    responses(
+        (status = 200, description = "Completed evidence package", body = EvidencePackage),
+        (status = 400, description = "Invalid hash format"),
+        (status = 404, description = "Attestation not found or no evidence yet"),
+        (status = 429, description = "Rate limited")
+    )
+))]
+pub(super) async fn get_evidence_handler(
+    State(state): State<CoreState>,
+    axum::extract::Path(hash): axum::extract::Path<String>,
+) -> Result<Json<EvidencePackage>, AppError> {
+    let hash = decode_hash(&hash)?;
+    if !state.evidence_enabled {
+        return Err(AppError::NoEvidenceYet);
+    }
+    let Some((document, receipt)) = state.storage.evidence_records(&hash).await? else {
+        return Err(if state.storage.has_confirmed_receipt(&hash).await? {
+            AppError::NoEvidenceYet
+        } else {
+            AppError::NotFound
+        });
+    };
+    let proof_bundle = match latest_log_inclusion(&state, &hash).await? {
+        Some(inclusion) => Some(ProofBundle {
+            signed_attestation: serde_json::from_slice(&receipt.content)
+                .map_err(anyhow::Error::from)?,
+            log_inclusion: Some(inclusion),
+        }),
         None => None,
     };
-
-    Ok(Json(ProofBundle {
-        signed_attestation,
-        log_inclusion,
+    Ok(Json(EvidencePackage {
+        format: EVIDENCE_PACKAGE_FORMAT.to_owned(),
+        document,
+        receipt,
+        proof_bundle,
+        key_history: (*state.key_history).clone(),
     }))
 }
 

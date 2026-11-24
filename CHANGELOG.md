@@ -7,6 +7,14 @@ stable API policy is published.
 
 ## Unreleased (v0.11)
 
+- **Long-term evidence records.** A gateway can timestamp each receipt's
+  document hash and signed receipt through an RFC 3161 time-stamp authority
+  and export standard RFC 4998 evidence records with the certificates and
+  CRLs needed to check them later. The new `witness-custodian` imports those
+  records under its own trust settings and renews them through another
+  authority, so evidence survives the issuing operator. Records validate with
+  the European Commission's DSS library; `interop/evidence/handoff.sh` runs
+  the complete handoff. New migration `0005`; issuance is off by default.
 - **Cacheable log tiles.** The gateway serves C2SP Merkle hash tiles and uses
   a SQLite index to build proofs and checkpoints without rereading the whole
   log. Receipt records are not published as entry bundles.
