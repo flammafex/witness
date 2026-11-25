@@ -105,6 +105,24 @@ Alert on any anomaly. Require inclusion for receipts that must be logged: the
 auditor cannot prove the log is complete, only that it is alive and that the
 signers saw the same history.
 
+### Evidence records
+
+When the gateway issues [evidence records](preserve-evidence.md), it also
+reports:
+
+| Metric | Meaning |
+| --- | --- |
+| `witness_evidence_batches{state}` | Batches waiting for a token (`reserved`), waiting for a CRL (`timestamped`), and published (`complete`). |
+| `witness_evidence_oldest_unfinished_age_seconds` | Age of the oldest batch that is not yet published (`0` when none). |
+| `witness_evidence_receipts_waiting` | Confirmed receipts whose records are not yet published. |
+| `witness_evidence_last_complete_timestamp_seconds` | When a batch was last published. |
+| `witness_evidence_failures_total{stage}` | Failed token requests (`timestamp`), failed completions (`complete`), and checks that found no new enough CRL yet (`pending`). |
+
+A reasonable alert is an unfinished batch older than the TSA's CRL publishing
+interval plus a few batch periods. For custodians, alert when
+`witness-custodian renew` exits non-zero or `watch` logs an error-level
+summary: a record is overdue or expired, or a renewal failed.
+
 ## Common operational symptoms
 
 If startup reports a missing witness `auth_token`, every witness entry in

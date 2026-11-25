@@ -3844,6 +3844,8 @@ dependencies = [
  "serde_json",
  "sqlx",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "witness-core",
  "witness-evidence",
  "x509-cert",

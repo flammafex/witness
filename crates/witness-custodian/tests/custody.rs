@@ -13,7 +13,8 @@ use witness_core::{
     SignedAttestation, TimePolicy, VerificationWitnessInfo, EVIDENCE_PACKAGE_FORMAT,
 };
 use witness_custodian::{
-    Custodian, ImportOutcome, RenewOptions, RenewalStatus, DEFAULT_MARGIN_DAYS,
+    Custodian, ImportOutcome, RecordState, RenewOptions, RenewalStatus, DEFAULT_MARGIN_DAYS,
+    OVERDUE_AFTER_SECONDS,
 };
 use witness_evidence::{
     record, sha256,
@@ -653,4 +654,104 @@ async fn cas_conflict_rolls_back_both_records_and_retry_reuses_frozen_token() {
         record::renewal_leaf(&renewed.receipt.evidence_record).unwrap(),
         sha256(&frozen)
     );
+}
+
+/// A TSA that is down.
+struct DownFetch;
+
+#[async_trait::async_trait]
+impl Fetch for DownFetch {
+    async fn get(&self, _url: &str) -> witness_evidence::Result<Vec<u8>> {
+        Err(EvidenceError::Fetch("connection refused".into()))
+    }
+
+    async fn post_timestamp_query(
+        &self,
+        _url: &str,
+        _request_der: &[u8],
+    ) -> witness_evidence::Result<Vec<u8>> {
+        Err(EvidenceError::Fetch("connection refused".into()))
+    }
+}
+
+#[test]
+fn record_states_change_at_due_overdue_and_expiry_times() {
+    let (due, expires) = (1_000, 1_000 + 30 * 86_400);
+    assert_eq!(RecordState::at(due - 1, due, expires), RecordState::Ok);
+    assert_eq!(RecordState::at(due, due, expires), RecordState::Due);
+    let overdue = due + OVERDUE_AFTER_SECONDS;
+    assert_eq!(RecordState::at(overdue - 1, due, expires), RecordState::Due);
+    assert_eq!(RecordState::at(overdue, due, expires), RecordState::Overdue);
+    assert_eq!(
+        RecordState::at(expires - 1, due, expires),
+        RecordState::Overdue
+    );
+    assert_eq!(RecordState::at(expires, due, expires), RecordState::Expired);
+    assert!(!RecordState::Due.needs_attention());
+    assert!(RecordState::Overdue.needs_attention());
+    assert!(RecordState::Expired.needs_attention());
+}
+
+#[tokio::test]
+async fn renewal_pass_survives_an_outage_then_renews_and_reports_states() {
+    let dir = TestDir::new();
+    let custodian = Custodian::open(&dir.join("db")).await.unwrap();
+    let fixture = Fixture::new().await;
+    for index in 0..2 {
+        fixture.import(&custodian, index, IMPORT_AT).await;
+    }
+
+    // TSA2 is down: the pass reports the failure and changes nothing. The
+    // fixture's TSA1 certificate is short-lived, so both records are already
+    // past the 90-day margin and overdue.
+    let (outcomes, summary) = custodian
+        .renewal_pass(&fixture.options(false), &DownFetch, || Ok(RENEW_AT))
+        .await
+        .unwrap();
+    assert_eq!(outcomes.len(), 1);
+    assert!(matches!(outcomes[0].status, RenewalStatus::Failed { .. }));
+    assert_eq!(
+        (summary.renewed, summary.failed, summary.overdue),
+        (0, 1, 2)
+    );
+    assert!(summary.needs_attention());
+    assert_eq!(custodian.status().await.unwrap()[0].tip_gen_time, ISSUED);
+
+    // The next pass succeeds; afterwards nothing needs attention.
+    let fetch = FakeFetch::new(&fixture.tsa2, RENEW_AT + 60, true);
+    let (outcomes, summary) = custodian
+        .renewal_pass(&fixture.options(false), &fetch, || Ok(RENEW_AT + 60))
+        .await
+        .unwrap();
+    assert_eq!(outcomes[0].status, RenewalStatus::Renewed { records: 4 });
+    assert_eq!(summary.renewed, 4);
+    assert!(!summary.needs_attention(), "{summary:?}");
+    assert_eq!(
+        summary.next_due_at,
+        Some(TSA2_EXPIRY - DEFAULT_MARGIN_DAYS * 86_400)
+    );
+    let statuses = custodian
+        .status_at(RENEW_AT + 60, DEFAULT_MARGIN_DAYS)
+        .await
+        .unwrap();
+    assert!(statuses
+        .iter()
+        .all(|status| status.state == RecordState::Ok));
+}
+
+#[tokio::test]
+async fn expired_records_are_reported_but_not_retried() {
+    let dir = TestDir::new();
+    let custodian = Custodian::open(&dir.join("db")).await.unwrap();
+    let fixture = Fixture::new().await;
+    fixture.import(&custodian, 0, IMPORT_AT).await;
+    let fetch = FakeFetch::new(&fixture.tsa2, TSA1_EXPIRY + 1, true);
+    let (outcomes, summary) = custodian
+        .renewal_pass(&fixture.options(false), &fetch, || Ok(TSA1_EXPIRY + 1))
+        .await
+        .unwrap();
+    assert!(outcomes.is_empty());
+    assert_eq!((summary.failed, summary.expired), (0, 1));
+    assert!(summary.needs_attention());
+    assert_eq!(fetch.posts.load(Relaxed), 0);
 }

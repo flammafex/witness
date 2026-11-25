@@ -5,8 +5,6 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqliteSy
 use witness_core::{DocumentEvidence, EvidencePackage, ReceiptEvidence, EVIDENCE_PACKAGE_FORMAT};
 use witness_evidence::Digest;
 
-use crate::{CustodyStatus, DEFAULT_MARGIN_DAYS};
-
 pub(crate) async fn open(path: &Path) -> Result<SqlitePool> {
     let options = SqliteConnectOptions::new()
         .filename(path)
@@ -116,7 +114,8 @@ pub(crate) async fn write_record(
     Ok(())
 }
 
-pub(crate) async fn status(pool: &SqlitePool) -> Result<Vec<CustodyStatus>> {
+/// Per document: hash, document and receipt tip times, earliest expiry.
+pub(crate) async fn status(pool: &SqlitePool) -> Result<Vec<(String, u64, u64, u64)>> {
     let rows: Vec<(Vec<u8>, i64, i64, i64)> = sqlx::query_as(
         "SELECT d.document_hash, d.gen_time, r.gen_time, min(d.expires_at, r.expires_at)
          FROM records d JOIN records r ON d.document_hash = r.document_hash
@@ -126,28 +125,36 @@ pub(crate) async fn status(pool: &SqlitePool) -> Result<Vec<CustodyStatus>> {
     .await?;
     rows.into_iter()
         .map(|(hash, doc_time, receipt_time, expires_at)| {
-            let expires_at = u64::try_from(expires_at)?;
-            Ok(CustodyStatus {
-                hash: hex::encode(hash),
-                tip_gen_time: u64::try_from(doc_time)?,
-                receipt_tip_gen_time: u64::try_from(receipt_time)?,
-                expires_at,
-                due_at: expires_at.saturating_sub(crate::margin_seconds(DEFAULT_MARGIN_DAYS)),
-            })
+            Ok((
+                hex::encode(hash),
+                u64::try_from(doc_time)?,
+                u64::try_from(receipt_time)?,
+                u64::try_from(expires_at)?,
+            ))
         })
         .collect()
 }
 
-pub(crate) async fn due_tips(pool: &SqlitePool, deadline: u64, all: bool) -> Result<Vec<Digest>> {
+/// Tips of records due by `deadline` that have not expired at `now`, or every
+/// tip when `all` is set.
+pub(crate) async fn due_tips(
+    pool: &SqlitePool,
+    now: u64,
+    deadline: u64,
+    all: bool,
+) -> Result<Vec<Digest>> {
     let tips: Vec<Vec<u8>> = if all {
         sqlx::query_scalar("SELECT DISTINCT tip FROM records ORDER BY tip")
             .fetch_all(pool)
             .await?
     } else {
-        sqlx::query_scalar("SELECT DISTINCT tip FROM records WHERE expires_at <= ? ORDER BY tip")
-            .bind(i64::try_from(deadline).unwrap_or(i64::MAX))
-            .fetch_all(pool)
-            .await?
+        sqlx::query_scalar(
+            "SELECT DISTINCT tip FROM records WHERE expires_at <= ? AND expires_at > ? ORDER BY tip",
+        )
+        .bind(i64::try_from(deadline).unwrap_or(i64::MAX))
+        .bind(i64::try_from(now).unwrap_or(i64::MAX))
+        .fetch_all(pool)
+        .await?
     };
     tips.iter().map(|tip| digest(tip)).collect()
 }

@@ -24,6 +24,9 @@ use witness_evidence::{
 use storage::{GroupRecord, NewRecord};
 
 pub const DEFAULT_MARGIN_DAYS: u64 = 90;
+/// A due record that has not been renewed this long after its due time is
+/// overdue: renewals are failing and need attention.
+pub const OVERDUE_AFTER_SECONDS: u64 = 86_400;
 const MAX_SKEW_SECONDS: u64 = 300;
 
 pub struct Custodian {
@@ -38,8 +41,41 @@ pub enum ImportOutcome {
     KeptExisting,
 }
 
+/// How urgently a record needs renewal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RecordState {
+    /// Not yet within the renewal margin.
+    Ok,
+    /// Within the renewal margin; the next renewal pass should renew it.
+    Due,
+    /// Due for longer than [`OVERDUE_AFTER_SECONDS`] but still renewable.
+    Overdue,
+    /// The newest timestamp can no longer be verified; it cannot be renewed.
+    Expired,
+}
+
+impl RecordState {
+    pub fn at(now: u64, due_at: u64, expires_at: u64) -> Self {
+        if now >= expires_at {
+            Self::Expired
+        } else if now >= due_at.saturating_add(OVERDUE_AFTER_SECONDS) {
+            Self::Overdue
+        } else if now >= due_at {
+            Self::Due
+        } else {
+            Self::Ok
+        }
+    }
+
+    /// Whether an operator needs to act.
+    pub fn needs_attention(self) -> bool {
+        matches!(self, Self::Overdue | Self::Expired)
+    }
+}
+
 /// All times are Unix seconds. `expires_at` is the earlier of the document
-/// and receipt expirations; `due_at` applies the default renewal margin.
+/// and receipt expirations; `due_at` applies the renewal margin.
 #[derive(Debug, Serialize)]
 pub struct CustodyStatus {
     pub hash: String,
@@ -47,6 +83,32 @@ pub struct CustodyStatus {
     pub receipt_tip_gen_time: u64,
     pub expires_at: u64,
     pub due_at: u64,
+    pub state: RecordState,
+}
+
+/// The result of one renewal pass, for logs and alerting.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PassSummary {
+    /// Records renewed in this pass.
+    pub renewed: usize,
+    /// Renewal groups waiting for revocation evidence.
+    pub pending: usize,
+    /// Renewal groups that failed or conflicted.
+    pub failed: usize,
+    /// Records in each state after the pass.
+    pub due: usize,
+    pub overdue: usize,
+    pub expired: usize,
+    /// The earliest due time among records that are not yet due.
+    pub next_due_at: Option<u64>,
+}
+
+impl PassSummary {
+    /// Whether the pass needs an operator's attention: a renewal failed, or
+    /// a record is overdue or expired. Waiting for a CRL is not a failure.
+    pub fn needs_attention(&self) -> bool {
+        self.failed > 0 || self.overdue > 0 || self.expired > 0
+    }
 }
 
 pub struct RenewOptions<'a> {
@@ -191,8 +253,65 @@ impl Custodian {
         Ok(outcome)
     }
 
+    /// Status at the current system time with the default margin.
     pub async fn status(&self) -> Result<Vec<CustodyStatus>> {
-        storage::status(&self.pool).await
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .context("system clock is before the Unix epoch")?
+            .as_secs();
+        self.status_at(now, DEFAULT_MARGIN_DAYS).await
+    }
+
+    pub async fn status_at(&self, now: u64, margin_days: u64) -> Result<Vec<CustodyStatus>> {
+        Ok(storage::status(&self.pool)
+            .await?
+            .into_iter()
+            .map(|(hash, tip_gen_time, receipt_tip_gen_time, expires_at)| {
+                let due_at = expires_at.saturating_sub(margin_seconds(margin_days));
+                CustodyStatus {
+                    hash,
+                    tip_gen_time,
+                    receipt_tip_gen_time,
+                    expires_at,
+                    due_at,
+                    state: RecordState::at(now, due_at, expires_at),
+                }
+            })
+            .collect())
+    }
+
+    /// Renew everything due, then summarize the state of every record. Errors
+    /// for individual records are reported in the outcomes, not returned.
+    pub async fn renewal_pass(
+        &self,
+        options: &RenewOptions<'_>,
+        fetch: &dyn Fetch,
+        clock: impl Fn() -> Result<u64>,
+    ) -> Result<(Vec<RenewalOutcome>, PassSummary)> {
+        let outcomes = self.renew(options, fetch, &clock).await?;
+        let mut summary = PassSummary::default();
+        for outcome in &outcomes {
+            match &outcome.status {
+                RenewalStatus::Renewed { records } => summary.renewed += records,
+                RenewalStatus::Pending { .. } => summary.pending += 1,
+                RenewalStatus::Conflict | RenewalStatus::Failed { .. } => summary.failed += 1,
+            }
+        }
+        for status in self.status_at(clock()?, options.margin_days).await? {
+            match status.state {
+                RecordState::Ok => {
+                    summary.next_due_at = Some(
+                        summary
+                            .next_due_at
+                            .map_or(status.due_at, |next| next.min(status.due_at)),
+                    )
+                }
+                RecordState::Due => summary.due += 1,
+                RecordState::Overdue => summary.overdue += 1,
+                RecordState::Expired => summary.expired += 1,
+            }
+        }
+        Ok((outcomes, summary))
     }
 
     /// Clock returns Unix seconds; read it again around network I/O so an
@@ -203,8 +322,11 @@ impl Custodian {
         fetch: &dyn Fetch,
         clock: impl Fn() -> Result<u64>,
     ) -> Result<Vec<RenewalOutcome>> {
-        let deadline = clock()?.saturating_add(margin_seconds(options.margin_days));
-        let tips = storage::due_tips(&self.pool, deadline, options.all).await?;
+        // Expired records cannot be renewed. Unless `all` is set, skip them
+        // instead of failing on every pass; `status` reports them.
+        let now = clock()?;
+        let deadline = now.saturating_add(margin_seconds(options.margin_days));
+        let tips = storage::due_tips(&self.pool, now, deadline, options.all).await?;
         let mut outcomes = Vec::with_capacity(tips.len());
         for tip in tips {
             let status = match self.renew_group(tip, options, fetch, &clock).await {

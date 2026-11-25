@@ -94,3 +94,32 @@ ENTRYPOINT ["/usr/local/bin/docker-entrypoint-gateway.sh"]
 
 # Default command points to data volume
 CMD ["witness-gateway", "--config", "/data/network.json", "--database", "/data/gateway.db"]
+
+# ==============================================================================
+# Stage 4: Evidence Custodian Runtime
+# ==============================================================================
+FROM debian:bookworm-slim as witness-custodian
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN groupadd -r witness && useradd -r -g witness witness
+
+# The custodian database lives on /data. Trust roots and the pinned network
+# config are expected read-only under /config.
+RUN mkdir -p /data && chown -R witness:witness /data
+
+COPY --from=builder /app/target/release/witness-custodian /usr/local/bin/witness-custodian
+
+ENV RUST_LOG=info
+ENV WITNESS_CUSTODIAN_DATABASE=/data/custodian.db
+
+USER witness
+VOLUME ["/data"]
+
+# Renews due records every WITNESS_CUSTODIAN_INTERVAL_SECS until stopped.
+ENTRYPOINT ["witness-custodian"]
+CMD ["watch"]

@@ -29,3 +29,8 @@ services:
     build:
       context: .
       target: witness-gateway
+
+  custodian:
+    build:
+      context: .
+      target: witness-custodian

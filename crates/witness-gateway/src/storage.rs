@@ -16,7 +16,7 @@ use witness_core::{
 use crate::epoch::epoch_secs;
 use crate::job_policy::AttestationJobPolicy;
 
-pub(crate) mod evidence;
+pub mod evidence;
 mod log_index;
 
 /// A published checkpoint: the exact signed note plus the fields the gateway

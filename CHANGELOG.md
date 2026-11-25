@@ -15,6 +15,12 @@ stable API policy is published.
   authority, so evidence survives the issuing operator. Records validate with
   the European Commission's DSS library; `interop/evidence/handoff.sh` runs
   the complete handoff. New migration `0005`; issuance is off by default.
+  Failed TSA requests back off and hold new receipts for the next batch, a
+  changed TSA URL takes over waiting batches, and the gateway reports
+  evidence metrics. `witness-custodian watch` renews continuously, `status`
+  reports `ok`/`due`/`overdue`/`expired`, every option can be set in the
+  environment, and a `witness-custodian` Docker image and optional Compose
+  service (`--profile custodian`) are included.
 - **Cacheable log tiles.** The gateway serves C2SP Merkle hash tiles and uses
   a SQLite index to build proofs and checkpoints without rereading the whole
   log. Receipt records are not published as entry bundles.

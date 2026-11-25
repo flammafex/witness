@@ -43,3 +43,6 @@ node_modules/
 sdk/ts/dist/
 
 /.ignore
+
+# Optional Docker custodian config directory (trust roots, pinned network config)
+/custodian/

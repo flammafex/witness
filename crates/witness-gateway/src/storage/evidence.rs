@@ -10,7 +10,28 @@ pub(crate) struct ReservedBatch {
     pub root: Digest,
     pub nonce: u64,
     pub request_der: Vec<u8>,
-    pub tsa_url: String,
+    /// Failed attempts since the batch entered its current state.
+    pub attempts: u32,
+    pub updated_at: u64,
+}
+
+/// A batch waiting for revocation evidence.
+pub(crate) struct TimestampedBatch {
+    pub id: i64,
+    pub attempts: u32,
+    pub updated_at: u64,
+}
+
+/// Counts for evidence metrics.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct EvidenceStats {
+    pub reserved: u64,
+    pub timestamped: u64,
+    pub complete: u64,
+    pub oldest_unfinished_created_at: Option<u64>,
+    /// Confirmed receipts whose records are not yet published.
+    pub receipts_waiting: u64,
+    pub last_complete_at: Option<u64>,
 }
 
 impl Storage {
@@ -96,13 +117,14 @@ impl Storage {
             root,
             nonce,
             request_der,
-            tsa_url: tsa_url.to_owned(),
+            attempts: 0,
+            updated_at: u64::try_from(now)?,
         }))
     }
 
     pub(crate) async fn reserved_evidence_batches(&self) -> Result<Vec<ReservedBatch>> {
         sqlx::query(
-            "SELECT id, root, nonce, request_der, tsa_url FROM evidence_batches
+            "SELECT id, root, nonce, request_der, attempts, updated_at FROM evidence_batches
              WHERE state = 'reserved' ORDER BY id",
         )
         .fetch_all(&self.pool)
@@ -114,18 +136,70 @@ impl Storage {
                 root: digest(row.try_get("root")?)?,
                 nonce: row.try_get::<i64, _>("nonce")? as u64,
                 request_der: row.try_get("request_der")?,
-                tsa_url: row.try_get("tsa_url")?,
+                attempts: u32::try_from(row.try_get::<i64, _>("attempts")?).unwrap_or(u32::MAX),
+                updated_at: u64::try_from(row.try_get::<i64, _>("updated_at")?)?,
             })
         })
         .collect()
     }
 
-    pub(crate) async fn timestamped_evidence_batch_ids(&self) -> Result<Vec<i64>> {
-        Ok(sqlx::query_scalar(
-            "SELECT id FROM evidence_batches WHERE state = 'timestamped' ORDER BY id",
+    pub(crate) async fn timestamped_evidence_batches(&self) -> Result<Vec<TimestampedBatch>> {
+        sqlx::query(
+            "SELECT id, attempts, updated_at FROM evidence_batches
+             WHERE state = 'timestamped' ORDER BY id",
         )
         .fetch_all(&self.pool)
-        .await?)
+        .await?
+        .into_iter()
+        .map(|row| {
+            Ok(TimestampedBatch {
+                id: row.try_get("id")?,
+                attempts: u32::try_from(row.try_get::<i64, _>("attempts")?).unwrap_or(u32::MAX),
+                updated_at: u64::try_from(row.try_get::<i64, _>("updated_at")?)?,
+            })
+        })
+        .collect()
+    }
+
+    /// Evidence counts for metrics. The waiting count scans confirmed
+    /// receipts, so call it at most once per batch interval.
+    pub async fn evidence_stats(&self) -> Result<EvidenceStats> {
+        let row = sqlx::query(
+            "SELECT
+                 COALESCE(SUM(state = 'reserved'), 0) AS reserved,
+                 COALESCE(SUM(state = 'timestamped'), 0) AS timestamped,
+                 COALESCE(SUM(state = 'complete'), 0) AS complete,
+                 MIN(CASE WHEN state <> 'complete' THEN created_at END) AS oldest,
+                 MAX(CASE WHEN state = 'complete' THEN updated_at END) AS last_complete
+             FROM evidence_batches",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        let receipts_waiting: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM attestations AS a
+             WHERE a.status = 'confirmed' AND NOT EXISTS (
+                 SELECT 1 FROM evidence_objects AS o
+                 JOIN evidence_batches AS b ON b.id = o.batch_id AND b.state = 'complete'
+                 WHERE o.attestation_hash = a.hash AND o.kind = 'document')",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        let count =
+            |name: &str| -> Result<u64> { Ok(u64::try_from(row.try_get::<i64, _>(name)?)?) };
+        let time = |name: &str| -> Result<Option<u64>> {
+            Ok(row
+                .try_get::<Option<i64>, _>(name)?
+                .map(u64::try_from)
+                .transpose()?)
+        };
+        Ok(EvidenceStats {
+            reserved: count("reserved")?,
+            timestamped: count("timestamped")?,
+            complete: count("complete")?,
+            oldest_unfinished_created_at: time("oldest")?,
+            receipts_waiting: u64::try_from(receipts_waiting)?,
+            last_complete_at: time("last_complete")?,
+        })
     }
 
     pub(crate) async fn timestamped_evidence_token(&self, id: i64) -> Result<Option<Vec<u8>>> {
@@ -137,19 +211,24 @@ impl Storage {
         .await?)
     }
 
+    /// Save an accepted token. `tsa_url` is the authority that issued it,
+    /// which may differ from the one configured when the batch was reserved.
+    /// `attempts` counts failures in the current state, so it starts over.
     pub(crate) async fn timestamp_evidence_batch(
         &self,
         id: i64,
+        tsa_url: &str,
         token: &[u8],
         gen_time: u64,
         now: u64,
     ) -> Result<bool> {
         let result = sqlx::query(
             "UPDATE evidence_batches
-             SET state = 'timestamped', issued_token = ?, gen_time = ?,
-                 updated_at = ?, attempts = attempts + 1, last_error = NULL
+             SET state = 'timestamped', tsa_url = ?, issued_token = ?, gen_time = ?,
+                 updated_at = ?, attempts = 0, last_error = NULL
              WHERE id = ? AND state = 'reserved'",
         )
+        .bind(tsa_url)
         .bind(token)
         .bind(Self::u64_to_i64(gen_time, "token genTime")?)
         .bind(Self::u64_to_i64(now, "evidence timestamp time")?)
@@ -168,7 +247,7 @@ impl Storage {
         sqlx::query(
             "UPDATE evidence_batches
              SET state = 'complete', frozen_token = ?, updated_at = ?,
-                 attempts = attempts + 1, last_error = NULL
+                 attempts = 0, last_error = NULL
              WHERE id = ? AND state = 'timestamped'",
         )
         .bind(frozen_token)

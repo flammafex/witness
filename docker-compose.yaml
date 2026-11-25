@@ -118,6 +118,28 @@ services:
     networks:
       - witness-net
 
+  # Optional evidence custodian, started only with `--profile custodian`.
+  # Put the trusted TSA root PEM(s) and the pinned network config in
+  # ./custodian (or set WITNESS_CUSTODIAN_CONFIG_DIR), import packages with
+  #   docker compose --profile custodian run --rm custodian import --package /config/package.json
+  # and the service renews due records every interval. See
+  # docs/operators/preserve-evidence.md.
+  custodian:
+    image: git.carpocratian.org/sibyl/witness-custodian:latest
+    profiles: ["custodian"]
+    restart: unless-stopped
+    volumes:
+      - custodian-data:/data
+      - ${WITNESS_CUSTODIAN_CONFIG_DIR:-./custodian}:/config:ro
+    environment:
+      - RUST_LOG=${RUST_LOG:-info}
+      - WITNESS_CUSTODIAN_TSA_URL=${WITNESS_CUSTODIAN_TSA_URL:-}
+      - WITNESS_CUSTODIAN_TSA_TRUST=${WITNESS_CUSTODIAN_TSA_TRUST:-/config/tsa-roots.pem}
+      - WITNESS_CUSTODIAN_TSA_CRL_URLS=${WITNESS_CUSTODIAN_TSA_CRL_URLS:-}
+      - WITNESS_CUSTODIAN_NETWORK_CONFIG=${WITNESS_CUSTODIAN_NETWORK_CONFIG:-/config/network-pin.json}
+      - WITNESS_CUSTODIAN_MARGIN_DAYS=${WITNESS_CUSTODIAN_MARGIN_DAYS:-90}
+      - WITNESS_CUSTODIAN_INTERVAL_SECS=${WITNESS_CUSTODIAN_INTERVAL_SECS:-3600}
+
 configs:
   witness-log-entrypoint:
     file: ./docker-entrypoint-log.sh
@@ -138,6 +160,7 @@ volumes:
   witness3-registration:
   gateway-config:
   gateway-data:
+  custodian-data:
 
 networks:
   witness-net:

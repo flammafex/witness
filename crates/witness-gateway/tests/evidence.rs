@@ -459,11 +459,126 @@ async fn restart_reuses_reserved_request_and_waits_for_revocation_without_retime
     assert_eq!(db.batch_state("complete", 2).await, None);
     assert_eq!(tsa.state.requests.lock().unwrap().len(), 2);
     assert_eq!(gateway.get(HASH_1).await.status(), reqwest::StatusCode::OK);
+    // `attempts` counts failures in the current state; it starts over when
+    // the batch advances.
     let attempts: i64 = sqlx::query_scalar("SELECT attempts FROM evidence_batches")
         .fetch_one(&db.db)
         .await
         .unwrap();
-    assert_eq!(attempts, 4);
+    assert_eq!(attempts, 0);
+}
+
+async fn batch_rows(db: &TestDb) -> Vec<(String, i64, String)> {
+    sqlx::query_as(
+        "SELECT b.state, COUNT(o.attestation_hash), b.tsa_url
+         FROM evidence_batches b JOIN evidence_objects o ON o.batch_id = b.id
+         GROUP BY b.id ORDER BY b.id",
+    )
+    .fetch_all(&db.db)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn reserved_batch_moves_to_a_newly_configured_authority() {
+    let db = TestDb::new().await;
+    let network = Network::new();
+    let old = TestTsa::new(epoch_secs(), false).await;
+    old.state.unavailable.store(true, Ordering::Relaxed);
+    let storage = db.storage().await;
+    network.confirm(&storage, HASH_1).await;
+    old.batcher(storage.clone()).tick().await.unwrap();
+    let request: Vec<u8> = sqlx::query_scalar("SELECT request_der FROM evidence_batches")
+        .fetch_one(&db.db)
+        .await
+        .unwrap();
+
+    // The operator switches to another authority; the reserved batch is
+    // timestamped there with the same request, not stranded.
+    let new = TestTsa::new(epoch_secs(), false).await;
+    new.batcher(storage).tick().await.unwrap();
+    assert_eq!(*new.state.requests.lock().unwrap(), [request]);
+    assert_eq!(
+        batch_rows(&db).await,
+        [("complete".into(), 2, format!("{}/tsa", new.url))]
+    );
+}
+
+#[tokio::test]
+async fn outage_backs_off_and_does_not_multiply_batches() {
+    let db = TestDb::new().await;
+    let network = Network::new();
+    let tsa = TestTsa::new(epoch_secs(), false).await;
+    tsa.state.unavailable.store(true, Ordering::Relaxed);
+    let storage = db.storage().await;
+    let batcher = tsa
+        .batcher(storage.clone())
+        .with_retry_base(std::time::Duration::from_secs(600));
+    let requests = || tsa.state.requests.lock().unwrap().len();
+
+    network.confirm(&storage, HASH_1).await;
+    batcher.tick().await.unwrap();
+    assert_eq!(requests(), 1);
+    // A receipt confirmed during the outage waits; no second batch, and no
+    // new request before the first retry is due.
+    network.confirm(&storage, HASH_2).await;
+    let start = epoch_secs();
+    batcher.tick_at(start + 10).await.unwrap();
+    assert_eq!(requests(), 1);
+    assert_eq!(batch_rows(&db).await.len(), 1);
+    batcher.tick_at(start + 601).await.unwrap();
+    assert_eq!(requests(), 2);
+    // The second failure doubles the wait.
+    let failed_at = epoch_secs();
+    batcher.tick_at(failed_at + 700).await.unwrap();
+    assert_eq!(requests(), 2);
+
+    tsa.state.unavailable.store(false, Ordering::Relaxed);
+    batcher.tick_at(failed_at + 1_201).await.unwrap();
+    // The first batch completes, and the waiting receipt joins one new batch.
+    assert_eq!(requests(), 4);
+    let rows = batch_rows(&db).await;
+    assert_eq!(rows.len(), 2);
+    assert!(rows
+        .iter()
+        .all(|(state, objects, _)| state == "complete" && *objects == 2));
+    let stats = storage.evidence_stats().await.unwrap();
+    assert_eq!(
+        (
+            stats.reserved,
+            stats.timestamped,
+            stats.complete,
+            stats.receipts_waiting
+        ),
+        (0, 0, 2, 0)
+    );
+    assert!(stats.oldest_unfinished_created_at.is_none());
+    assert!(stats.last_complete_at.is_some());
+}
+
+#[tokio::test]
+async fn evidence_stats_count_unfinished_batches_and_waiting_receipts() {
+    let db = TestDb::new().await;
+    let network = Network::new();
+    let tsa = TestTsa::new(epoch_secs(), false).await;
+    tsa.state.unavailable.store(true, Ordering::Relaxed);
+    let storage = db.storage().await;
+    assert_eq!(storage.evidence_stats().await.unwrap(), Default::default());
+    network.confirm(&storage, HASH_1).await;
+    network.confirm(&storage, HASH_2).await;
+    tsa.batcher(storage.clone()).tick().await.unwrap();
+    let stats = storage.evidence_stats().await.unwrap();
+    assert_eq!(
+        (
+            stats.reserved,
+            stats.timestamped,
+            stats.complete,
+            stats.receipts_waiting
+        ),
+        (1, 0, 0, 2)
+    );
+    assert!(stats.oldest_unfinished_created_at.is_some());
+    assert!(stats.last_complete_at.is_none());
 }
 
 #[tokio::test]
