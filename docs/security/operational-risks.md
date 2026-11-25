@@ -13,8 +13,9 @@
   forwarded IPs, and restrict signing and operational routes. Require
   authentication for WebSocket subscribers and keep subscriber tokens
   private.
-- **Outbound requests:** review signer destinations and keep the gateway's
-  SSRF filter enabled.
+- **Outbound requests:** the gateway only contacts the signer, witness, TSA
+  and CRL URLs in its configuration. Review those URLs, because the gateway
+  trusts them and sends signer bearer tokens to them.
 - **Availability and abuse:** apply gateway limits and edge controls. The
   gateway cannot confirm jobs or publish checkpoints below threshold. It can
   omit receipts even when healthy; clients needing logging must verify it.

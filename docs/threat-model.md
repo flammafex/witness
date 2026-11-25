@@ -206,11 +206,17 @@ configure only authoritative proxy CIDRs in `WITNESS_TRUSTED_PROXIES`.
 
 ### Outbound requests and SSRF
 
-The gateway makes outbound requests to configured signing servers. The hardened
-client and resolver must stay enabled, and signer URLs must be reviewed as an
-operational control; the filter is defense in depth, not a universal guarantee.
-The provider-specific anchor paths that used unrestricted HTTP clients were
-removed with anchoring in v0.9.
+The gateway makes outbound requests only to URLs in its configuration: signers
+and external witnesses (`network.json`, `--external-witnesses`) and the time-stamp
+authority and its CRLs (`--tsa-url`, `--tsa-crl-url`). Nothing a client
+sends can choose a destination, so server-side request forgery would need
+control of the configuration. The gateway checks these URLs at startup, never
+follows redirects, and ignores proxy environment variables, so requests and
+signer bearer tokens go only where the configuration says. CRL requests are
+also limited to the exact configured URLs, because CRL locations can appear
+inside certificates. Private addresses are allowed on purpose: signers usually
+run on a private network. Review the configured URLs as an operational
+control.
 
 ### Availability and durability failure
 

@@ -119,17 +119,16 @@ async fn witnesses_handler(State(state): State<AdminState>) -> impl IntoResponse
 }
 
 async fn check_witness_health(endpoint: &str) -> (String, Option<u64>) {
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return ("error:client_build".to_string(), None),
-    };
+    let client = crate::http_client::build_client();
 
     let start = std::time::Instant::now();
 
-    match client.get(format!("{}/health", endpoint)).send().await {
+    match client
+        .get(format!("{}/health", endpoint))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+    {
         Ok(resp) if resp.status().is_success() => {
             let latency = start.elapsed().as_millis() as u64;
             ("online".to_string(), Some(latency))

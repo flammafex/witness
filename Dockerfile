@@ -1,7 +1,7 @@
 # ==============================================================================
 # Stage 1: Builder
 # ==============================================================================
-FROM rust:1.91 as builder
+FROM rust:1.91 AS builder
 
 WORKDIR /app
 
@@ -24,7 +24,7 @@ RUN cargo build --release
 # ==============================================================================
 # Stage 2: Witness Node Runtime
 # ==============================================================================
-FROM debian:bookworm-slim as witness-node
+FROM debian:bookworm-slim AS witness-node
 
 WORKDIR /app
 
@@ -57,7 +57,7 @@ CMD ["witness-node", "--config", "/data/node-config.json"]
 # ==============================================================================
 # Stage 3: Witness Gateway Runtime
 # ==============================================================================
-FROM debian:bookworm-slim as witness-gateway
+FROM debian:bookworm-slim AS witness-gateway
 
 WORKDIR /app
 
@@ -98,7 +98,7 @@ CMD ["witness-gateway", "--config", "/data/network.json", "--database", "/data/g
 # ==============================================================================
 # Stage 4: Evidence Custodian Runtime
 # ==============================================================================
-FROM debian:bookworm-slim as witness-custodian
+FROM debian:bookworm-slim AS witness-custodian
 
 WORKDIR /app
 

@@ -53,8 +53,7 @@ for verification.
 ## Client surface
 
 `WitnessClient` is a thin, keyless HTTP client. It performs **no** URL
-filtering — the gateway-side SSRF hardening protects server-initiated traffic,
-not client endpoint choice.
+filtering; choosing a trustworthy gateway URL is up to the caller.
 
 | Area | Method |
 |---|---|

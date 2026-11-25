@@ -95,7 +95,8 @@ For an internet-exposed gateway:
 - set `WITNESS_METRICS_TOKEN` or block `/metrics`
 - set `WITNESS_WS_AUTH_TOKEN` (without it `/ws/events` is disabled with a 503)
   and give it only to intended subscribers
-- keep the SSRF filter enabled for outbound requests
+- point signer `endpoint` values only at your own signers; the gateway sends
+  bearer tokens to exactly those URLs and never follows redirects
 - protect the gateway log seed in a separate, access-controlled file
 - back up SQLite, deployment configuration, log key, signed key history, and each
   signer's checkpoint state; do not roll state back to old snapshots

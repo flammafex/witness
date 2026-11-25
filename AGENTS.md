@@ -73,7 +73,7 @@ Binaries land in `target/release/`: `witness-node`, `witness-gateway`, `witness`
   - cli / auditor = HTTP clients only
 - **Workspace deps** are centralized in root `Cargo.toml [workspace.dependencies]`. Add new deps there and reference via `.workspace = true`.
 - **Errors:** `thiserror` in libraries, `anyhow` in binaries, gateway maps to HTTP via `AppError`.
-- **Security hygiene:** `zeroize` on key material, `subtle` for constant-time ops, bearer tokens validated at startup (gateway aborts if any witness lacks `auth_token`), SSRF filter on outbound HTTP.
+- **Security hygiene:** `zeroize` on key material, `subtle` for constant-time ops, bearer tokens and signer URLs validated at startup (gateway aborts if any witness lacks `auth_token` or has a malformed `endpoint`), outbound HTTP goes only to operator-configured URLs (no redirects, no environment proxies).
 - **Migrations** are forward-only SQL files under `crates/*/migrations/`, compiled in via `sqlx::migrate!`, run on startup. No down migrations.
 - **Docs discipline:** user-facing → README; operator → docs/operators/; security → SECURITY + docs/threat-model; release → docs/release + CHANGELOG.
 
@@ -107,7 +107,7 @@ These areas are security-sensitive or operationally fragile. Flag and ask before
 - Merkle roots, inclusion proofs, consistency proofs, signed tree heads
 - witness auth tokens, admin/metrics/WebSocket auth (the `FederationAuthStore` module is retained but dead post-v0.9 — scheduled for Phase 1 deletion)
 - gateway admission, signing-window, rate-limit, and trusted-proxy configuration
-- outbound HTTP (SSRF filter must stay enabled; external anchor providers were removed in v0.9)
+- outbound HTTP (`http_client.rs`, `evidence/fetch.rs`): destinations come only from operator configuration, never from requests; redirects and environment proxies must stay off, and TSA/CRL fetches must stay limited to the exact configured URLs
 - database migrations (forward-only; a missing `0003` migration exists in the sequence — confirm before renumbering or adding)
 - `network.json` shape (carries witness `auth_token` in plaintext; operational secret)
 - `CorsLayer::permissive()` on the gateway router — confirm intent before tightening

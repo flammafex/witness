@@ -27,7 +27,7 @@ pub struct NodeClient {
 impl NodeClient {
     pub fn new() -> Self {
         Self {
-            client: crate::http_client::build_client(true),
+            client: crate::http_client::build_client(),
         }
     }
 

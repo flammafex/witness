@@ -21,6 +21,13 @@ stable API policy is published.
   reports `ok`/`due`/`overdue`/`expired`, every option can be set in the
   environment, and a `witness-custodian` Docker image and optional Compose
   service (`--profile custodian`) are included.
+- **Signer connections (security, breaking).** The old private-address
+  filter checked only hostnames. It refused hostnames that resolve to private
+  addresses, such as Docker Compose service names, yet let IP addresses
+  through, and the admin health check skipped it. It is replaced by one rule:
+  the gateway contacts only the URLs in its configuration. Signer endpoints
+  are checked at startup, redirects are never followed, and `HTTP_PROXY`-style
+  environment variables are ignored. Private addresses are allowed.
 - **Cacheable log tiles.** The gateway serves C2SP Merkle hash tiles and uses
   a SQLite index to build proofs and checkpoints without rereading the whole
   log. Receipt records are not published as entry bundles.

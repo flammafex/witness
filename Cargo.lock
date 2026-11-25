@@ -3889,7 +3889,6 @@ dependencies = [
  "futures-util",
  "governor",
  "hex",
- "hyper 0.14.32",
  "ipnet",
  "metrics",
  "metrics-exporter-prometheus",

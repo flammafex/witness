@@ -1,84 +1,73 @@
-use anyhow::{bail, Result};
-use std::net::IpAddr;
+//! Outbound HTTP to signers and checkpoint witnesses.
+//!
+//! Every destination comes from the operator's configuration (`network.json`
+//! and `--external-witnesses`); nothing a client sends can choose where the
+//! gateway connects. So the client goes exactly to the configured URL and
+//! nowhere else. It does not follow redirects, which would let a signer send
+//! the gateway's requests, bearer token included, to another server, and it
+//! ignores proxy environment variables. Private and loopback addresses are
+//! allowed because signers usually run on a private network.
+//!
+//! TSA and CRL requests use their own client with the same rules plus an
+//! exact-URL allowlist (see `evidence::fetch`), because CRL locations can
+//! also appear inside certificates.
 
-/// Build a hardened reqwest Client.
-/// Sets https_only unless allow_http is true (for dev/testing only).
-pub fn build_client(allow_http: bool) -> reqwest::Client {
-    let resolver = std::sync::Arc::new(crate::dns_resolver::SafeResolver::new());
+use std::time::Duration;
+
+use anyhow::{ensure, Context, Result};
+use reqwest::Url;
+
+/// Build the client used for every signer and checkpoint-witness request.
+pub fn build_client() -> reqwest::Client {
     reqwest::Client::builder()
-        .https_only(!allow_http)
-        .timeout(std::time::Duration::from_secs(10))
-        // Signers and witnesses never need to redirect; following redirects
-        // would let one send the gateway's requests somewhere else.
+        .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
-        .dns_resolver(resolver)
+        .no_proxy()
         .build()
         .expect("Failed to build HTTP client")
 }
 
-/// Validate a URL before sending an outbound request.
-/// Rejects loopback, RFC-1918 private ranges, and link-local addresses
-/// to prevent Server-Side Request Forgery (SSRF).
-pub fn validate_outbound_url(url: &str) -> Result<()> {
-    let parsed = url
-        .parse::<reqwest::Url>()
-        .map_err(|e| anyhow::anyhow!("Invalid URL '{}': {}", url, e))?;
-
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| anyhow::anyhow!("URL has no host: {}", url))?;
-
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        check_ip_allowed(ip)?;
-    } else {
-        use std::net::ToSocketAddrs;
-        let port = parsed.port_or_known_default().unwrap_or(443);
-        let addrs = format!("{}:{}", host, port)
-            .to_socket_addrs()
-            .map_err(|e| anyhow::anyhow!("DNS resolution failed for '{}': {}", host, e))?;
-        for addr in addrs {
-            check_ip_allowed(addr.ip())?;
-        }
-    }
-
-    Ok(())
+/// Check a configured signer or witness base URL: HTTP or HTTPS, with a host,
+/// and without credentials, query or fragment.
+pub fn check_base_url(url: &str) -> Result<Url> {
+    let parsed = Url::parse(url).with_context(|| format!("invalid URL '{url}'"))?;
+    ensure!(
+        matches!(parsed.scheme(), "http" | "https")
+            && parsed.has_host()
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.query().is_none()
+            && parsed.fragment().is_none(),
+        "'{url}' must be an HTTP(S) base URL without credentials, query or fragment"
+    );
+    Ok(parsed)
 }
 
-fn check_ip_allowed(ip: IpAddr) -> Result<()> {
-    if ip.is_loopback() {
-        bail!("SSRF blocked: loopback address {}", ip);
-    }
-    match ip {
-        IpAddr::V4(v4) => {
-            let octets = v4.octets();
-            // 10.0.0.0/8
-            if octets[0] == 10 {
-                bail!("SSRF blocked: private address {}", ip);
-            }
-            // 172.16.0.0/12
-            if octets[0] == 172 && (octets[1] >= 16 && octets[1] <= 31) {
-                bail!("SSRF blocked: private address {}", ip);
-            }
-            // 192.168.0.0/16
-            if octets[0] == 192 && octets[1] == 168 {
-                bail!("SSRF blocked: private address {}", ip);
-            }
-            // 169.254.0.0/16 (link-local / cloud metadata)
-            if octets[0] == 169 && octets[1] == 254 {
-                bail!("SSRF blocked: link-local/metadata address {}", ip);
-            }
+#[cfg(test)]
+mod tests {
+    use super::check_base_url;
+
+    #[test]
+    fn base_urls() {
+        for url in [
+            "http://witness-1:3000",
+            "https://signer.example.org/base",
+            "http://10.0.0.5:3000",
+            "http://127.0.0.1:3001",
+            "http://[::1]:3000",
+        ] {
+            assert!(check_base_url(url).is_ok(), "{url}");
         }
-        IpAddr::V6(v6) => {
-            // fe80::/10 (IPv6 link-local)
-            let segments = v6.segments();
-            if (segments[0] & 0xffc0) == 0xfe80 {
-                bail!("SSRF blocked: IPv6 link-local address {}", ip);
-            }
-            // fc00::/7 (IPv6 unique local)
-            if (segments[0] & 0xfe00) == 0xfc00 {
-                bail!("SSRF blocked: IPv6 unique-local address {}", ip);
-            }
+        for url in [
+            "witness-1:3000",
+            "ftp://signer.example.org",
+            "file:///etc/passwd",
+            "http://user:pass@signer.example.org",
+            "http://signer.example.org/?x=1",
+            "http://signer.example.org/#frag",
+            "http://",
+        ] {
+            assert!(check_base_url(url).is_err(), "{url}");
         }
     }
-    Ok(())
 }

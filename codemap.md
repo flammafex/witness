@@ -30,7 +30,7 @@ forward-only SQL compiled in via `sqlx::migrate!`. See
 | `crates/` | Nine-crate Rust workspace: core (trust root), node (signing), gateway (API/aggregation), cli (client), auditor (checkpoint audit), client (Rust SDK), core-wasm (WASM verifier), evidence (RFC 3161/4998), custodian (evidence renewal). | [View Map](crates/codemap.md) |
 | `crates/witness-core/` | Wire types, Ed25519 signing and verification, RFC 9162 Merkle proofs, key history, and proof bundle verification. No network I/O or key custody. | [View Map](crates/witness-core/codemap.md) |
 | `crates/witness-node/` | Signing service with clock checks, persistent checkpoint state, and C2SP witness endpoints. | [View Map](crates/witness-node/codemap.md) |
-| `crates/witness-gateway/` | Main binary: public HTTP API, bounded admission and deduplication, read rate limiting, durable workers, C2SP checkpoint publication, admin/metrics/authenticated WebSocket, SSRF-safe outbound HTTP. | [View Map](crates/witness-gateway/codemap.md) |
+| `crates/witness-gateway/` | Main binary: public HTTP API, bounded admission and deduplication, read rate limiting, durable workers, C2SP checkpoint publication, admin/metrics/authenticated WebSocket, outbound HTTP pinned to configured signer and witness URLs. | [View Map](crates/witness-gateway/codemap.md) |
 | `crates/witness-cli/` | `witness` binary: submits hashes, polls jobs, and locally verifies receipts, log proofs, and key history. | [View Map](crates/witness-cli/codemap.md) |
 | `crates/witness-auditor/` | Independent RFC 9162 log monitor: verifies checkpoints using epoch keys from authenticated history, checks consistency, and saves accepted checkpoints and failures in SQLite. No signing. | [View Map](crates/witness-auditor/codemap.md) |
 | `crates/witness-client/` | Rust SDK: typed keyless HTTP client for the attestation/read surface with optional WebSocket push and local verification wrappers over `witness-core`. | — |
@@ -58,7 +58,7 @@ forward-only SQL compiled in via `sqlx::migrate!`. See
 - Merkle roots, inclusion/consistency proofs, signed checkpoints — `witness-core/src/{merkle,log,note,checkpoint}.rs`
 - Auth tokens (signer, admin/metrics/WebSocket), `network.json` shape
 - Gateway admission, read rate limits, signing-window, worker-capacity, and trusted-proxy configuration
-- Outbound HTTP client + SSRF filter — `witness-gateway/src/{http_client,dns_resolver}.rs`
+- Outbound signer/witness HTTP client — `witness-gateway/src/http_client.rs`; TSA/CRL client — `witness-gateway/src/evidence/fetch.rs`
 - Signer clock checks and checkpoint state — `witness-node/src/{clock,checkpoint}.rs`
 - Database migrations (forward-only) — `crates/*/migrations/`
 - `CorsLayer::permissive()` on the gateway router

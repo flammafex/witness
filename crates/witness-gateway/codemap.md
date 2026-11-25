@@ -43,4 +43,4 @@ emits events only for confirmed receipts.
 See [Gateway architecture](../../docs/architecture/gateway.md) and the
 [HTTP API](../../docs/api/http-api.md) for route details. Security-sensitive
 areas include bearer tokens, trusted proxies, CORS, admission controls,
-SSRF safeguards, signing deadlines, serialization, and migrations.
+outbound destinations, signing deadlines, serialization, and migrations.

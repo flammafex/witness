@@ -273,6 +273,8 @@ async fn main() -> Result<()> {
                 witness.id
             );
         }
+        witness_gateway::http_client::check_base_url(&witness.endpoint)
+            .with_context(|| format!("witness '{}' has an invalid endpoint", witness.id))?;
     }
 
     tracing::info!("Loaded network configuration: {}", network_config.id);

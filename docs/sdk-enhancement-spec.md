@@ -557,9 +557,8 @@ export type WitnessErrorCode = "transport" | "http" | "not_found" | "job_failed"
 
 ### 6.7 Security notes
 
-- The SDK accepts a caller-supplied gateway URL and performs **no** URL filtering —
-  the gateway-side SSRF hardening protects server-initiated traffic, not client
-  endpoint choice. Documented, not "fixed".
+- The SDK accepts a caller-supplied gateway URL and performs **no** URL filtering;
+  choosing a trustworthy gateway URL is up to the caller. Documented, not "fixed".
 - Never log bearer tokens or other secret-bearing configuration.
 - Document that verification against a config fetched from the same gateway is
   trust-on-first-use; recommend pinning `network.json`-derived configs.

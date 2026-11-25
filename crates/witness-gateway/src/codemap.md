@@ -5,7 +5,8 @@
 All source of the `witness-gateway` binary and library: the public HTTP API,
 durable attestation-job storage, threshold aggregation of witness signatures,
 batch/STH management, federation + external anchoring, bounded admission,
-metrics, and the security hardening (SSRF, rate limiting, constant-time auth).
+metrics, and the security hardening (pinned outbound destinations, rate
+limiting, constant-time auth).
 
 ## Design
 
@@ -13,7 +14,8 @@ The crate is organized as one library crate (`lib.rs` re-exports 16 modules)
 plus a thin `main.rs` binary that wires everything. HTTP is Axum with focused
 per-route state. Background work is a set of independent `tokio::spawn` loops
 over the same `Arc<Storage>` and `Arc<NetworkConfig>`. All auth comparisons use
-`witness_core::constant_time_eq`; all outbound HTTP uses the SSRF-safe client.
+`witness_core::constant_time_eq`; signer and witness HTTP uses the client from
+`http_client.rs`.
 
 ## Module map
 
@@ -187,24 +189,17 @@ over the same `Arc<Storage>` and `Arc<NetworkConfig>`. All auth comparisons use
   collected and verified before persistence; every individual signature is
   checked, and the final result is re-verified with the client-facing verifier.
 
-### dns_resolver.rs — SSRF-safe DNS resolver
-- **Responsibility**: `reqwest::dns::Resolve` impl that blocks loopback,
-  RFC-1918/private, link-local, and IPv6 local/ULA ranges — except for
-  explicitly whitelisted internal host suffixes (`.internal`, `.local`,
-  `.docker`, `.svc`, `.cluster.local`).
-- **Key items**: `SafeResolver`, `resolve_safe`, `is_private_ip`, `is_whitelisted`.
-- **Consumers**: http_client.rs (`build_client` installs it on every outbound
-  client).
-
-### http_client.rs — hardened HTTP client + SSRF validation
-- **Responsibility**: Single factory for hardened `reqwest::Client`s
-  (HTTPS-only unless allowed, 10s timeout, SafeResolver DNS) and URL
-  validation helpers.
-- **Key items**: `build_client(allow_http)`, `validate_outbound_url` (rejects
-  loopback/private/link-local via DNS or literal), `validate_local_dev_url`
-  `check_ip_allowed`.
-- **Consumers**: node_client.rs, federation_client.rs, anchor_providers.rs.
-- **Security**: the SSRF filter for all outbound network calls; keep enabled.
+### http_client.rs — signer and witness HTTP client
+- **Responsibility**: Build the one `reqwest::Client` used for signers and
+  checkpoint witnesses, and check their configured base URLs.
+- **Key items**: `build_client()` (10s timeout, no redirects, ignores proxy
+  environment variables; private addresses allowed), `check_base_url`
+  (HTTP(S), host, no credentials/query/fragment).
+- **Consumers**: node_client.rs, admin.rs (health checks), main.rs (signer
+  endpoints at startup), batch_manager.rs (`--external-witnesses`).
+- **Security**: every destination comes from operator configuration, never
+  from a request; the client must go only to the configured URL. TSA/CRL
+  traffic uses `evidence::fetch::HttpFetch`, which adds an exact-URL allowlist.
 
 ### metrics.rs — Prometheus metrics
 - **Responsibility**: Global recorder + counters/gauges/histograms.
@@ -280,8 +275,7 @@ inclusion for offline verification by clients and the auditor.
   our endpoints include `witness-cli` and `witness-auditor`.
 - **Peers**: outbound `FederationClient` ↔ inbound `federation_anchor_handler`
   (both Bearer-authenticated).
-- **External**: Internet Archive / Trillian / DNS API / Ethereum RPC (SSRF-safe).
 - **Security-sensitive modules**: server/ (all auth + CORS),
-  http_client.rs + dns_resolver.rs (SSRF),
+  http_client.rs (outbound destinations),
   main.rs (startup token validation), real_ip.rs (spoofing resistance),
   storage.rs (lease correctness underpins every confirmed result).

@@ -533,18 +533,8 @@ pub fn load_external_witnesses(
             "External witness {} reuses a signer, log, or other witness key",
             entry.name
         );
-        let url = reqwest::Url::parse(&entry.url)
+        let url = crate::http_client::check_base_url(&entry.url)
             .with_context(|| format!("Invalid URL for external witness {}", entry.name))?;
-        anyhow::ensure!(
-            matches!(url.scheme(), "http" | "https")
-                && url.has_host()
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none(),
-            "External witness {} needs an HTTP(S) base URL without credentials, query or fragment",
-            entry.name
-        );
         witnesses.push(ExternalWitness {
             vkey,
             key,

@@ -1,6 +1,5 @@
 pub mod admin;
 pub mod batch_manager;
-pub mod dns_resolver;
 pub mod epoch;
 pub mod error;
 pub mod evidence;

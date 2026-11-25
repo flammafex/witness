@@ -14,7 +14,7 @@ verifier built on the same trust root. Workspace dependencies are centralized in
 
 - Layered trust: core defines the domain model and all cryptographic primitives; node and gateway consume it and never re-implement crypto.
 - Forward-only SQL migrations per crate, compiled via `sqlx::migrate!`, run on startup.
-- Security hygiene: `zeroize` on key material, `subtle` constant-time ops, bearer tokens validated at startup, SSRF filter on outbound HTTP.
+- Security hygiene: `zeroize` on key material, `subtle` constant-time ops, bearer tokens and signer URLs validated at startup, outbound HTTP goes only to configured URLs (no redirects or environment proxies).
 
 ## Flow
 

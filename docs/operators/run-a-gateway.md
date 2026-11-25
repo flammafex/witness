@@ -60,7 +60,8 @@ upstream, use `WITNESS_TRUSTED_PROXIES=127.0.0.1/32`.
 
 `network.json` defines the network ID, `key_epoch`, signature scheme,
 majority threshold, `time_policy.max_skew_secs`, log origin and key, and signer keys and
-endpoints. Every signer entry must have a nonempty `auth_token`. If you
+endpoints. Every signer entry must have a nonempty `auth_token` and an HTTP or
+HTTPS `endpoint` without a username, password, query or fragment. If you
 configure a key history file, the gateway checks that it ends at the key set
 and epoch in `network.json`.
 Treat the file as a secret because the operational form contains bearer
@@ -76,6 +77,11 @@ Use trusted paths to the signers. Allow the gateway to reach `/v1/sign`,
 and `/add-checkpoint`; do not expose those routes to untrusted sources.
 Receipt signing uses a bearer token. Checkpoint signing checks the log's
 signature instead.
+
+The gateway connects only to the endpoints you configure. It does not follow
+redirects and ignores `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY`, so the
+gateway must be able to reach each signer directly. Private addresses and
+internal hostnames, such as Docker Compose service names, are fine.
 
 ## Log key and independent witnesses
 
