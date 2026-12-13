@@ -3865,6 +3865,7 @@ dependencies = [
  "p256",
  "rand 0.8.5",
  "rcgen",
+ "reqwest",
  "rustls-webpki 0.102.8",
  "sha2",
  "spki",

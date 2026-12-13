@@ -43,3 +43,5 @@ clap = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio.workspace = true
+# Only for examples/tsa_probe.rs, which talks to public TSAs.
+reqwest.workspace = true
